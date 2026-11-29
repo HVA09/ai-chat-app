@@ -60,7 +60,7 @@ def test_gemini_maps_assistant_role_to_model():
 
 
 def test_stream_chat_returns_sse_events(client, monkeypatch):
-    async def fake_stream(message, history=None, model=None, on_provider_selected=None):
+    async def fake_stream(message, history=None, model=None, on_provider_selected=None, **kwargs):
         if on_provider_selected is not None:
             on_provider_selected("gemini")
         for chunk in ["مرحبا", " بك"]:
