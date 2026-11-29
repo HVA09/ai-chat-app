@@ -203,7 +203,7 @@ def test_soft_deleted_conversation_blocks_shares_until_restored(
     assert client.get(f"/shared-conversations/{plain_token}").status_code == 404
     assert client.get(f"/shared-conversations/{protected_token}").status_code == 404
     assert client.post(
-        f"/shared-conversations/{plain_token}/access", json={}
+        f"/shared-conversations/{plain_token}/access", json={"password": ""}
     ).status_code == 404
     assert client.post(
         f"/shared-conversations/{protected_token}/access",
@@ -245,7 +245,7 @@ def test_public_share_exposes_only_the_declared_source_contract(
     client, monkeypatch, db_session
 ):
     from app.models.conversation import Conversation
-    from app.models.message import Message, MessageRole
+    from app.models.conversation import Message, MessageRole
 
     monkeypatch.setattr(
         chat_router_module,
