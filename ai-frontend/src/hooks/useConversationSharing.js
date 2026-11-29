@@ -12,6 +12,9 @@ export default function useConversationSharing({
   const handleShareConversation = useCallback(async () => {
     if (!conversationId) return;
     try {
+      const disclose = window.confirm(t("sharing.disclosureConfirm"));
+      if (!disclose) return;
+
       const protect = window.confirm(t("sharing.protectConfirm"));
       let password = null;
 
