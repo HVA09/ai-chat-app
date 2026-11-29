@@ -20,6 +20,8 @@ import textwrap
 
 MAX_CODE_LENGTH = 8_000
 MAX_OUTPUT_CHARS = 12_000
+MAX_AST_NODES = 2_048
+MAX_AST_DEPTH = 64
 MAX_EXECUTION_SECONDS = 2.0
 MAX_MEMORY_BYTES = 256 * 1024 * 1024
 MAX_FILE_BYTES = 1 * 1024 * 1024
@@ -178,7 +180,17 @@ def extract_code_request(message: str) -> str | None:
 
 
 def _validate_tree(tree: ast.AST) -> None:
-    for node in ast.walk(tree):
+    # Bound parent-process AST work before the child-process resource limits apply.
+    pending = [(tree, 1)]
+    visited = 0
+    while pending:
+        node, depth = pending.pop()
+        visited += 1
+        if visited > MAX_AST_NODES:
+            raise CodeExecutionError("تجاوز الكود الحد المسموح لتعقيد البنية البرمجية.")
+        if depth > MAX_AST_DEPTH:
+            raise CodeExecutionError("تجاوز الكود الحد المسموح لتداخل البنية البرمجية.")
+
         node_type = type(node)
         if node_type in _BLOCKED_NODE_NAMES or node_type.__name__ in _BLOCKED_NODE_NAMES:
             raise CodeExecutionError("هذا النوع من كود بايثون غير مسموح به.")
@@ -205,6 +217,8 @@ def _validate_tree(tree: ast.AST) -> None:
         if isinstance(node, ast.Constant):
             if isinstance(node.value, (bytes, bytearray)):
                 raise CodeExecutionError("البيانات الثنائية غير مسموحة.")
+
+        pending.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
 
 
 def _build_worker_script(code_b64: str) -> str:
@@ -318,6 +332,8 @@ def execute_python_code(code: str) -> str:
         tree = ast.parse(code, mode="exec")
     except SyntaxError as exc:
         raise CodeExecutionError(f"خطأ نحوي في الكود: {exc.msg}.") from exc
+    except RecursionError as exc:
+        raise CodeExecutionError("تجاوز الكود الحد الآمن لتعقيد التحليل.") from exc
 
     _validate_tree(tree)
 
