@@ -90,3 +90,15 @@ def capture_ai_generation(
     if output_chars is not None:
         product_properties["response_length_chars"] = max(0, output_chars)
     _schedule_event("ai_generation_completed", product_properties)
+
+
+async def flush_pending_events(timeout_seconds: float = 2.0) -> None:
+    """Give queued capture requests a short graceful-shutdown window."""
+    pending = tuple(_pending_tasks)
+    if not pending:
+        return
+    done, waiting = await asyncio.wait(pending, timeout=max(0.1, timeout_seconds))
+    for task in waiting:
+        task.cancel()
+    if waiting and settings.ENVIRONMENT != "production":
+        logger.warning("PostHog shutdown flush timed out pending_events=%s", len(waiting))
