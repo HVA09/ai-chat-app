@@ -23,6 +23,7 @@ from app.middleware import (
     RequestMetricsMiddleware,
 )
 from app.logging_config import configure_logging, get_logger
+from app.services.posthog_analytics import flush_pending_events
 from app.cache import redis_ping
 from app.routers.admin import router as admin_router
 from app.routers.assistant_workspace_shares import router as assistant_workspace_shares_router
@@ -63,6 +64,7 @@ async def lifespan(app: FastAPI):
     # شغّل "alembic upgrade head" قبل تشغيل السيرفر (الـ Dockerfile يسويها تلقائيًا)
     logger.info("التطبيق بدأ التشغيل (%s)", settings.ENVIRONMENT)
     yield
+    await flush_pending_events()
 
 
 app = FastAPI(
