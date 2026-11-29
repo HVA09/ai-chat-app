@@ -1021,6 +1021,11 @@ def test_chat_context_excludes_deletion_pending_files_from_explicit_and_fallback
     from app.models.conversation_file_link import ConversationFileLink
     from app.models.file_attachment import FileAttachment
 
+    monkeypatch.setattr(
+        chat_router_module,
+        "get_ai_reply",
+        AsyncMock(return_value=AIReply(text="رد تجريبي")),
+    )
     token = _register_and_login(client, "pending-file-context@example.com")
     headers = {"Authorization": f"Bearer {token}"}
     first = client.post("/chat", json={"message": "ابدأ"}, headers=headers)
