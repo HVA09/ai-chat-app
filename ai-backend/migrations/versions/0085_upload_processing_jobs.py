@@ -1,7 +1,7 @@
 """Create durable upload-processing jobs / transactional outbox.
 
-Revision ID: 0085_upload_processing_jobs
-Revises: 0084_upload_cleanup_intents
+Revision ID: 0091_upload_processing_jobs
+Revises: 0090_durable_file_read_leases
 """
 from typing import Sequence, Union
 
@@ -9,8 +9,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision: str = "0085_upload_processing_jobs"
-down_revision: Union[str, None] = "0084_upload_cleanup_intents"
+revision: str = "0091_upload_processing_jobs"
+down_revision: Union[str, None] = "0090_durable_file_read_leases"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
