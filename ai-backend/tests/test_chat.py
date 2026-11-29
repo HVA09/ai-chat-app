@@ -1012,6 +1012,70 @@ def test_chat_context_keeps_explicit_upload_when_rag_returns_other_file(
     assert any(source["filename"] == "latest-upload.txt" for source in sources)
 
 
+def test_chat_context_excludes_deletion_pending_files_from_explicit_and_fallback_context(
+    client, db_session, monkeypatch
+):
+    import asyncio
+
+    from app.models.conversation import Conversation
+    from app.models.conversation_file_link import ConversationFileLink
+    from app.models.file_attachment import FileAttachment
+
+    token = _register_and_login(client, "pending-file-context@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    first = client.post("/chat", json={"message": "ابدأ"}, headers=headers)
+    assert first.status_code == 200
+    conversation_id = first.json()["conversation_id"]
+    conversation = (
+        db_session.query(Conversation)
+        .filter(Conversation.id == conversation_id)
+        .one()
+    )
+    user = (
+        db_session.query(User)
+        .filter(User.email == "pending-file-context@example.com")
+        .one()
+    )
+
+    pending_file = FileAttachment(
+        user_id=user.id,
+        workspace_id=None,
+        project_id=None,
+        original_filename="pending-secret.txt",
+        stored_filename="pending-secret.txt",
+        content_type="text/plain",
+        size_bytes=64,
+        extracted_text="PENDING_FILE_SECRET_MUST_NEVER_REACH_MODEL",
+        deletion_status="deletion_pending",
+    )
+    db_session.add(pending_file)
+    db_session.flush()
+    db_session.add(
+        ConversationFileLink(
+            conversation_id=conversation_id,
+            file_id=pending_file.id,
+        )
+    )
+    db_session.commit()
+
+    monkeypatch.setattr(
+        chat_router_module,
+        "retrieve_relevant_chunks",
+        AsyncMock(return_value=[]),
+    )
+    context, sources = asyncio.run(
+        chat_router_module._build_file_context(
+            conversation,
+            "حلل الملف المرفق",
+            db_session,
+        )
+    )
+
+    assert "PENDING_FILE_SECRET_MUST_NEVER_REACH_MODEL" not in context
+    assert "pending-secret.txt" not in context
+    assert sources == []
+
+
 def test_chat_context_reports_explicit_attachment_when_text_is_unavailable(
     client, db_session, monkeypatch
 ):
