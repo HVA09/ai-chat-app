@@ -1082,6 +1082,12 @@ async def index_image_for_rag(
         db.expire_all()
         attachment = _get_accessible_file(file_id, current_user, db)
         _require_file_reindex_permission(attachment, current_user, db)
+    except FileUnavailableError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="الملف غير متاح للقراءة.",
+        ) from exc
     except (FileNotFoundError, ValueError) as exc:
         db.rollback()
         raise HTTPException(
