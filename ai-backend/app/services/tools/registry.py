@@ -30,7 +30,7 @@ from app.models.project_file import ProjectFile
 from app.models.user import User
 from app.schemas.project_files import ProjectFileCreate
 from app.services.project_access import can_edit_project, can_read_project
-from app.services.file_read_leases import leased_materialize_file
+from app.services.file_read_leases import FileUnavailableError, leased_materialize_file
 from app.services.tools.calculator import CalculatorError, calculate_expression
 from app.services.tools.code_execution import (
     CodeExecutionError,
@@ -316,6 +316,12 @@ async def _analyze_data(arguments: dict[str, Any], context: ToolContext) -> Tool
     except DataAnalysisError as exc:
         return ToolResult(
             content=f"تعذر تحليل ملف البيانات: {exc}",
+            sources=[],
+            succeeded=False,
+        )
+    except FileUnavailableError:
+        return ToolResult(
+            content="الملف غير متاح للقراءة حاليًا.",
             sources=[],
             succeeded=False,
         )
