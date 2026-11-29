@@ -1,10 +1,11 @@
 """اختبارات فهرسة الصور للبحث الدلالي في RAG."""
 import asyncio
 import base64
-import pytest
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+
+import pytest
 
 from app.models.file_attachment import FileAttachment
 from app.models.file_chunk import FileChunk
@@ -84,7 +85,9 @@ def test_index_image_for_rag_is_explicit_and_persists_usage(client, monkeypatch,
 
     def fake_persist_file_index(db, file, prepared):
         events.append("persist")
-        db.query(FileChunk).filter(FileChunk.file_id == file.id).delete(synchronize_session=False)
+        db.query(FileChunk).filter(
+            FileChunk.file_id == file.id
+        ).delete(synchronize_session=False)
         db.add(
             FileChunk(
                 file_id=file.id,
@@ -105,7 +108,14 @@ def test_index_image_for_rag_is_explicit_and_persists_usage(client, monkeypatch,
     )
     assert response.status_code == 200
     assert response.json()["is_ai_indexed"] is True
-    assert events == ["file-release", "file-release", "vision", "embedding-release", "embeddings", "persist"]
+    assert events == [
+        "file-release",
+        "file-release",
+        "vision",
+        "embedding-release",
+        "embeddings",
+        "persist",
+    ]
 
     attachment = db_session.get(FileAttachment, file_id)
     assert "[IMAGE DESCRIPTION]" in attachment.extracted_text
@@ -256,7 +266,11 @@ def test_index_image_for_rag_materializes_remote_object(monkeypatch, tmp_path):
         image_rag, "_reload_available_attachment", lambda _db, _file_id: file
     )
     monkeypatch.setattr(image_rag, "prepare_file_index", lambda text: text)
-    monkeypatch.setattr(image_rag, "persist_file_index", lambda _db, _file, _prepared: 2)
+    monkeypatch.setattr(
+        image_rag,
+        "persist_file_index",
+        lambda _db, _file, _prepared: 2,
+    )
 
     class FakeDB:
         def __init__(self):
