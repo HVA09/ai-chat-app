@@ -11,7 +11,6 @@ import base64
 import math
 import os
 import platform
-import resource
 import signal
 import statistics
 import subprocess
@@ -224,6 +223,38 @@ def _validate_tree(tree: ast.AST) -> None:
 def _build_worker_script(code_b64: str) -> str:
     return textwrap.dedent(
         f"""
+        import sys
+
+        # Apply limits from the fresh child process before running untrusted code.
+        # Avoid subprocess preexec_fn in the threaded API process: it can deadlock
+        # when forked from a multi-threaded application.
+        if sys.platform.startswith("linux"):
+            import resource
+
+            resource.setrlimit(
+                resource.RLIMIT_CPU,
+                ({int(MAX_EXECUTION_SECONDS) + 2}, {int(MAX_EXECUTION_SECONDS) + 3}),
+            )
+            resource.setrlimit(
+                resource.RLIMIT_AS,
+                ({MAX_MEMORY_BYTES}, {MAX_MEMORY_BYTES}),
+            )
+            resource.setrlimit(
+                resource.RLIMIT_FSIZE,
+                ({MAX_FILE_BYTES}, {MAX_FILE_BYTES}),
+            )
+            resource.setrlimit(
+                resource.RLIMIT_NOFILE,
+                ({MAX_OPEN_FILES}, {MAX_OPEN_FILES}),
+            )
+            if hasattr(resource, "RLIMIT_NPROC"):
+                try:
+                    resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
+                except (OSError, ValueError):
+                    pass
+            if hasattr(resource, "RLIMIT_CORE"):
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
         import base64
         import contextlib
         import io
@@ -297,27 +328,6 @@ def _build_worker_script(code_b64: str) -> str:
     )
 
 
-def _limit_resources() -> None:
-    if platform.system() != "Linux":
-        return
-    # اجعل مهلة subprocess هي الحاجز الأول؛ حد CPU أعلى قليلًا يمنع الإنهاء
-    # بإشارة CPU قبل أن نعيد خطأ مهلة واضحًا للمستخدم.
-    resource.setrlimit(
-        resource.RLIMIT_CPU,
-        (int(MAX_EXECUTION_SECONDS) + 2, int(MAX_EXECUTION_SECONDS) + 3),
-    )
-    resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_FILE_BYTES, MAX_FILE_BYTES))
-    resource.setrlimit(resource.RLIMIT_NOFILE, (MAX_OPEN_FILES, MAX_OPEN_FILES))
-    if hasattr(resource, "RLIMIT_NPROC"):
-        try:
-            resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
-        except (OSError, ValueError):
-            pass
-    if hasattr(resource, "RLIMIT_CORE"):
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-
-
 def execute_python_code(code: str) -> str:
     """ينفذ كودًا محدودًا في عملية منفصلة ويعيد stdout/الأخطاء الآمنة."""
     code = code.strip()
@@ -349,7 +359,6 @@ def execute_python_code(code: str) -> str:
             cwd=os.getenv("TMPDIR", "/tmp"),
             env={"PYTHONIOENCODING": "utf-8"},
             start_new_session=True,
-            preexec_fn=_limit_resources if platform.system() == "Linux" else None,
         )
         try:
             stdout, _ = process.communicate(timeout=MAX_EXECUTION_SECONDS)
