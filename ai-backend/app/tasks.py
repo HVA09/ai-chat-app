@@ -36,6 +36,7 @@ from app.notifications import notify
 from app.services.agent_runtime import AgentRuntime, get_agent_configuration_version, get_agent_tool_policy_snapshot
 from app.services.ai_providers.factory import get_provider
 from app.services.ai_service import get_ai_reply
+from app.services.posthog_analytics import flush_pending_events
 from app.services.email_service import send_email
 from app.dependencies import enforce_ai_cost_budget, get_daily_ai_limit
 
@@ -796,7 +797,12 @@ def _ensure_ai_quota(user: User, workspace: Workspace, db) -> None:
 def _scheduled_task_ai_reply(db, prompt: str, model: str, distinct_id: str | None = None, session_id: str | None = None):
     """Release read-only quota/session work before waiting for the AI provider."""
     commit_and_release_connection(db)
-    return asyncio.run(get_ai_reply(prompt, [], model, distinct_id=distinct_id, session_id=session_id))
+    async def run_with_capture_flush():
+        reply = await get_ai_reply(prompt, [], model, distinct_id=distinct_id, session_id=session_id)
+        await flush_pending_events()
+        return reply
+
+    return asyncio.run(run_with_capture_flush())
 
 
 def _execute_scheduled_task(
