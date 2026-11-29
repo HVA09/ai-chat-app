@@ -908,6 +908,7 @@ def test_project_archive_collision_contract_preserves_existing_content(
         title="Archive collision",
     )
     db_session.add_all([existing, conversation])
+    project_id = project.id
     db_session.commit()
     db_session.refresh(conversation)
 
@@ -930,7 +931,10 @@ def test_project_archive_collision_contract_preserves_existing_content(
     assert "رفض الاستبدال التلقائي" in rejected.content
     db_session.expire_all()
     assert (
-        db_session.query(ProjectFile).filter(ProjectFile.id == existing.id).one().content
+        db_session.query(ProjectFile).filter(
+            ProjectFile.project_id == project_id,
+            ProjectFile.path == "src/main.py",
+        ).one().content
         == "print('edited after archive was prepared')"
     )
     assert db_session.query(FileAttachment).filter(
@@ -975,6 +979,9 @@ def test_project_archive_collision_contract_preserves_existing_content(
     assert accepted.succeeded is True
     db_session.expire_all()
     assert (
-        db_session.query(ProjectFile).filter(ProjectFile.id == existing.id).one().content
+        db_session.query(ProjectFile).filter(
+            ProjectFile.project_id == project_id,
+            ProjectFile.path == "src/main.py",
+        ).one().content
         == "print('new')"
     )
