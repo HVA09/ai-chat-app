@@ -203,7 +203,8 @@ def test_soft_deleted_conversation_blocks_shares_until_restored(
     assert client.get(f"/shared-conversations/{plain_token}").status_code == 404
     assert client.get(f"/shared-conversations/{protected_token}").status_code == 404
     assert client.post(
-        f"/shared-conversations/{plain_token}/access", json={"password": ""}
+        f"/shared-conversations/{plain_token}/access",
+        json={"password": "StrongPass123"},
     ).status_code == 404
     assert client.post(
         f"/shared-conversations/{protected_token}/access",
