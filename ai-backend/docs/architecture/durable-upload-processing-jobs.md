@@ -1,6 +1,6 @@
 # Durable Upload Processing Jobs — Architecture and Rollout
 
-**Status:** implementation in progress in PR #767; dispatcher helper and tests added, not scheduled or enabled in production  
+**Status:** implementation in progress in PR #767; schema, dispatcher helper, extraction/index worker functions, and parser supervisor are present but not registered or enabled in production  
 **Scope:** AI Chat App backend upload extraction, RAG indexing, and safe recovery  
 **Non-goals:** enabling destructive reconciliation, changing production infrastructure, or changing current API behavior in this document
 
@@ -199,20 +199,20 @@ Use PostgreSQL integration tests for row locks, conditional updates, unique cons
 
 ## 10. Safe implementation sequence
 
-1. **Schema and service layer:** add the job model/migration, state-transition service, idempotency constraints, and unit/PostgreSQL tests. No worker is enabled yet.
-2. **Outbox dispatcher:** add bounded dispatch and duplicate-publication tests. Keep it disabled in production until explicitly configured.
-3. **Extraction worker:** add storage-backed input, isolated bounded parsing, child-termination tests, and atomic extraction completion.
-4. **Index worker:** use the existing prepare/persist RAG split with generation checks and idempotency tests.
-5. **API/UI contract:** add truthful processing status and preserve existing upload/list/download behavior; test mobile and web clients.
-6. **Worker deployment definition:** add a separate Render worker definition as a reviewed configuration change only. Do not apply it or change production environment variables in this implementation branch.
-7. **Operational verification:** staging-only isolated test bucket/database, worker-loss drills, metrics, bounded retries, and rollback plan.
-8. **Cleanup design review:** only after the preceding evidence exists; cleanup remains disabled until independent review and destructive-path acceptance tests pass.
+1. **Schema and service layer — implemented in this branch:** the job model/migration, state-transition service, idempotency constraints, and PostgreSQL/unit tests are present. The migration graph has passed the latest recorded CI migration checks.
+2. **Outbox dispatcher helper — implemented but inactive:** bounded row selection, `SKIP LOCKED`, duplicate-delivery semantics, and tests exist. There is no production broker adapter with an enforced finite publish timeout, and no dispatcher is scheduled.
+3. **Extraction worker — implemented but inactive:** it materializes storage-backed input, invokes `extract_text_isolated(...)`, renews the processing fence independently, and commits only under the current generation/token.
+4. **Index worker — implemented but inactive:** it prepares embeddings outside the DB checkout and revalidates source fingerprint, lease, and job fence before persisting.
+5. **API/UI contract — not cut over:** the HTTP upload route still performs extraction and indexing synchronously. The durable worker path has not replaced that request path; truthful asynchronous processing state is not yet a live client contract.
+6. **Worker deployment definition — not added or applied:** any separate Render worker definition requires its own reviewed configuration change. No production environment variables are changed here.
+7. **Operational verification — outstanding:** isolated staging-equivalent storage/database tests, worker-loss drills, metrics, bounded broker retries, and rollback evidence remain required.
+8. **Cleanup design review — outstanding:** cleanup/reconciliation remains disabled until independent review and destructive-path acceptance tests pass.
 
 ## 10A. Enforceable parser supervision — implementation gate
 
-The current upload worker still calls `extract_text(...)` in-process; the standalone supervisor primitive is **not wired into that worker**. Its 300-second job lease is **not** a parser deadline, and a failed post-parse heartbeat only prevents persistence; it does not stop a parser that is still running.
+The inactive extraction worker now calls `extract_text_isolated(...)` through the spawned parser supervisor, with a 60-second parser timeout and an independent heartbeat callback. The HTTP upload route is still the active synchronous path and continues to call `extract_text(...)` and index within the request; it has not been cut over to the durable worker. The worker's 600-second maximum job-lifetime checks and 300-second processing lease do not replace a hard request deadline or prove termination of unrelated descendants.
 
-The standalone supervisor now installs Linux `PR_SET_PDEATHSIG(SIGKILL)` in the spawned parser child before parsing and checks the expected parent PID after installation to close the setup race. Unsupported platforms and a failed `prctl` setup fail closed before parser execution. A Linux process-level regression test terminates the supervising parent and verifies the child is no longer executable. This guarantee is scoped to the direct parser child only; it does not establish a hard overall job lifetime, worker-runtime supervision, descendant-process containment, credential isolation, or the complete no-persist/no-reclaim/no-delete matrix. A child or native parser library may create descendants that are not automatically covered by the direct child's parent-death signal; process-tree containment requires a separate OS-level mechanism and regression test. Do not wire this primitive into the worker or change the upload route until the remaining gates are implemented and verified.
+The supervisor installs Linux `PR_SET_PDEATHSIG(SIGKILL)` in the spawned parser child before parsing and checks the expected parent PID after installation to close the setup race. Unsupported platforms and a failed `prctl` setup fail closed before parser execution. The worker also has bounded timeout, terminate/kill/join handling, a real forced-kill/reap regression test, and bounded result IPC. The guarantee remains scoped to the direct parser child: it does not establish descendant-process containment or a reduced-privilege credential sandbox. The spawned child inherits the parent environment and OS identity/permissions. A native parser library or child code may create descendants not covered by the direct child's parent-death signal. Do not register the worker or change the active synchronous upload path until the remaining OS-boundary, broker-timeout, and failure-matrix gates are implemented and independently reviewed.
 
 ### Required parent/child contract
 
@@ -236,7 +236,7 @@ The standalone supervisor now installs Linux `PR_SET_PDEATHSIG(SIGKILL)` in the 
 - Child IPC failure, malformed result, oversized result, and parser exception are sanitized and bounded.
 - Account deletion racing with extraction cannot permit a child result to recreate or mutate attachment/index state.
 
-A process supervisor can prove only that its parser child has exited; it does not prove that unrelated external provider or storage operations have stopped. Keep parser execution separate from embedding/provider calls and object-storage mutation. The existing worker must remain unregistered and the synchronous route unchanged until these tests and the later integration review pass.
+A process supervisor can prove only that its parser child has exited; it does not prove that unrelated external provider or storage operations or parser descendants have stopped. The extraction worker keeps embedding/provider calls outside the parser child, and both worker stages remain unregistered. The HTTP upload route remains synchronous and active; no production worker, dispatcher, or cleanup consumer is enabled.
 
 ## 11. Explicit non-changes for this PR step
 
@@ -245,4 +245,4 @@ A process supervisor can prove only that its parser child has exited; it does no
 - No automatic PR merge or bypass of branch protection/review requirements.
 - No claim that this design document itself fixes the current synchronous request path.
 
-**Acceptance for the next code change:** implement the isolated parser supervisor and its kill/reap, heartbeat-loss, bounded-output, and fail-closed tests without registering a Celery task or changing the HTTP upload route. Run the full backend suite and CodeQL on the exact commit. Broker wiring, index-worker implementation, API/UI state changes, and any deployment remain later separately reviewed stages.
+**Acceptance for the next code change:** close the remaining direct-child/process-tree and inherited-privilege decision, enforce a finite publish timeout in the actual broker adapter before scheduling the dispatcher, and complete the PostgreSQL no-persist/no-reclaim/no-delete and account-deletion/heartbeat/index race matrix. Run the full backend suite, CodeQL, and E2E checks on the exact head. Keep both worker stages, dispatcher, and cleanup/reconciliation inactive until independent review approves a separately planned runtime cutover.
