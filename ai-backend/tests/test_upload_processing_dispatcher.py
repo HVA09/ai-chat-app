@@ -231,24 +231,27 @@ def test_broker_acceptance_followed_by_caller_rollback_keeps_job_pending(
     job = _make_job(
         client, db_session, "upload-dispatch-rollback@example.com"
     )
+    job_id = job.id
     db_session.commit()
     published = []
 
     dispatched = dispatch_upload_processing_jobs(
-        db_session, publish=lambda job_id: published.append(job_id)
+        db_session, publish=lambda published_id: published.append(published_id)
     )
 
-    assert dispatched == [job.id]
-    assert published == [job.id]
-    db_session.refresh(job)
-    assert job.status == "queued"
+    assert dispatched == [job_id]
+    assert published == [job_id]
+    queued = db_session.get(UploadProcessingJob, job_id)
+    assert queued is not None
+    assert queued.status == "queued"
 
     # Simulate a caller crash before commit.
     db_session.rollback()
-    db_session.refresh(job)
-    assert job.status == "pending_dispatch"
-    assert job.generation == 0
-    assert job.owner_token_hash is None
+    restored = db_session.get(UploadProcessingJob, job_id)
+    assert restored is not None
+    assert restored.status == "pending_dispatch"
+    assert restored.generation == 0
+    assert restored.owner_token_hash is None
 
 
 def test_partial_batch_failure_rolls_back_earlier_queued_transitions(
@@ -256,6 +259,7 @@ def test_partial_batch_failure_rolls_back_earlier_queued_transitions(
 ):
     first = _make_job(client, db_session, "upload-dispatch-batch-a@example.com")
     second = _make_job(client, db_session, "upload-dispatch-batch-b@example.com")
+    first_id, second_id = first.id, second.id
     db_session.commit()
     published = []
 
@@ -272,10 +276,11 @@ def test_partial_batch_failure_rolls_back_earlier_queued_transitions(
     # Both messages were accepted by the broker, but the transaction did not
     # commit. Rollback restores both rows to their retryable state; duplicate
     # delivery is absorbed by job fencing after a later successful publish.
-    assert published == [first.id, second.id]
+    assert published == [first_id, second_id]
     db_session.rollback()
-    for job in (first, second):
-        db_session.refresh(job)
-        assert job.status == "pending_dispatch"
-        assert job.generation == 0
-        assert job.owner_token_hash is None
+    for job_id in (first_id, second_id):
+        restored = db_session.get(UploadProcessingJob, job_id)
+        assert restored is not None
+        assert restored.status == "pending_dispatch"
+        assert restored.generation == 0
+        assert restored.owner_token_hash is None
