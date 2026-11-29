@@ -7,6 +7,7 @@ from sqlalchemy import select
 
 from app.models import User
 from app.services import storage
+from app.services.file_read_leases import has_active_file_read_leases
 from app.models.file_attachment import FileAttachment
 from app.models.upload_processing_job import UploadProcessingJob
 from app.services.file_text_extractor import FileTextExtractionError
@@ -90,6 +91,7 @@ def test_extraction_worker_persists_result_and_enqueues_index_job(
     monkeypatch.setattr(worker, "extract_text_isolated", lambda *_args, **_kwargs: "  extracted text  ")
 
     assert process_upload_extraction_job(db_session, job_id=job.id) is True
+    assert has_active_file_read_leases(attachment.id) is False
 
     db_session.refresh(attachment)
     db_session.refresh(job)
