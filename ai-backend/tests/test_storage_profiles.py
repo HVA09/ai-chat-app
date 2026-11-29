@@ -1,9 +1,13 @@
 """Tests for immutable storage-profile identity capture."""
+import hashlib
 import os
+import uuid
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import update
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 
 from app.config import settings
 from app.services import storage_profiles
@@ -124,3 +128,53 @@ def test_concurrent_profile_creation_converges_to_one_postgres_row(
                 StorageProfile.root_path == str(tmp_path / "concurrent-profile")
             ).delete(synchronize_session=False)
             session.commit()
+
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("id", hashlib.sha256(uuid.uuid4().bytes).hexdigest()),
+        ("provider", "s3"),
+        ("bucket", "replacement-bucket"),
+        ("endpoint_url", "https://replacement.example.test"),
+        ("region", "eu-west-1"),
+        ("root_path", "/replacement/storage"),
+        ("credential_ref", "env:REPLACEMENT_CREDENTIALS"),
+    ],
+)
+def test_storage_profile_identity_cannot_be_rewritten_in_postgres(
+    db_session, tmp_path, field, value
+):
+    """A database trigger must protect every field used to route stored objects."""
+    from app.models.storage_profile import StorageProfile
+
+    profile_id = hashlib.sha256(uuid.uuid4().bytes).hexdigest()
+    original_root = str(tmp_path / "immutable-storage")
+    db_session.add(
+        StorageProfile(
+            id=profile_id,
+            provider="local",
+            bucket=None,
+            endpoint_url=None,
+            region=None,
+            root_path=original_root,
+            credential_ref=None,
+        )
+    )
+    db_session.flush()
+
+    with pytest.raises(IntegrityError, match="storage profile identity is immutable"):
+        with db_session.begin_nested():
+            db_session.execute(
+                update(StorageProfile)
+                .where(StorageProfile.id == profile_id)
+                .values(**{field: value})
+            )
+
+    db_session.expire_all()
+    stored = db_session.get(StorageProfile, profile_id)
+    assert stored is not None
+    assert stored.id == profile_id
+    assert stored.provider == "local"
+    assert stored.root_path == original_root
