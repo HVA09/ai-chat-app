@@ -276,7 +276,13 @@ def test_partial_batch_failure_rolls_back_earlier_queued_transitions(
     # Both messages were accepted by the broker, but the transaction did not
     # commit. Rollback restores both rows to their retryable state; duplicate
     # delivery is absorbed by job fencing after a later successful publish.
-    assert published == [first_id, second_id]
+    # SQL orders by availability/creation timestamps and then UUID. Rows
+    # created in the same transaction can share timestamps, so UUID order is
+    # not guaranteed to match the local variable creation order. The contract
+    # here is that both distinct jobs were published before the failed batch
+    # transaction was rolled back, not their relative order.
+    assert len(published) == 2
+    assert set(published) == {first_id, second_id}
     db_session.rollback()
     for job_id in (first_id, second_id):
         restored = db_session.get(UploadProcessingJob, job_id)
