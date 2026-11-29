@@ -30,6 +30,7 @@ from app.models.project_file import ProjectFile
 from app.models.user import User
 from app.schemas.project_files import ProjectFileCreate
 from app.services.project_access import can_edit_project, can_read_project
+from app.services.file_read_leases import leased_materialize_file
 from app.services.tools.calculator import CalculatorError, calculate_expression
 from app.services.tools.code_execution import (
     CodeExecutionError,
@@ -292,11 +293,11 @@ async def _analyze_data(arguments: dict[str, Any], context: ToolContext) -> Tool
             / str(context.current_user.id)
             / attachment.stored_filename
         )
-        # Attachment metadata is loaded; release its read transaction before
-        # opening the remote object-storage stream.
-        commit_and_release_connection(context.db)
+        # Acquire and commit a durable reader lease before remote materialization.
+        # The lease protects the attachment from account/file cleanup while the
+        # external storage read and analysis are in progress.
         try:
-            with materialize_file(attachment.object_key, fallback_path) as path:
+            with leased_materialize_file(attachment, context.db, fallback_path) as path:
                 data_file = DataFile(
                     path=path,
                     original_filename=attachment.original_filename,
