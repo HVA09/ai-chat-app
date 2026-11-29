@@ -88,3 +88,23 @@ def test_safe_python_rejects_comprehensions_and_callable_attributes():
 def test_safe_python_limits_output_size():
     result = execute_python_code("print('x' * 20000)")
     assert len(result) <= 12000
+
+
+def test_safe_python_rejects_ast_with_too_many_nodes():
+    code = "values = [" + ",".join(["1"] * 2200) + "]"
+    try:
+        execute_python_code(code)
+    except CodeExecutionError as exc:
+        assert "تعقيد البنية" in str(exc)
+    else:
+        raise AssertionError("oversized AST was accepted")
+
+
+def test_safe_python_rejects_excessive_ast_depth():
+    code = "value = " + "not " * 80 + "True"
+    try:
+        execute_python_code(code)
+    except CodeExecutionError as exc:
+        assert "تداخل البنية" in str(exc)
+    else:
+        raise AssertionError("deep AST was accepted")
