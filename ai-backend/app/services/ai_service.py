@@ -207,7 +207,6 @@ async def stream_ai_reply(
     stream_started_at = time.perf_counter()
     emitted = False
     output_chars = 0
-    selected_provider_name = primary_provider_name
     primary_error: Exception | None = None
 
     # Resolve fallback before the first provider wait so the primary deadline can
@@ -290,6 +289,7 @@ async def stream_ai_reply(
             first_chunk_timeout,
             subsequent_chunk_timeout,
         ):
+            output_chars += len(chunk)
             if on_provider_selected is not None:
                 on_provider_selected(fallback_provider_name)
                 on_provider_selected = None
