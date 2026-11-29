@@ -85,9 +85,13 @@ def register(payload: UserCreate, db: Session = Depends(get_db)):
     existing = db.query(User).filter(User.email == payload.email).first()
     if existing:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="البريد مسجل مسبقًا")
-    initial_admin = (settings.INITIAL_ADMIN_EMAIL or "").strip().lower()
-    is_initial_admin = bool(initial_admin and payload.email.lower() == initial_admin)
-    user = User(email=payload.email, hashed_password=hash_password(payload.password), role=UserRole.admin if is_initial_admin else UserRole.user)
+    # Public registration never grants privileged roles. The configured bootstrap
+    # administrator is promoted only after proving control of the email address.
+    user = User(
+        email=payload.email,
+        hashed_password=hash_password(payload.password),
+        role=UserRole.user,
+    )
     db.add(user)
     db.flush()
 
@@ -104,7 +108,7 @@ def register(payload: UserCreate, db: Session = Depends(get_db)):
 
     db.commit()
     db.refresh(user)
-    log_event(db, "register", f"مستخدم جديد: {user.email} (admin={is_initial_admin})", user.id)
+    log_event(db, "register", f"مستخدم جديد: {user.email}", user.id)
     token = create_email_verification_token(user.id)
     jti = decode_token(token).get("jti")
     if not jti or not remember_email_verification_token(jti, 24 * 3600):
@@ -157,7 +161,7 @@ def login(
         raise HTTPException(status_code=503, detail="خدمة الجلسات غير متاحة مؤقتًا")
     _create_session_record(db=db, user=user, refresh_token=refresh_token, request=request, now=now)
     db.commit()
-    access_token = create_access_token(user.id, user.token_version)
+    access_token = create_access_token(user.id, user.token_version, session_jti=jti)
     _set_session_cookies(response, access_token, refresh_token)
     log_event(db, "login", f"تسجيل دخول ناجح: {user.email}", user.id)
     return _token_response(access_token, refresh_token)
@@ -211,7 +215,7 @@ def refresh(request: Request, response: Response, db: Session = Depends(get_db))
         old_session.revoked_at = now
     _create_session_record(db=db, user=user, refresh_token=new_refresh_token, request=request, now=now)
     db.commit()
-    new_access_token = create_access_token(user.id, user.token_version)
+    new_access_token = create_access_token(user.id, user.token_version, session_jti=new_jti)
     _set_session_cookies(response, new_access_token, new_refresh_token)
     return _token_response(new_access_token, new_refresh_token)
 
@@ -367,6 +371,9 @@ def confirm_email_verification(payload: EmailVerificationConfirm, db: Session = 
     if user is None:
         raise invalid
     user.is_email_verified = True
+    initial_admin = (settings.INITIAL_ADMIN_EMAIL or "").strip().lower()
+    if initial_admin and user.email.strip().lower() == initial_admin:
+        user.role = UserRole.admin
     db.commit()
     log_event(db, "email_verified", f"تم تأكيد بريد: {user.email}", user.id)
     return {"detail": "تم تأكيد البريد الإلكتروني بنجاح"}

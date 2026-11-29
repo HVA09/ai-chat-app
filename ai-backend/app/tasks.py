@@ -2,11 +2,13 @@
 مهام خلفية (Celery) — البريد الإلكتروني + تنفيذ مهام AI المجدولة.
 """
 import asyncio
+import os
 import ssl
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 
 from app.database import SessionLocal, commit_and_release_connection
@@ -21,6 +23,7 @@ from app.models.scheduled_task import (
 )
 from app.models.scheduled_task_run import ScheduledTaskRun, ScheduledTaskRunStatus
 from app.models.usage_log import UsageLog
+from app.models.webhook_delivery import WebhookDelivery
 from app.models.user import User, UserRole
 from app.models.workspace import Workspace, WorkspaceMember
 from app.services.workspace_rbac import has_workspace_permission
@@ -42,18 +45,45 @@ class AgentJobPaused(Exception):
     """Raised when a persistent Agent job is paused cooperatively."""
 
 
+class AgentJobAccessRevoked(Exception):
+    """Raised when the job owner loses workspace access during execution."""
+
+
+def _assert_agent_job_membership(db, job_id: int) -> None:
+    job = db.get(AgentJob, job_id)
+    if job is None:
+        raise AgentJobAccessRevoked("مهمة الوكيل لم تعد متاحة.")
+    user = db.get(User, job.user_id)
+    membership = (
+        db.query(WorkspaceMember)
+        .filter(
+            WorkspaceMember.workspace_id == job.workspace_id,
+            WorkspaceMember.user_id == job.user_id,
+        )
+        .first()
+    )
+    if user is None or not user.is_active or membership is None:
+        raise AgentJobAccessRevoked("فُقدت صلاحية الوصول إلى مساحة العمل أثناء التنفيذ.")
+
+
 async def _agent_job_event_sink(db, job_id: int, event: dict) -> None:
     if event.get("type") not in {
         "runtime_round_start",
         "runtime_start",
+        "provider_request_start",
+        "provider_response_received",
+        "tool_execution_start",
+        "tool_execution_complete",
+        "runtime_complete",
         "start",
         "result",
     }:
         return
 
+    _assert_agent_job_membership(db, job_id)
     job = db.get(AgentJob, job_id)
     if job is None:
-        return
+        raise AgentJobAccessRevoked("مهمة الوكيل لم تعد متاحة.")
     if job.pause_requested or job.status == "paused":
         raise AgentJobPaused("تم إيقاف مهمة الوكيل مؤقتًا.")
     if job.cancel_requested or job.status == "cancelled":
@@ -276,6 +306,7 @@ def _execute_agent_workflow(db, job, user, workspace, conversation, provider, ev
                     db=db,
                 )
             )
+            _assert_agent_job_membership(db, job.id)
             total_input_tokens += result.input_tokens or 0
             total_output_tokens += result.output_tokens or 0
             sources.extend(result.sources or [])
@@ -431,6 +462,33 @@ def _execute_agent_job(job_id: int, db=None) -> None:
             db.commit()
             return
 
+        # A worker may proceed only if it atomically claims a queued job.
+        # A duplicate delivery observing running/paused/terminal state exits.
+        claimed = (
+            db.query(AgentJob)
+            .filter(
+                AgentJob.id == job_id,
+                AgentJob.status == "queued",
+                AgentJob.pause_requested.is_(False),
+                AgentJob.cancel_requested.is_(False),
+            )
+            .update(
+                {
+                    AgentJob.status: "running",
+                    AgentJob.started_at: now,
+                    AgentJob.finished_at: None,
+                    AgentJob.error: None,
+                },
+                synchronize_session=False,
+            )
+        )
+        if claimed != 1:
+            # Do not roll back caller-owned work when another worker already claimed it.
+            db.commit()
+            return
+        db.commit()
+        db.refresh(job)
+
         user = db.get(User, job.user_id)
         workspace = db.get(Workspace, job.workspace_id)
         conversation = db.get(Conversation, job.conversation_id)
@@ -473,10 +531,6 @@ def _execute_agent_job(job_id: int, db=None) -> None:
 
         model = workspace.default_ai_model
         provider = get_provider(model)
-        job.status = "running"
-        job.started_at = now
-        job.finished_at = None
-        job.error = None
         _save_agent_job_checkpoint(
             db,
             job,
@@ -499,9 +553,10 @@ def _execute_agent_job(job_id: int, db=None) -> None:
             event_sink,
         )
 
+        _assert_agent_job_membership(db, job.id)
         refreshed_job = db.get(AgentJob, job.id)
         if refreshed_job is None:
-            return
+            raise AgentJobAccessRevoked("مهمة الوكيل لم تعد متاحة.")
         if refreshed_job.cancel_requested:
             refreshed_job.status = "cancelled"
             refreshed_job.finished_at = datetime.now(timezone.utc)
@@ -569,6 +624,44 @@ def _execute_agent_job(job_id: int, db=None) -> None:
         )
         db.commit()
 
+    except AgentJobAccessRevoked as exc:
+        # The result is not persisted until after the post-runtime authorization check.
+        # Keep the revoked membership change visible and finalize the job in this
+        # transaction; rolling back the session can also discard the claimed job row
+        # when the caller owns an outer transaction/savepoint.
+        job = db.get(AgentJob, job_id)
+        if job is not None:
+            job.status = "failed"
+            job.error = str(exc)[:1000]
+            job.finished_at = datetime.now(timezone.utc)
+            job.result_text = None
+            job.result_sources = None
+            job.input_tokens = None
+            job.output_tokens = None
+            for step in (
+                db.query(AgentWorkflowStep)
+                .filter(AgentWorkflowStep.agent_job_id == job.id)
+                .all()
+            ):
+                step.result_text = None
+                step.result_sources = None
+                if step.status == "running":
+                    step.status = "failed"
+                    step.error = "توقّف التنفيذ بعد سحب صلاحية مساحة العمل."
+            _save_agent_job_checkpoint(
+                db,
+                job,
+                phase="failed",
+                attempt=job.retry_count,
+                detail=job.error,
+            )
+            _sync_scheduled_agent_run(
+                db,
+                job,
+                succeeded=False,
+                error=job.error,
+            )
+            db.commit()
     except AgentJobPaused:
         job = db.get(AgentJob, job_id)
         if job is not None:
@@ -1009,6 +1102,62 @@ def _run_due_scheduled_tasks() -> None:
         _execute_scheduled_task(task_id, run_id)
 
 
+def _run_webhook_delivery_outbox_batch(batch_size: int = 50) -> int:
+    """Re-enqueue due webhook deliveries and recover abandoned sends."""
+    now = datetime.now(timezone.utc)
+    stale_sending_before = now - timedelta(minutes=15)
+    db = SessionLocal()
+    try:
+        deliveries = (
+            db.query(WebhookDelivery)
+            .filter(
+                or_(
+                    and_(
+                        WebhookDelivery.status == "queued",
+                        or_(
+                            WebhookDelivery.next_attempt_at.is_(None),
+                            WebhookDelivery.next_attempt_at <= now,
+                        ),
+                    ),
+                    and_(
+                        WebhookDelivery.status == "sending",
+                        WebhookDelivery.updated_at <= stale_sending_before,
+                    ),
+                )
+            )
+            .order_by(WebhookDelivery.created_at.asc(), WebhookDelivery.id.asc())
+            .with_for_update(skip_locked=True)
+            .limit(max(1, min(batch_size, 200)))
+            .all()
+        )
+        delivery_ids = []
+        for delivery in deliveries:
+            if delivery.status == "sending":
+                # Legacy/stale sending rows are recoverable only after the
+                # bounded HTTP timeout plus a conservative safety interval.
+                delivery.status = "queued"
+                delivery.next_attempt_at = now
+            delivery_ids.append(delivery.id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Could not claim webhook delivery outbox rows")
+        raise
+    finally:
+        db.close()
+
+    for delivery_id in delivery_ids:
+        try:
+            deliver_webhook_task.delay(delivery_id)
+        except Exception:
+            # Keep the durable row queued; the next Beat pass will retry enqueue.
+            logger.warning(
+                "Could not enqueue webhook delivery %s; it remains in the outbox",
+                delivery_id,
+            )
+    return len(delivery_ids)
+
+
 def _redis_ssl_options(redis_url: str) -> dict | None:
     """Require verified TLS only for Redis URLs that explicitly use rediss://."""
     if urlsplit(redis_url).scheme.lower() != "rediss":
@@ -1042,8 +1191,15 @@ try:
         "run-due-scheduled-tasks": {
             "task": "run_due_scheduled_tasks",
             "schedule": 60.0,
-        }
+        },
     }
+    # Recovery remains opt-in: do not add a new periodic worker/scheduler
+    # to existing deployments until the operator explicitly enables it.
+    if os.getenv("WEBHOOK_DELIVERY_RECOVERY_ENABLED", "").strip().lower() == "true":
+        celery_app.conf.beat_schedule["recover-webhook-deliveries"] = {
+            "task": "recover_webhook_deliveries",
+            "schedule": 60.0,
+        }
 
     @celery_app.task(name="send_email_task")
     def send_email_task(to: str, subject: str, body: str) -> None:
@@ -1068,6 +1224,10 @@ try:
     def run_due_scheduled_tasks() -> None:
         _run_due_scheduled_tasks()
 
+    @celery_app.task(name="recover_webhook_deliveries")
+    def recover_webhook_deliveries() -> int:
+        return _run_webhook_delivery_outbox_batch()
+
     _CELERY_AVAILABLE = True
 except ImportError:
     celery_app = None
@@ -1075,6 +1235,7 @@ except ImportError:
     execute_scheduled_task = None
     execute_agent_job = None
     run_due_scheduled_tasks = None
+    recover_webhook_deliveries = None
     _CELERY_AVAILABLE = False
     logger.info("مكتبة celery غير مثبّتة — المهام الخلفية غير مفعّلة")
 

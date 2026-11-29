@@ -105,8 +105,8 @@ def enqueue_upload_cleanup_intent(
         attempt_count=0,
         next_attempt_at=datetime.now(timezone.utc),
     )
-    # Isolate the insert so a uniqueness race cannot roll back unrelated
-    # work owned by the caller's outer transaction.
+    # Isolate the unique-key race in a SAVEPOINT. A full Session.rollback()
+    # would also discard unrelated work owned by the caller.
     try:
         with db.begin_nested():
             db.add(intent)

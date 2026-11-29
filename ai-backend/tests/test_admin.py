@@ -4,14 +4,32 @@
 from unittest.mock import AsyncMock
 
 from app.config import settings as app_settings
+from app.auth import routes as auth_routes_module
 from app.routers import chat as chat_router_module
 from app.services.ai_providers.base import AIReply
 
 
 def _register_and_login(client, email, password="StrongPass123", admin=False):
+    verification_tokens = []
+    original_sender = auth_routes_module.send_verification_email
+    auth_routes_module.send_verification_email = (
+        lambda recipient, token: verification_tokens.append(token)
+    )
+    try:
+        if admin:
+            app_settings.INITIAL_ADMIN_EMAIL = email
+        client.post("/auth/register", json={"email": email, "password": password})
+    finally:
+        auth_routes_module.send_verification_email = original_sender
+
     if admin:
-        app_settings.INITIAL_ADMIN_EMAIL = email
-    client.post("/auth/register", json={"email": email, "password": password})
+        assert len(verification_tokens) == 1
+        verified = client.post(
+            "/auth/verify-email/confirm",
+            json={"token": verification_tokens[0]},
+        )
+        assert verified.status_code == 200
+
     login_response = client.post("/auth/login", json={"email": email, "password": password})
     assert login_response.status_code == 200
     return client.cookies.get("access_token")
@@ -512,3 +530,42 @@ def test_non_admin_cannot_manage_plans(client):
         "/admin/plans",
         headers={"Authorization": f"Bearer {token}"},
     ).status_code == 403
+
+
+
+def test_admin_disable_and_reactivate_invalidates_old_access_tokens(client):
+    admin_token = _register_and_login(client, "state-admin@example.com", admin=True)
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    target_token = _register_and_login(client, "state-target@example.com")
+    target = client.get(
+        "/users/me", headers={"Authorization": f"Bearer {target_token}"}
+    ).json()
+
+    disabled = client.patch(
+        f"/admin/users/{target['id']}",
+        json={"is_active": False},
+        headers=admin_headers,
+    )
+    assert disabled.status_code == 200
+    assert disabled.json()["is_active"] is False
+    assert client.get(
+        "/users/me", headers={"Authorization": f"Bearer {target_token}"}
+    ).status_code == 401
+
+    reactivated = client.patch(
+        f"/admin/users/{target['id']}",
+        json={"is_active": True},
+        headers=admin_headers,
+    )
+    assert reactivated.status_code == 200
+    assert reactivated.json()["is_active"] is True
+    # Reactivation must not revive the token issued before the account was disabled.
+    assert client.get(
+        "/users/me", headers={"Authorization": f"Bearer {target_token}"}
+    ).status_code == 401
+
+    fresh_login = client.post(
+        "/auth/login",
+        json={"email": "state-target@example.com", "password": "StrongPass123"},
+    )
+    assert fresh_login.status_code == 200

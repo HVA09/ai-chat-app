@@ -3,6 +3,8 @@ import hmac
 
 import pytest
 
+from app import tasks as tasks_module
+
 from app.models.user import User
 from app.models.webhook_delivery import WebhookDelivery
 from app.routers import api_keys as api_keys_router
@@ -221,7 +223,15 @@ def test_delivery_sends_signed_request_and_marks_delivered(db_session, monkeypat
     db_session.add(delivery)
     db_session.commit()
 
-    monkeypatch.setattr(webhook_service, "validate_webhook_url", lambda url: url)
+    monkeypatch.setattr(
+        webhook_service,
+        "_prepare_pinned_webhook_request",
+        lambda url: (
+            "https://93.184.216.34/hook",
+            "example.test",
+            {"sni_hostname": "example.test"},
+        ),
+    )
 
     sent = {}
 
@@ -238,10 +248,11 @@ def test_delivery_sends_signed_request_and_marks_delivered(db_session, monkeypat
         def __exit__(self, *args):
             return False
 
-        def post(self, url, content, headers):
+        def post(self, url, content, headers, extensions=None):
             sent["url"] = url
             sent["content"] = content
             sent["headers"] = headers
+            sent["extensions"] = extensions
             return FakeResponse()
 
     monkeypatch.setattr(webhook_service.httpx, "Client", FakeClient)
@@ -253,3 +264,187 @@ def test_delivery_sends_signed_request_and_marks_delivered(db_session, monkeypat
     assert delivery.response_status == 200
     assert sent["headers"]["X-Webhook-Id"] == "evt_delivery"
     assert sent["headers"]["X-Webhook-Signature"].startswith("sha256=")
+    assert sent["url"] == "https://93.184.216.34/hook"
+    assert sent["headers"]["Host"] == "example.test"
+    assert sent["extensions"] == {"sni_hostname": "example.test"}
+
+
+
+def test_webhook_pinned_request_uses_single_vetted_dns_answer(monkeypatch):
+    calls = []
+
+    def changing_dns(hostname, *args, **kwargs):
+        calls.append(hostname)
+        address = "93.184.216.34" if len(calls) == 1 else "169.254.169.254"
+        return [(2, 1, 6, "", (address, 0))]
+
+    monkeypatch.setattr(webhook_service.socket, "getaddrinfo", changing_dns)
+    pinned_url, host_header, extensions = webhook_service._prepare_pinned_webhook_request(
+        "https://rebind.example.test:8443/hooks?event=created"
+    )
+
+    assert calls == ["rebind.example.test"]
+    assert pinned_url == "https://93.184.216.34:8443/hooks?event=created"
+    assert host_header == "rebind.example.test:8443"
+    assert extensions == {"sni_hostname": "rebind.example.test"}
+
+
+def test_webhook_pinned_request_rejects_mixed_public_and_private_dns(monkeypatch):
+    monkeypatch.setattr(
+        webhook_service.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (2, 1, 6, "", ("93.184.216.34", 0)),
+            (2, 1, 6, "", ("10.0.0.8", 0)),
+        ],
+    )
+
+    with pytest.raises(WebhookValidationError):
+        webhook_service._prepare_pinned_webhook_request(
+            "https://mixed.example.test/hook"
+        )
+
+
+@pytest.mark.parametrize(
+    "url, expected_url, expected_host",
+    [
+        (
+            "https://[2606:4700:4700::1111]/hook",
+            "https://[2606:4700:4700::1111]/hook",
+            "[2606:4700:4700::1111]",
+        ),
+        (
+            "https://93.184.216.34/hook",
+            "https://93.184.216.34/hook",
+            "93.184.216.34",
+        ),
+    ],
+)
+def test_webhook_pinned_request_handles_ip_literals(url, expected_url, expected_host):
+    pinned_url, host_header, extensions = webhook_service._prepare_pinned_webhook_request(url)
+
+    assert pinned_url == expected_url
+    assert host_header == expected_host
+    assert extensions == {}
+
+
+def test_webhook_pinned_request_rejects_malformed_dns_answer(monkeypatch):
+    monkeypatch.setattr(
+        webhook_service.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("not-an-ip-address", 0))],
+    )
+
+    with pytest.raises(WebhookValidationError):
+        webhook_service._prepare_pinned_webhook_request(
+            "https://malformed-dns.example.test/hook"
+        )
+
+
+
+def test_webhook_delivery_outbox_requeues_due_and_recovers_stale_sends(
+    db_session, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+    from app.models.webhook_endpoint import WebhookEndpoint
+
+    user = User(email="webhook-outbox-main@example.com", hashed_password="x")
+    db_session.add(user)
+    db_session.flush()
+    endpoint = WebhookEndpoint(
+        user_id=user.id,
+        name="Outbox",
+        url="https://example.test/hook",
+        secret_encrypted=encrypt_webhook_secret("whsec_outbox"),
+        event_types=["webhook.test"],
+        is_active=True,
+    )
+    db_session.add(endpoint)
+    db_session.flush()
+
+    due = WebhookDelivery(
+        webhook_endpoint_id=endpoint.id,
+        event_id="evt-outbox-due-main",
+        event_type="webhook.test",
+        payload={"kind": "due"},
+        status="queued",
+    )
+    stale = WebhookDelivery(
+        webhook_endpoint_id=endpoint.id,
+        event_id="evt-outbox-stale-main",
+        event_type="webhook.test",
+        payload={"kind": "stale"},
+        status="sending",
+        updated_at=datetime.now(timezone.utc) - timedelta(minutes=20),
+    )
+    future = WebhookDelivery(
+        webhook_endpoint_id=endpoint.id,
+        event_id="evt-outbox-future-main",
+        event_type="webhook.test",
+        payload={"kind": "future"},
+        status="queued",
+        next_attempt_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    db_session.add_all([due, stale, future])
+    db_session.commit()
+
+    queued_ids = []
+
+    class FakeTask:
+        def delay(self, delivery_id):
+            queued_ids.append(delivery_id)
+
+    from sqlalchemy.orm import Session
+
+    worker_session = Session(
+        bind=db_session.connection(),
+        join_transaction_mode="create_savepoint",
+    )
+    monkeypatch.setattr(tasks_module, "SessionLocal", lambda: worker_session)
+    monkeypatch.setattr(tasks_module, "deliver_webhook_task", FakeTask())
+
+    due_id, stale_id = due.id, stale.id
+    assert tasks_module._run_webhook_delivery_outbox_batch() == 2
+    assert set(queued_ids) == {due_id, stale_id}
+    db_session.refresh(stale)
+    assert stale.status == "queued"
+    assert stale.next_attempt_at is not None
+    db_session.refresh(future)
+    assert future.status == "queued"
+
+
+def test_webhook_delivery_ignores_duplicate_task_while_sending(db_session, monkeypatch):
+    from app.models.webhook_endpoint import WebhookEndpoint
+
+    user = User(email="webhook-duplicate-main@example.com", hashed_password="x")
+    db_session.add(user)
+    db_session.flush()
+    endpoint = WebhookEndpoint(
+        user_id=user.id,
+        name="Duplicate",
+        url="https://example.test/hook",
+        secret_encrypted=encrypt_webhook_secret("whsec_duplicate"),
+        event_types=["webhook.test"],
+        is_active=True,
+    )
+    db_session.add(endpoint)
+    db_session.flush()
+    delivery = WebhookDelivery(
+        webhook_endpoint_id=endpoint.id,
+        event_id="evt-duplicate-main",
+        event_type="webhook.test",
+        payload={"hello": "world"},
+        status="sending",
+        attempt_count=1,
+    )
+    db_session.add(delivery)
+    db_session.commit()
+
+    def forbidden_http_client(*args, **kwargs):
+        raise AssertionError("duplicate delivery must not perform HTTP I/O")
+
+    monkeypatch.setattr(webhook_service.httpx, "Client", forbidden_http_client)
+    webhook_service.deliver_webhook_delivery(delivery.id, db=db_session)
+    db_session.refresh(delivery)
+    assert delivery.status == "sending"
+    assert delivery.attempt_count == 1

@@ -17,6 +17,7 @@ from app.config import settings
 from app.database import commit_and_release_connection
 from app.models.conversation import Conversation
 from app.models.user import User, UserRole
+from app.services.prompt_context import safe_context_text
 from app.services.tool_security import wrap_untrusted_tool_output
 from app.services.ai_providers.base import AIToolReply
 from app.services.mcp_client import discover_mcp_tools
@@ -202,10 +203,24 @@ class AgentRuntime:
     def _history(
         messages: list[dict[str, str]] | None, limit: int
     ) -> list[dict[str, str]]:
-        return list(messages or [])[-limit:]
+        selected = list(messages or [])[-limit:]
+        sanitized = []
+        for message in selected:
+            copied = dict(message)
+            content = copied.get("content")
+            if isinstance(content, str):
+                copied["content"] = safe_context_text(content)
+            sanitized.append(copied)
+        return sanitized
 
     @staticmethod
-    def _assistant_tool_message(reply: AIToolReply) -> dict:
+    def _assistant_tool_message(
+        reply: AIToolReply,
+        tool_calls: list[Any] | None = None,
+    ) -> dict:
+        # Preserve only calls that will execute so the next provider request
+        # contains no orphaned tool-call IDs without matching tool results.
+        selected_calls = reply.tool_calls if tool_calls is None else tool_calls
         return {
             "role": "assistant",
             "content": reply.text or None,
@@ -218,7 +233,7 @@ class AgentRuntime:
                         "arguments": json.dumps(call.arguments, ensure_ascii=False),
                     },
                 }
-                for call in reply.tool_calls
+                for call in selected_calls
             ],
         }
 
@@ -318,7 +333,7 @@ class AgentRuntime:
         messages: list[dict] = self._history(
             history, self.limits.max_history_messages
         )
-        messages.append({"role": "user", "content": task})
+        messages.append({"role": "user", "content": safe_context_text(task)})
 
         registry = self.registry_factory()
         # Release the DB checkout before any provider/tool network wait.
@@ -367,11 +382,17 @@ class AgentRuntime:
             available_tools = [] if tool_followups_blocked else tools
             # Every model round is an external wait; any reads/writes from the
             # preceding tool/event boundary must not pin a pool connection here.
+            await self._emit(
+                {"type": "provider_request_start", "run_id": run_id, "round": round_number}
+            )
             commit_and_release_connection(db)
             reply = await self.provider.get_reply_with_tools(
                 messages,
                 available_tools,
                 tool_choice="none" if tool_followups_blocked else "auto",
+            )
+            await self._emit(
+                {"type": "provider_response_received", "run_id": run_id, "round": round_number}
             )
             total_input_tokens += reply.input_tokens or 0
             total_output_tokens += reply.output_tokens or 0
@@ -431,7 +452,7 @@ class AgentRuntime:
                 )
 
             calls = reply.tool_calls[: self.limits.max_tool_calls_per_round]
-            messages.append(self._assistant_tool_message(reply))
+            messages.append(self._assistant_tool_message(reply, calls))
 
             if len(reply.tool_calls) > len(calls):
                 await self._emit(
@@ -445,6 +466,15 @@ class AgentRuntime:
 
             for call_index, call in enumerate(calls, start=1):
                 total_tool_calls += 1
+                await self._emit(
+                    {
+                        "type": "tool_execution_start",
+                        "run_id": run_id,
+                        "round": round_number,
+                        "call_index": call_index,
+                        "name": call.name,
+                    }
+                )
                 result = await self._execute_tool(
                     registry=registry,
                     conversation=conversation,
@@ -455,6 +485,15 @@ class AgentRuntime:
                     run_id=run_id,
                     round_number=round_number,
                     call_index=call_index,
+                )
+                await self._emit(
+                    {
+                        "type": "tool_execution_complete",
+                        "run_id": run_id,
+                        "round": round_number,
+                        "call_index": call_index,
+                        "name": call.name,
+                    }
                 )
                 sources.extend(result.sources)
                 messages.append(
