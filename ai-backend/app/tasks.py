@@ -793,10 +793,10 @@ def _ensure_ai_quota(user: User, workspace: Workspace, db) -> None:
             )
 
 
-def _scheduled_task_ai_reply(db, prompt: str, model: str):
+def _scheduled_task_ai_reply(db, prompt: str, model: str, distinct_id: str | None = None, session_id: str | None = None):
     """Release read-only quota/session work before waiting for the AI provider."""
     commit_and_release_connection(db)
-    return asyncio.run(get_ai_reply(prompt, [], model))
+    return asyncio.run(get_ai_reply(prompt, [], model, distinct_id=distinct_id, session_id=session_id))
 
 
 def _execute_scheduled_task(
@@ -946,7 +946,7 @@ def _execute_scheduled_task(
                     db.commit()
             return
 
-        reply = _scheduled_task_ai_reply(db, task.prompt, ai_model)
+        reply = _scheduled_task_ai_reply(db, task.prompt, ai_model, distinct_id=str(user.id), session_id=str(task.id))
 
         title_prefix = "Scheduled" if not task.prompt.startswith("م") else "مهمة مجدولة"
         title = f"{title_prefix}: {task.prompt[:70]}".strip()
