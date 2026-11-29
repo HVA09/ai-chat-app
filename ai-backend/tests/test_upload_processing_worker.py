@@ -20,6 +20,7 @@ from app.services.upload_processing_jobs import create_upload_processing_job
 from app.services.upload_processing_worker import (
     UploadProcessingWorkerError,
     process_upload_extraction_job,
+    process_upload_index_job,
 )
 
 
