@@ -20,12 +20,13 @@ from app.services.embeddings import EmbeddingServiceError
 from app.services.rag import persist_file_index, prepare_file_index
 from app.models.upload_lease import UploadLease
 from app.models.upload_processing_job import UploadProcessingJob
+from app.services.file_read_leases import leased_materialize_file
 from app.services.file_extraction_supervisor import (
     ExtractionSupervisorError,
     extract_text_isolated,
 )
 from app.services.file_text_extractor import FileTextExtractionError
-from app.services.storage import PreserveMaterializedFile, StorageError, materialize_file
+from app.services.storage import PreserveMaterializedFile, StorageError
 from app.services.upload_processing_jobs import (
     claim_upload_processing_job,
     complete_upload_processing_job,
@@ -182,7 +183,7 @@ def process_upload_extraction_job(db: Session, *, job_id: str) -> bool:
     # Release the DB checkout before materializing remote storage or parsing.
     commit_and_release_connection(db)
     try:
-        with materialize_file(object_key, fallback_path) as local_path:
+        with leased_materialize_file(attachment, db, fallback_path) as local_path:
             extracted = extract_text_isolated(
                 local_path,
                 content_type,
