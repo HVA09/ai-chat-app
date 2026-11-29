@@ -15,6 +15,7 @@ from app.models.file_attachment import FileAttachment
 from app.models.upload_cleanup_intent import UploadCleanupIntent
 from app.models.user import User
 from app.models.upload_lease import UploadLease
+from app.services.storage import StorageError, validate_object_key
 
 
 def _idempotency_key(object_key: str) -> str:
@@ -39,8 +40,10 @@ def enqueue_upload_cleanup_intent(
     the intent remains ownerless and the attachment ownership check still
     fails closed.
     """
-    if not object_key or len(object_key) > 512 or object_key.startswith("/"):
-        raise ValueError("object_key is invalid")
+    try:
+        validate_object_key(object_key)
+    except StorageError as exc:
+        raise ValueError("object_key is invalid") from exc
 
     if (lease_id is None) != (generation is None):
         raise ValueError("lease_id and generation must be provided together")
@@ -62,7 +65,7 @@ def enqueue_upload_cleanup_intent(
         # This prevents a stale processing worker from enqueueing cleanup
         # after a newer generation has taken ownership.
         cleanup_lease = (
-            db.query(UploadLease.id)
+            db.query(UploadLease.id, UploadLease.user_id)
             .filter(
                 UploadLease.id == lease_id,
                 UploadLease.object_key == object_key,
@@ -73,6 +76,12 @@ def enqueue_upload_cleanup_intent(
             .first()
         )
         if cleanup_lease is None:
+            return None
+        # The request owner and the persisted lease owner must agree exactly,
+        # including the intended ownerless case after account deletion. A
+        # lease ID/generation alone is not ownership proof: another account's
+        # cleanup request must never be able to enqueue deletion for this key.
+        if cleanup_lease.user_id != persisted_user_id:
             return None
 
     committed_attachment = (

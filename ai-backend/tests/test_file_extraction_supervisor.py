@@ -494,3 +494,88 @@ def test_force_kill_path_terminates_and_reaps_real_child():
             child.join(timeout=5)
         if child.exitcode is not None:
             child.close()
+
+
+def test_blocked_heartbeat_cannot_extend_parser_deadline(
+    tmp_path: Path, monkeypatch
+):
+    from app.services import file_extraction_supervisor as supervisor
+    import threading
+
+    source = tmp_path / "source.txt"
+    source.write_text("safe", encoding="utf-8")
+    process = _FakeProcess(stops_on_terminate=True)
+    monkeypatch.setattr(
+        supervisor.multiprocessing,
+        "get_context",
+        lambda _method: _FakeSpawnContext(process),
+    )
+    blocker = threading.Event()
+
+    with pytest.raises(ExtractionSupervisorError, match="heartbeat_timeout"):
+        extract_text_isolated(
+            source,
+            "text/plain",
+            heartbeat=lambda: blocker.wait(30),
+            timeout_seconds=0.5,
+            heartbeat_interval_seconds=0.01,
+            heartbeat_timeout_seconds=0.05,
+        )
+
+    blocker.set()
+    assert process.terminate_calls == 1
+    assert process.alive is False
+    assert process.closed is True
+
+
+def test_blocked_heartbeat_is_bounded_and_real_child_is_reaped():
+    from app.services.file_extraction_supervisor import (
+        _run_heartbeat_bounded,
+        _stop_child,
+    )
+    import threading
+
+    context = multiprocessing.get_context("spawn")
+    receive_connection, send_connection = context.Pipe(duplex=False)
+    child = context.Process(
+        target=_ignore_terminate_until_killed,
+        args=(send_connection,),
+    )
+    child.start()
+    send_connection.close()
+    blocker = threading.Event()
+    try:
+        assert receive_connection.poll(5), "child did not become ready"
+        assert receive_connection.recv() is True
+
+        started = time.monotonic()
+        with pytest.raises(ExtractionSupervisorError, match="heartbeat_timeout"):
+            _run_heartbeat_bounded(lambda: blocker.wait(30), 0.2)
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0, "blocked heartbeat was not bounded"
+
+        assert _stop_child(child) is True
+        assert not child.is_alive()
+        assert child.exitcode is not None
+    finally:
+        blocker.set()
+        receive_connection.close()
+        if child.is_alive():
+            child.kill()
+            child.join(timeout=5)
+        if child.exitcode is not None:
+            child.close()
+
+
+def test_heartbeat_timeout_must_be_shorter_than_parser_deadline(tmp_path: Path):
+    source = tmp_path / "source.txt"
+    source.write_text("safe", encoding="utf-8")
+
+    with pytest.raises(ExtractionSupervisorError, match="invalid_supervisor_timing"):
+        extract_text_isolated(
+            source,
+            "text/plain",
+            timeout_seconds=1,
+            heartbeat_interval_seconds=0.1,
+            heartbeat_timeout_seconds=1,
+        )

@@ -1,8 +1,9 @@
 """Spawn-based parser isolation primitives.
 
-This module is deliberately not wired into the upload worker. It bounds one
-parser child, installs Linux parent-death containment before parsing, and
-verifies child exit before returning. Unsupported platforms fail closed.
+It bounds one parser child, installs Linux parent-death containment before
+parsing, and verifies child exit before returning. Unsupported platforms fail
+closed. The durable worker may call this library, but the worker itself is
+still deliberately not wired into any production broker, scheduler, or route.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import multiprocessing
 import os
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -27,6 +29,7 @@ from app.services.storage import PreserveMaterializedFile
 MAX_PARSER_RESULT_BYTES = 128 * 1024
 DEFAULT_PARSER_TIMEOUT_SECONDS = 60.0
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 2.0
+DEFAULT_HEARTBEAT_TIMEOUT_SECONDS = 5.0
 TERMINATE_GRACE_SECONDS = 1.0
 
 
@@ -98,6 +101,44 @@ def _stop_child(process) -> bool:
         return False
 
 
+def _run_heartbeat_bounded(
+    heartbeat: Callable[[], bool],
+    timeout_seconds: float,
+) -> bool:
+    """Run one heartbeat without letting a stalled callback block the deadline.
+
+    The callback may perform database I/O. Running it in a daemon thread keeps
+    the supervisor loop in control of the parser deadline. A callback that
+    outlives its timeout is abandoned (it cannot be safely cancelled) and is
+    treated as a lost lease; the child is stopped and reaped before returning.
+    Callers must provide a callback that is safe to abandon and does not share
+    an active SQLAlchemy Session with this thread.
+    """
+    result: dict[str, object] = {}
+    finished = threading.Event()
+
+    def invoke() -> None:
+        try:
+            result["value"] = heartbeat()
+        except BaseException as exc:  # noqa: BLE001 - propagated below
+            result["error"] = exc
+        finally:
+            finished.set()
+
+    worker = threading.Thread(
+        target=invoke,
+        name="ai-chat-parser-heartbeat",
+        daemon=True,
+    )
+    worker.start()
+    if not finished.wait(timeout_seconds):
+        raise ExtractionSupervisorError("heartbeat_timeout")
+    error = result.get("error")
+    if error is not None:
+        raise error
+    return result.get("value")
+
+
 def extract_text_isolated(
     source_path: str | Path,
     content_type: str,
@@ -106,6 +147,7 @@ def extract_text_isolated(
     max_chars: int = DEFAULT_MAX_CHARS,
     timeout_seconds: float = DEFAULT_PARSER_TIMEOUT_SECONDS,
     heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    heartbeat_timeout_seconds: float | None = None,
 ) -> str | None:
     """Extract in a spawned child, returning only a bounded JSON result.
 
@@ -129,6 +171,17 @@ def extract_text_isolated(
         or not isinstance(heartbeat_interval_seconds, (int, float))
         or heartbeat_interval_seconds <= 0
         or heartbeat_interval_seconds >= timeout_seconds
+    ):
+        raise ExtractionSupervisorError("invalid_supervisor_timing")
+    if heartbeat_timeout_seconds is None:
+        heartbeat_timeout_seconds = min(
+            DEFAULT_HEARTBEAT_TIMEOUT_SECONDS,
+            float(timeout_seconds) / 2,
+        )
+    if (
+        not isinstance(heartbeat_timeout_seconds, (int, float))
+        or heartbeat_timeout_seconds <= 0
+        or heartbeat_timeout_seconds >= timeout_seconds
     ):
         raise ExtractionSupervisorError("invalid_supervisor_timing")
 
@@ -182,7 +235,14 @@ def extract_text_isolated(
 
             if heartbeat is not None and now >= next_heartbeat:
                 try:
-                    renewed = heartbeat()
+                    renewed = _run_heartbeat_bounded(
+                        heartbeat,
+                        float(heartbeat_timeout_seconds),
+                    )
+                except ExtractionSupervisorError as exc:
+                    if not _stop_child(process):
+                        raise PreserveMaterializedFile(path) from exc
+                    raise
                 except Exception as exc:
                     if not _stop_child(process):
                         raise PreserveMaterializedFile(path) from exc
@@ -191,7 +251,13 @@ def extract_text_isolated(
                     if not _stop_child(process):
                         raise PreserveMaterializedFile(path)
                     raise ExtractionSupervisorError("heartbeat_lost")
-                next_heartbeat = now + float(heartbeat_interval_seconds)
+                # A heartbeat that returned only after the hard deadline must
+                # not extend parser execution. Stop and reap before returning.
+                if time.monotonic() >= deadline:
+                    if not _stop_child(process):
+                        raise PreserveMaterializedFile(path)
+                    raise ExtractionSupervisorError("parser_timeout")
+                next_heartbeat = time.monotonic() + float(heartbeat_interval_seconds)
     finally:
         receive_connection.close()
         if not started:

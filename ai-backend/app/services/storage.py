@@ -51,6 +51,11 @@ def _validate_object_key(object_key: str) -> None:
         raise StorageError("مسار التخزين غير صالح")
 
 
+def validate_object_key(object_key: str) -> None:
+    """Public canonical key validation shared by storage and cleanup services."""
+    _validate_object_key(object_key)
+
+
 class PreserveMaterializedFile(RuntimeError):
     """Signal that ownership of a materialized temporary file must be retained.
 

@@ -214,6 +214,43 @@ def retry_upload_processing_job(
     return True
 
 
+def cancel_upload_processing_job(
+    db: Session, *, job_id: str, user_id: int
+) -> bool:
+    """Durably cancel dispatchable or in-flight work for the lease owner.
+
+    A processing worker's next heartbeat will fail its fence check, so a
+    cancelled job cannot complete or be reclaimed from a stale delivery.
+    Cancellation is terminal and does not authorize source deletion.
+    """
+    locator = db.execute(
+        select(UploadProcessingJob.lease_id).where(
+            UploadProcessingJob.id == job_id
+        )
+    ).scalar_one_or_none()
+    if locator is None:
+        return False
+    locked = _lock_owner_and_lease(db, locator)
+    if locked is None:
+        return False
+    _, lease = locked
+    if lease.user_id != user_id:
+        return False
+    job = _lock_job(db, job_id)
+    if job is None or job.status not in {
+        "pending_dispatch", "queued", "retry_wait", "processing"
+    }:
+        return False
+    now = datetime.now(timezone.utc)
+    job.status = "cancelled"
+    job.owner_token_hash = None
+    job.expires_at = None
+    job.completed_at = now
+    job.updated_at = now
+    db.flush()
+    return True
+
+
 def fail_upload_processing_job(
     db: Session, *, job_id: str, generation: int, owner_token: str,
     error_code: str,

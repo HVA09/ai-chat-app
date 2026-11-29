@@ -222,3 +222,60 @@ def test_concurrent_dispatchers_skip_rows_locked_by_another_dispatcher(db_sessio
                     cleanup.query(UploadLease).filter_by(id=lease_id).delete()
                 cleanup.query(User).filter_by(id=user_id).delete()
                 cleanup.commit()
+
+
+def test_broker_acceptance_followed_by_caller_rollback_keeps_job_pending(
+    client, db_session
+):
+    """A crash after broker acceptance must not persist the queued transition."""
+    job = _make_job(
+        client, db_session, "upload-dispatch-rollback@example.com"
+    )
+    db_session.commit()
+    published = []
+
+    dispatched = dispatch_upload_processing_jobs(
+        db_session, publish=lambda job_id: published.append(job_id)
+    )
+
+    assert dispatched == [job.id]
+    assert published == [job.id]
+    db_session.refresh(job)
+    assert job.status == "queued"
+
+    # Simulate a caller crash before commit.
+    db_session.rollback()
+    db_session.refresh(job)
+    assert job.status == "pending_dispatch"
+    assert job.generation == 0
+    assert job.owner_token_hash is None
+
+
+def test_partial_batch_failure_rolls_back_earlier_queued_transitions(
+    client, db_session
+):
+    first = _make_job(client, db_session, "upload-dispatch-batch-a@example.com")
+    second = _make_job(client, db_session, "upload-dispatch-batch-b@example.com")
+    db_session.commit()
+    published = []
+
+    def publish(job_id):
+        published.append(job_id)
+        if len(published) == 2:
+            raise RuntimeError("second broker publish failed")
+
+    with pytest.raises(RuntimeError, match="second broker publish failed"):
+        dispatch_upload_processing_jobs(
+            db_session, publish=publish, batch_size=2
+        )
+
+    # Both messages were accepted by the broker, but the transaction did not
+    # commit. Rollback restores both rows to their retryable state; duplicate
+    # delivery is absorbed by job fencing after a later successful publish.
+    assert published == [first.id, second.id]
+    db_session.rollback()
+    for job in (first, second):
+        db_session.refresh(job)
+        assert job.status == "pending_dispatch"
+        assert job.generation == 0
+        assert job.owner_token_hash is None

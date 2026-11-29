@@ -847,3 +847,130 @@ def test_registry_rejects_deeply_nested_enum_values():
 
     assert result.succeeded is False
     assert "schema data nesting is too deep" in result.content
+
+
+def test_project_archive_collision_contract_preserves_existing_content(
+    db_session, monkeypatch, tmp_path
+):
+    from app.models.conversation import Conversation
+    from app.models.file_attachment import FileAttachment
+    from app.models.project import WorkspaceProject
+    from app.models.project_file import ProjectFile
+    from app.models.user import User
+    from app.models.workspace import Workspace, WorkspaceMember, WorkspaceRole
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        "app.services.tools.registry.put_file", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        "app.services.tools.registry.delete_stored_file",
+        lambda *_args, **_kwargs: None,
+    )
+
+    owner = User(
+        email="archive-collision-owner@example.com", hashed_password="test-hash"
+    )
+    db_session.add(owner)
+    db_session.flush()
+    workspace = Workspace(owner_id=owner.id, name="Archive collision")
+    db_session.add(workspace)
+    db_session.flush()
+    db_session.add(
+        WorkspaceMember(
+            workspace_id=workspace.id,
+            user_id=owner.id,
+            role=WorkspaceRole.owner,
+        )
+    )
+    project = WorkspaceProject(
+        workspace_id=workspace.id,
+        owner_id=owner.id,
+        name="Archive collision project",
+        instructions="",
+    )
+    db_session.add(project)
+    db_session.flush()
+    existing = ProjectFile(
+        project_id=project.id,
+        path="src/main.py",
+        content="print('edited after archive was prepared')",
+    )
+    conversation = Conversation(
+        user_id=owner.id,
+        workspace_id=workspace.id,
+        project_id=project.id,
+        title="Archive collision",
+    )
+    db_session.add_all([existing, conversation])
+    db_session.commit()
+    db_session.refresh(conversation)
+
+    context = ToolContext(
+        conversation=conversation, current_user=owner, db=db_session
+    )
+
+    rejected = asyncio.run(
+        _create_project_archive(
+            {
+                "project_name": "stale-archive",
+                "files": [
+                    {"path": "src/main.py", "content": "print('old')"},
+                ],
+            },
+            context,
+        )
+    )
+    assert rejected.succeeded is False
+    assert "رفض الاستبدال التلقائي" in rejected.content
+    db_session.expire_all()
+    assert (
+        db_session.query(ProjectFile).filter(ProjectFile.id == existing.id).one().content
+        == "print('edited after archive was prepared')"
+    )
+    assert db_session.query(FileAttachment).filter(
+        FileAttachment.user_id == owner.id
+    ).count() == 0
+
+    stale = asyncio.run(
+        _create_project_archive(
+            {
+                "project_name": "stale-overwrite",
+                "overwrite": True,
+                "files": [
+                    {
+                        "path": "src/main.py",
+                        "content": "print('old')",
+                        "expected_content": "print('older')",
+                    },
+                ],
+            },
+            context,
+        )
+    )
+    assert stale.succeeded is False
+    assert "المحتوى المتوقع لا يطابق" in stale.content
+
+    accepted = asyncio.run(
+        _create_project_archive(
+            {
+                "project_name": "safe-overwrite",
+                "overwrite": True,
+                "files": [
+                    {
+                        "path": "src/main.py",
+                        "content": "print('new')",
+                        "expected_content": "print('edited after archive was prepared')",
+                    },
+                ],
+            },
+            context,
+        )
+    )
+    assert accepted.succeeded is True
+    db_session.expire_all()
+    assert (
+        db_session.query(ProjectFile).filter(ProjectFile.id == existing.id).one().content
+        == "print('new')"
+    )

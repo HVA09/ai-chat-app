@@ -361,3 +361,81 @@ def test_cleanup_intent_savepoint_failure_preserves_callers_transaction(
     another_user = _make_user(db_session)
     assert another_user.id is not None
     db_session.commit()
+
+
+def test_cleanup_intent_rejects_foreign_request_owner(db_session):
+    owner = _make_user(db_session)
+    other = _make_user(db_session)
+    object_key = f"users/{owner.id}/{uuid4().hex}.txt"
+    lease, ingress_token = create_upload_lease(
+        db_session, user_id=owner.id, object_key=object_key
+    )
+    assert queue_upload_lease(
+        db_session,
+        lease_id=lease.id,
+        generation=1,
+        owner_token=ingress_token,
+    )
+    generation, worker_token = claim_upload_lease(
+        db_session, lease_id=lease.id, lease_seconds=90
+    )
+    assert mark_upload_lease_cleanup_pending(
+        db_session,
+        lease_id=lease.id,
+        generation=generation,
+        owner_token=worker_token,
+    )
+
+    intent = enqueue_upload_cleanup_intent(
+        db_session,
+        user_id=other.id,
+        object_key=object_key,
+        lease_id=lease.id,
+        generation=generation,
+    )
+    assert intent is None
+    assert (
+        db_session.query(UploadCleanupIntent)
+        .filter(UploadCleanupIntent.object_key == object_key)
+        .count()
+        == 0
+    )
+
+
+def test_ownerless_cleanup_intent_matches_ownerless_lease(db_session):
+    owner = _make_user(db_session)
+    object_key = f"users/{owner.id}/{uuid4().hex}.txt"
+    lease, ingress_token = create_upload_lease(
+        db_session, user_id=owner.id, object_key=object_key
+    )
+    assert queue_upload_lease(
+        db_session,
+        lease_id=lease.id,
+        generation=1,
+        owner_token=ingress_token,
+    )
+    generation, worker_token = claim_upload_lease(
+        db_session, lease_id=lease.id, lease_seconds=90
+    )
+    assert mark_upload_lease_cleanup_pending(
+        db_session,
+        lease_id=lease.id,
+        generation=generation,
+        owner_token=worker_token,
+    )
+
+    # Account deletion has detached the lease from its former owner.
+    persisted_lease = db_session.get(UploadLease, lease.id)
+    persisted_lease.user_id = None
+    db_session.flush()
+
+    intent = enqueue_upload_cleanup_intent(
+        db_session,
+        user_id=None,
+        object_key=object_key,
+        lease_id=lease.id,
+        generation=generation,
+    )
+    assert intent is not None
+    assert intent.user_id is None
+    assert intent.lease_id == lease.id

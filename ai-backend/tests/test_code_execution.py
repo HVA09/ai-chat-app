@@ -1,4 +1,5 @@
 """اختبارات المفسّر الآمن."""
+import pytest
 from app.services.tools.code_execution import (
     CodeExecutionError,
     execute_python_code,
@@ -88,3 +89,71 @@ def test_safe_python_rejects_comprehensions_and_callable_attributes():
 def test_safe_python_limits_output_size():
     result = execute_python_code("print('x' * 20000)")
     assert len(result) <= 12000
+
+
+def test_ast_node_budget_rejects_high_node_count_before_spawn():
+    with pytest.raises(CodeExecutionError, match="عدد العقد"):
+        execute_python_code("x=1;" * 900)
+
+
+def test_ast_depth_budget_rejects_deeply_nested_code():
+    code = "[" * 100 + "1" + "]" * 100
+    with pytest.raises(CodeExecutionError, match="عمق العقد"):
+        execute_python_code(code)
+
+
+def test_parser_resource_failures_are_normalized():
+    code = "[" * 2000 + "1" + "]" * 2000
+    with pytest.raises(CodeExecutionError) as raised:
+        execute_python_code(code)
+    assert "/" not in str(raised.value)
+    assert "Traceback" not in str(raised.value)
+
+
+def test_async_python_does_not_block_event_loop():
+    import asyncio
+
+    from app.services.tools.code_execution import execute_python_code_async
+
+    async def scenario():
+        ticks = 0
+        done = False
+
+        async def heartbeat():
+            nonlocal ticks
+            while not done:
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        beat = asyncio.create_task(heartbeat())
+        try:
+            with pytest.raises(CodeExecutionError, match="توقف التنفيذ"):
+                await execute_python_code_async("while True: pass")
+        finally:
+            done = True
+            await beat
+        return ticks
+
+    assert asyncio.run(scenario()) > 10
+
+
+def test_async_python_cancellation_kills_process_group():
+    import asyncio
+
+    from app.services.tools.code_execution import execute_python_code_async
+
+    async def scenario():
+        task = asyncio.create_task(
+            execute_python_code_async("while True: pass")
+        )
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # A completed/cancelled child must not keep the loop alive. No extra
+        # process is spawned here; the next bounded execution proves the loop
+        # is still responsive.
+        return await execute_python_code_async("print(7)")
+
+    assert "7" in asyncio.run(scenario())

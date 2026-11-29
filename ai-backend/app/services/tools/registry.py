@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import commit_and_release_connection
+from app.logging_config import get_logger
 from app.models.conversation import Conversation
 from app.models.conversation_file_link import ConversationFileLink
 from app.models.file_attachment import FileAttachment
@@ -30,7 +31,10 @@ from app.models.user import User
 from app.schemas.project_files import ProjectFileCreate
 from app.services.project_access import can_edit_project, can_read_project
 from app.services.tools.calculator import CalculatorError, calculate_expression
-from app.services.tools.code_execution import CodeExecutionError, execute_python_code
+from app.services.tools.code_execution import (
+    CodeExecutionError,
+    execute_python_code_async,
+)
 from app.services.tools.data_analysis import DataAnalysisError, DataFile, analyze_file
 from app.services.storage import (
     StorageError,
@@ -48,6 +52,17 @@ from app.services.tools.web_search import (
     format_web_search_response,
     search_web,
 )
+
+
+logger = get_logger("tools_registry")
+
+
+class ProjectArchiveCollisionError(ValueError):
+    """A deliberate, caller-correctable collision with a safe public message."""
+
+    def __init__(self, public_message: str):
+        super().__init__(public_message)
+        self.public_message = public_message
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,7 +251,7 @@ async def _python(arguments: dict[str, Any], context: ToolContext) -> ToolResult
     code = str(arguments.get("code") or "")
     try:
         return ToolResult(
-            content=execute_python_code(code),
+            content=await execute_python_code_async(code),
             sources=[],
             succeeded=True,
         )
@@ -331,8 +346,15 @@ async def _create_project_archive(arguments: dict[str, Any], context: ToolContex
         return ToolResult(content="المشروع أكبر من الحد الآمن: الحد الأقصى 50 ملفًا.", sources=[], succeeded=False)
 
     safe_project_name = re.sub(r"[^A-Za-z0-9._-]+", "-", project_name).strip("-._")[:80] or "ai-project"
+    overwrite = arguments.get("overwrite", False)
+    if not isinstance(overwrite, bool):
+        return ToolResult(
+            content="خيار overwrite يجب أن يكون قيمة منطقية.",
+            sources=[],
+            succeeded=False,
+        )
     seen_paths: set[str] = set()
-    normalized_files: list[tuple[str, str]] = []
+    normalized_files: list[tuple[str, str, str | None]] = []
     total_chars = 0
 
     for item in files:
@@ -340,8 +362,15 @@ async def _create_project_archive(arguments: dict[str, Any], context: ToolContex
             return ToolResult(content="كل ملف يجب أن يكون كائنًا يحتوي على path وcontent.", sources=[], succeeded=False)
         raw_path = str(item.get("path") or "").replace("\\", "/").strip()
         content = item.get("content")
+        expected_content = item.get("expected_content")
         if not raw_path or not isinstance(content, str):
             return ToolResult(content="ملف غير صالح: يجب أن يكون path نصًا وcontent نصًا.", sources=[], succeeded=False)
+        if expected_content is not None and not isinstance(expected_content, str):
+            return ToolResult(
+                content="ملف غير صالح: expected_content يجب أن يكون نصًا.",
+                sources=[],
+                succeeded=False,
+            )
         path_obj = Path(raw_path)
         if path_obj.is_absolute() or ".." in path_obj.parts or raw_path.startswith("/"):
             return ToolResult(content=f"مسار ملف غير آمن: {raw_path}", sources=[], succeeded=False)
@@ -356,7 +385,7 @@ async def _create_project_archive(arguments: dict[str, Any], context: ToolContex
         if total_chars > 450_000:
             return ToolResult(content="حجم محتوى المشروع أكبر من الحد الآمن 450 ألف حرف.", sources=[], succeeded=False)
         seen_paths.add(normalized)
-        normalized_files.append((normalized, content))
+        normalized_files.append((normalized, content, expected_content))
 
     user_dir = Path(settings.UPLOAD_DIR) / str(context.current_user.id)
     user_dir.mkdir(parents=True, exist_ok=True)
@@ -367,7 +396,7 @@ async def _create_project_archive(arguments: dict[str, Any], context: ToolContex
 
     try:
         with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for path, content in normalized_files:
+            for path, content, _expected in normalized_files:
                 archive.writestr(path, content)
         size_bytes = destination.stat().st_size
 
@@ -443,14 +472,40 @@ async def _create_project_archive(arguments: dict[str, Any], context: ToolContex
             existing_project_files = (
                 context.db.query(ProjectFile)
                 .filter(ProjectFile.project_id == project_id)
+                .with_for_update()
                 .all()
             )
             existing_by_path = {item.path: item for item in existing_project_files}
-            new_paths = [path for path, _ in normalized_files if path not in existing_by_path]
+            collisions = [
+                (path, content, expected, existing_by_path[path])
+                for path, content, expected in normalized_files
+                if path in existing_by_path
+            ]
+            if collisions and not overwrite:
+                # Reject by default. An archive generated before a later edit
+                # must never silently erase that edit.
+                raise ProjectArchiveCollisionError(
+                    "المشروع يحتوي ملفات بنفس المسار؛ رفض الاستبدال التلقائي. "
+                    "استخدم overwrite مع expected_content صريح لكل ملف."
+                )
+            if any(
+                expected is None or expected != existing.content
+                for _path, _content, expected, existing in collisions
+            ):
+                # Do not include the path in the public message: a model may
+                # have chosen it from untrusted text and it need not be safe.
+                raise ProjectArchiveCollisionError(
+                    "المحتوى المتوقع لا يطابق النسخة الحالية؛ لم يتم استبدال أي ملف."
+                )
+            new_paths = [
+                path
+                for path, _content, _expected in normalized_files
+                if path not in existing_by_path
+            ]
             if len(existing_project_files) + len(new_paths) > 200:
                 raise ValueError("المشروع تجاوز الحد الأقصى 200 ملف مصدر.")
 
-            for path, content in normalized_files:
+            for path, content, _expected in normalized_files:
                 project_file = existing_by_path.get(path)
                 if project_file is None:
                     project_file = ProjectFile(
@@ -466,6 +521,16 @@ async def _create_project_archive(arguments: dict[str, Any], context: ToolContex
         context.db.commit()
         context.db.refresh(attachment)
     except Exception as exc:
+        # Database/storage exception text can contain internal paths or SQL.
+        # Keep it in logs and return only a bounded, non-sensitive message.
+        if isinstance(exc, ProjectArchiveCollisionError):
+            logger.info("project archive collision rejected")
+            public_message = exc.public_message
+        else:
+            logger.exception("project archive creation failed")
+            public_message = (
+                "تعذر إنشاء حزمة المشروع؛ تحقق من صلاحيات المشروع وحجم الملفات."
+            )
         context.db.rollback()
         try:
             if destination.exists():
@@ -474,7 +539,7 @@ async def _create_project_archive(arguments: dict[str, Any], context: ToolContex
         except Exception:
             pass
         return ToolResult(
-            content=f"تعذر إنشاء حزمة المشروع: {exc}",
+            content=public_message,
             sources=[],
             succeeded=False,
         )
@@ -917,11 +982,19 @@ tool_registry.register(
                         "properties": {
                             "path": {"type": "string"},
                             "content": {"type": "string"},
+                            "expected_content": {
+                                "type": "string",
+                                "description": "Current content required before overwrite.",
+                            },
                         },
                         "required": ["path", "content"],
                         "additionalProperties": False,
                     },
                     "maxItems": 50,
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Explicitly allow replacing existing paths with matching expected_content.",
                 },
             },
             "required": ["project_name", "files"],
