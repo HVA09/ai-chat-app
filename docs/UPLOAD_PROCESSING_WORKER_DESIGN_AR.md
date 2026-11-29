@@ -1,106 +1,74 @@
-# Upload Processing Worker — Design Gate (PR #767)
+# Upload Processing Worker — Design and Safety Gate
 
-Status: design only. This document does not enable a worker, broker consumer, scheduler, migration, deployment, or cleanup process.
+Status: implementation foundations exist in PR #767, but all processing runtime remains inactive. This document describes the current code boundary; it is not authorization to register workers, start consumers, schedule dispatch, deploy, migrate a hosted database, or enable cleanup.
 
-## Current verified baseline
+## Current implementation
 
-- Durable jobs use the `extract` and `index` stages, keyed by `(lease_id, stage, stage_revision)`.
-- Dispatch is at-least-once. Duplicate broker messages are expected and must be harmless.
-- Job claim/heartbeat/completion use a generation plus a hashed owner token.
-- Job state helpers acquire locks in `User -> UploadLease -> UploadProcessingJob` order.
-- A processing lease expiry is advisory. It is not proof that the previous process stopped and must never authorize reclaim or deletion.
-- Latest verified PR head: `05dade382eb589769cca50f1bf4eefdabb31a07b` (CI evaluated the PR merge commit `03725d71300f6a968f8be419bf3e49e1df1a4959`). CI run `45510018020` passed all five jobs; backend reported 738 passed and one Starlette deprecation warning. Frontend tests/build, Python and JavaScript SDK tests, preview-builder, production-compose, and CodeQL run `45510018173` all passed. This verifies the current test baseline only; it does not close the worker isolation or activation gates.
+- Upload ingress uses durable lease records, generation/token fencing, and transactional attachment finalization.
+- Cleanup intents are persisted with lease ownership context. Immediate deletion may be attempted, but there is no enabled retry consumer or destructive reconciler.
+- Durable extraction and indexing job models and state-transition helpers exist.
+- `process_upload_extraction_job` and `process_upload_index_job` implement claim, external-work, revalidation, and fenced persistence stages. They are service functions only; they are not registered with application startup, a broker consumer, or a scheduler.
+- The extraction worker calls `extract_text_isolated`; the supervisor uses multiprocessing `spawn`, a bounded IPC result, a parser timeout, heartbeat callbacks, and terminate/kill/join verification.
+- `leased_materialize_file` protects the source while it is materialized and consumed. If child termination cannot be verified, `PreserveMaterializedFile` prevents deletion of that exact temporary source.
+- The dispatcher helper publishes a job ID while holding its selected row lock. Its callback is supplied by the caller; the helper itself does not enforce a publish timeout.
 
-## Existing upload path that must be preserved during the transition
+## Verified limits — do not overstate isolation or deadlines
 
-`app/routers/files.py` currently receives and validates the upload, writes it to storage, claims the upload lease, extracts text synchronously, creates the `FileAttachment`, finalizes the lease, and may prepare/persist the RAG index in the request. It contains account-deletion serialization and cleanup-intent safeguards.
+1. **Not a credential sandbox.** A spawned child inherits the parent process environment, OS identity, and filesystem permissions. Omitting credentials from function arguments does not remove inherited access.
+2. **Direct child only.** Linux `PR_SET_PDEATHSIG` protects the direct parser child from its supervising parent. It does not establish containment of descendants that parser/native-library code might create.
+3. **No hard resource sandbox.** The parser has an execution timeout and output/IPC limits, but these do not impose OS-enforced CPU or memory ceilings. Archive expansion and parser-library peak memory still require separate controls.
+4. **Job lifetime is not yet an end-to-end hard stop.** The worker checks `MAX_JOB_LIFETIME_SECONDS` at selected stage boundaries. This does not forcibly interrupt every storage read or synchronous embedding-provider call. A check after a blocking call is not a deadline.
+5. **Storage materialization is a separate wait.** The parser timeout starts after materialization. The complete storage-read + parse + persistence lifecycle therefore does not yet have one enforced wall-clock deadline.
+6. **Heartbeat timeout is not cancellation.** A timed-out heartbeat thread may continue until its database operation returns. The supervisor treats the lease as lost and stops/reaps the parser, but this does not cancel the database operation.
+7. **Dispatcher bound is external.** A finite broker connection/socket timeout must be enforced by the actual publish adapter. A comment or caller convention is not an enforced timeout.
 
-The durable job model is not yet wired into this request path. Do not create jobs in parallel with the current synchronous extraction/indexing path: that would duplicate work and introduce competing ownership of the same attachment.
+## Required lock and transaction rules
 
-## Worker contract
+- Keep the lock order used by lease/job state helpers: `User -> UploadLease -> UploadProcessingJob`.
+- Claim a job in a short transaction and commit before storage, parser, or embedding I/O.
+- Do not hold a database row lock or checked-out connection across external I/O.
+- Before persisting extracted text or index chunks, revalidate the current generation/token, attachment owner and identity, committed lease, and (for indexing) extracted-text fingerprint.
+- Persist the stage result and mark the job successful atomically.
+- Treat database ambiguity, failed fencing, failed heartbeat, and unverified process termination as fail-closed. None grants retry, reclaim, or deletion authority.
+- Keep cleanup intent ownership tied to the exact lease/generation/object key. Never delete an object if attachment commitment or ownership is ambiguous.
 
-1. A broker message carries only the durable `job_id`; it is never trusted as authorization.
-2. The worker opens a short DB transaction and claims the job with `claim_upload_processing_job`. Commit the claim before external I/O. A duplicate delivery that cannot claim exits successfully without processing.
-3. Load the committed lease and attachment using the lease relationship. Require a live user owner, expected attachment ID, and valid object metadata. Never infer object ownership from a broker payload.
-4. Do not hold a DB connection or row lock while downloading/materializing an object, extracting text, or calling an embedding provider.
-5. Before any persisted stage result, open a fresh transaction, revalidate the owner and job generation/token through the state helpers, lock the attachment row, and verify it still belongs to the same lease/user and expected source fingerprint.
-6. Persist the stage result and mark the job succeeded in the same transaction. If the fencing check fails, discard the result; a stale worker must not overwrite newer work.
-7. Heartbeats use fresh short transactions and the same fencing credentials. A failed heartbeat means stop before any further write. Do not treat cancellation or timeout alone as proof that an external storage/provider operation has stopped.
-8. Classify transient provider/storage failures into bounded retry delays; sanitize persisted error codes. Permanent validation/unsupported-file failures become terminal. Never persist raw exception text, secrets, or file contents in job error fields.
-9. Indexing must prepare embeddings outside the write transaction, then atomically replace chunks using `persist_file_index` after rechecking the source fingerprint and job fence.
-10. No automatic lease reclaim, object deletion, local-file deletion, expiry-based cleanup, or production activation is part of this worker phase.
+## Acceptance work still required
 
-## Explicit implementation blocker: temporary-source ownership
+### Issue #761 — durable upload lease and orphan recovery
 
-The current `app/services/storage.py::materialize_file` context manager unconditionally unlinks its downloaded temporary file in `finally`. That behavior is safe only while extraction is guaranteed to have stopped before the context exits. A future parser supervisor must not be integrated until the storage API can preserve the materialized source when child termination cannot be proven, while still cleaning it after confirmed child exit on both success and ordinary failure. The preservation signal must be narrow and explicit; ordinary storage/parser errors must not silently leak temporary files. Add tests for both confirmed-stop cleanup and unconfirmed-stop preservation before connecting the supervisor to the worker.
+- Enforce one hard maximum lifetime across request/job work, including storage reads and provider calls, or prove an equivalent runtime termination boundary.
+- Prove cancellation and process termination before any stale lease can be reclaimed. The current parser guarantee is limited to the direct child.
+- Establish a defensible parser privilege boundary (reduced OS identity/environment/filesystem/network access) or explicitly retain the inherited-privilege limitation and keep untrusted parsing inactive.
+- Add process-tree/descendant tests if descendants remain possible; otherwise enforce and test a no-descendant policy.
+- Add bounded storage-read and indexing-provider operations, with heartbeat failure stopping subsequent side effects.
+- Complete concurrency tests for account deletion, lease creation, heartbeat, finalization, worker persistence, and reconciliation.
+- Implement a bounded, idempotent, dry-run-capable reconciler only after the hard-stop and fencing guarantees are proven. DB/listing/permission/pagination ambiguity must stop deletion for the affected batch.
+- Preserve legacy attachments, including rows whose `object_key` is null, using verified legacy-key derivation.
 
-## Stage boundaries
+### Issue #764 — durable cleanup intent/outbox
 
-### Extract
-- Materialize only the object referenced by the committed lease/attachment.
-- Use the existing bounded `extract_text` implementation and its supported MIME allowlist.
-- Persist `FileAttachment.extracted_text` only after rechecking the job fence and attachment identity.
-- Unsupported binary/image inputs produce a deliberate no-text outcome; image vision processing remains a separate explicit workflow.
+- The durable intent persistence path exists, but there is no enabled retry worker.
+- Add bounded retry/backoff, durable attempt/status observability, and idempotent duplicate-delivery behavior.
+- Prove that retries cannot target committed attachments or objects with uncertain ownership.
+- Test object-write success + finalization failure + delete failure + cleanup-intent persistence failure, including account-deletion races and storage timeout/ambiguous outcomes.
+- Distinguish confirmed not-found from timeout or ambiguous deletion; fail closed when the outcome cannot be established.
 
-### Index
-- Read the committed extracted text and capture its normalized fingerprint.
-- Call `prepare_file_index` outside a DB transaction.
-- Revalidate the fingerprint and job fence, then call `persist_file_index` and complete the job atomically.
-- Provider failure must preserve the previous index.
+### Dispatcher and broker adapter
 
-## Required tests before any runtime wiring
+- Supply a production adapter with finite connection and socket timeouts.
+- Test broker acceptance followed by database rollback/crash, publish timeout, batch failure after earlier publishes, and duplicate delivery.
+- Do not connect the dispatcher to a live broker or scheduler until those tests pass and transaction semantics are reviewed.
 
-- Duplicate delivery: exactly one claim proceeds; all others no-op.
-- Stale generation/token cannot heartbeat, persist, retry, or complete.
-- User deletion during extraction/provider I/O prevents subsequent writes.
-- Missing/orphaned lease or attachment fails closed without storage mutation.
-- Extraction success, empty/unsupported content, malformed document, and bounded-size behavior.
-- Embedding failure preserves existing chunks and index metadata.
-- Source mutation between preparation and persistence is rejected.
-- Heartbeat failure stops before a later persistence attempt.
-- Transaction rollback leaves the job retryable and does not publish a false success.
-- PostgreSQL integration tests cover lock order and concurrent claim/completion.
+## Runtime safety boundary
 
-## Activation gate
+Until every applicable acceptance gate is independently verified:
 
-Only after the worker service and tests pass may a later isolated change add a broker consumer and connect job creation to upload finalization. Keep the existing synchronous path intact until that later cutover is separately tested. Any production migration, worker deployment, broker activation, object-storage mutation, or cleanup automation requires a separate explicit review and is outside this PR's current scope.
+- Keep the worker, broker consumer, dispatcher schedule, reconciler, and cleanup retry runtime unregistered/inactive.
+- Do not infer worker termination, lease expiry, or stale timestamps as deletion authority.
+- Do not run hosted/staging/production migrations, access hosted object storage, deploy, or mutate production data.
+- Do not enable age-based deletion, bucket-wide scans, or automatic lease reclaim.
+- Keep the existing upload request path unchanged during worker acceptance work; any cutover must be a separate, tested change.
 
-## بوابة تنفيذ مشرف محلّل الملفات (Parser Supervisor)
+## Evidence discipline
 
-هذه البوابة إلزامية قبل ربط عامل الاستخراج بأي وسيط رسائل أو تغيير مسار الرفع المتزامن. حدود الصفحات والصفوف وعدد الأحرف في المحلّل الحالي تقلل حجم المخرجات والاجتياز، لكنها **لا تضمن** حدًا صارمًا للذاكرة أو زمن CPU؛ كما أن مكتبات PDF وDOCX قد تقرأ أو تفك ضغط أجزاء كبيرة قبل تطبيق الحدود.
-
-### عقد العملية الأم والطفل
-
-1. تبقى قراءة قاعدة البيانات، امتلاك job والـ lease، تجديد heartbeat، جلب الملف من التخزين، والتحقق النهائي والحفظ ضمن العملية الأم فقط.
-2. تُشغّل عملية التحليل باستخدام سياق `spawn` مستقل، لا `fork` لعملية تحتوي اتصالات SQLAlchemy أو Celery. لا تمرر إلى الطفل كائن Session أو ORM أو إعدادات أسرار أو owner token أو صلاحيات تخزين/كتابة.
-3. لا يستقبل الطفل إلا مسارًا محليًا للقراءة فقط، ونوع MIME تم التحقق منه، وخيارات تحليل محدودة. يجب أن تكون دالة التشغيل على مستوى الوحدة وقابلة للتسلسل، وأن يكون بدء الطفل واختباره مستقلًا عن بدء التطبيق.
-4. يكون اتصال النتائج محدود الحجم صراحةً، ويُرفض أي payload يتجاوز سقف الأحرف/البايتات قبل فكّه أو تحويله إلى كائنات كبيرة. لا يُسمح للطفل بكتابة النتيجة مباشرة إلى قاعدة البيانات أو تخزين الكائنات.
-5. تستخدم العملية الأم ساعة رتيبة `time.monotonic()` لاحتساب مهلة التحليل. تجدد heartbeat في معاملات قصيرة مستقلة أثناء الانتظار؛ ولا تحتفظ باتصال أو قفل قاعدة بيانات طوال التحليل.
-6. عند انتهاء المهلة أو الإلغاء: تطلب الأم الإنهاء، تنتظر فترة سماح محدودة، ثم تفرض القتل إذا لزم. بعدها تنفذ `join/wait` وتتحقق من أن العملية لم تعد حية وأن حالة خروجها معروفة.
-7. لا يكفي إرسال terminate/kill أو انتهاء المهلة أو lease لإثبات التوقف. إذا تعذر إثبات خروج الطفل وإعادة جمعه، تفشل الأم مغلقًا: لا حفظ للنص، لا إكمال للـ job، لا reclaim للجيل، ولا حذف للمصدر أو مجلد العمل المؤقت.
-8. لا يُحذف مجلد العمل أو المصدر المؤقت إلا بعد إثبات توقف الطفل. إذا ماتت العملية الأم أو تعطل المضيف، يجب أن يثبت تصميم التشغيل أن الأطفال لا يواصلون العمل خارج نطاق إشراف قابل للإنهاء؛ وإلا تبقى إعادة المطالبة والتنظيف معطّلين. يجب اختبار هذا السلوك على بيئة التشغيل المستهدفة، لا افتراضه من سلوك `multiprocessing` وحده.
-9. بعد نتيجة ناجحة وخروج الطفل، تعيد الأم التحقق من heartbeat والجيل والرمز وملكية المرفق وبصمة المصدر في معاملة جديدة قبل الحفظ الذري. فشل أي تحقق يعني إسقاط النتيجة دون كتابة.
-
-### حدود الموارد المطلوبة
-
-- سقف بايتات الملف قبل التحليل، مع حد مستقل لحجم فك ضغط الأرشيف/محتوياته، وليس الاعتماد على حجم الملف المضغوط وحده.
-- سقف للذاكرة وCPU والوقت للعملية الفرعية، مفروض من نظام التشغيل/الحاوية حيثما أمكن؛ حدود مكتبة التحليل وحدها ليست بديلًا.
-- حدود مستقلة للصفحات، الأوراق، الصفوف، الأعمدة، الخلايا، الفقرات، صفوف الجداول، ومخرجات النص.
-- مجلد مؤقت خاص بالمهمة وصلاحيات قراءة فقط للمصدر داخل الطفل، دون مشاركة مجلدات بين مهام متزامنة.
-- قناة IPC محدودة ومتحقق من نوع رسائلها وحجمها، مع إغلاقها وجمع العملية في جميع مسارات النجاح والفشل.
-
-### اختبارات قبول إلزامية قبل أي تفعيل
-
-- نجاح التحليل يعيد نصًا لا يتجاوز الحد، ثم يثبت خروج الطفل قبل الحفظ.
-- timeout يمر بمراحل terminate ثم kill ثم join، ولا تُقبل النتيجة المتأخرة.
-- heartbeat يفشل أثناء التحليل: لا persistence حتى لو أعاد الطفل نتيجة لاحقًا.
-- الطفل يتعطل أو يرسل رسالة تالفة/أكبر من الحد: لا حفظ ولا تسريب للـ payload.
-- يتعذر إنهاء الطفل أو إثبات خروجه: لا حفظ، ولا reclaim، ولا حذف للمصدر أو temp directory.
-- إلغاء المهمة أو موت العملية الأم: لا يبقى طفل يتابع التحليل دون إشراف؛ يُختبر ذلك على نظام التشغيل/الحاوية المستهدفة.
-- اختبار ملفات PDF/DOCX/XLSX كبيرة أو مشوهة وأرشيفات عالية نسبة الضغط مع قياس حدود الذاكرة وCPU والوقت.
-- تزامن مهام متعددة لا يسبب مشاركة ملفات مؤقتة أو خلط نتائج IPC.
-- جميع الاختبارات تستخدم ملفات اختبار وقاعدة بيانات وتخزينًا محليًا/وهميًا؛ لا تستخدم خدمات الإنتاج.
-
-### قرار التنفيذ
-
-لا يُعد هذا التصميم منفذًا بمجرد إضافة الوثيقة أو حدود الاجتياز الحالية. يجب بناء مشرف قابل للاختبار مع اختبارات فعلية لإثبات إنهاء الطفل، وحدود الموارد، ورفض النتائج المتأخرة. وحتى اجتياز ذلك تبقى خدمة العامل غير موصولة، ويبقى مسار الرفع الحالي كما هو، ولا يُفعّل أي dispatcher أو broker consumer أو cleanup.
+Record the exact PR head SHA for every CI/CodeQL claim. A green CI run verifies only the tested code and environment; it does not prove deployment-runtime process containment, broker timeout configuration, hosted storage behavior, or operational acceptance. Update this document whenever implementation status changes, and do not retain historical SHAs as if they described the current head.
