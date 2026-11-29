@@ -2378,7 +2378,7 @@ async def edit_chat_stream(
         yield f"event: conversation\ndata: {conversation_id}\n\n"
         yield f"event: sources\ndata: {json.dumps(sources, ensure_ascii=False)}\n\n"
         full_reply = ""
-        stream_iterator = stream_ai_reply(ai_message, history, ai_model).__aiter__()
+        stream_iterator = stream_ai_reply(ai_message, history, ai_model, distinct_id=str(user_id), session_id=str(conversation_id)).__aiter__()
         try:
             while True:
                 try:
