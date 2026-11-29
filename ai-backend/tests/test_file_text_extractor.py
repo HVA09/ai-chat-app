@@ -1,6 +1,10 @@
 """اختبارات استخراج النص من الملفات."""
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
 
+import pytest
+
+from app.services import file_text_extractor
 from docx import Document
 from openpyxl import Workbook
 from pypdf import PdfWriter
@@ -98,6 +102,7 @@ def test_docx_extraction_stops_reading_blocks_after_character_limit(
         def iter_inner_content(self):
             return iter(blocks)
 
+    monkeypatch.setattr(file_text_extractor, "_validate_ooxml_archive", lambda _path: None)
     monkeypatch.setattr(file_text_extractor, "Document", lambda _path: FakeDocument())
     monkeypatch.setattr(file_text_extractor, "Paragraph", FakeParagraph)
     monkeypatch.setattr(file_text_extractor, "Table", FakeTable)
@@ -210,6 +215,7 @@ def test_xlsx_extraction_bounds_accumulated_rows_and_closes_workbook(
         "load_workbook",
         lambda **_kwargs: workbook,
     )
+    monkeypatch.setattr(file_text_extractor, "_validate_ooxml_archive", lambda _path: None)
 
     original_limit = file_text_extractor._limit
 
@@ -256,6 +262,7 @@ def test_docx_extraction_stops_when_a_block_exactly_fills_character_budget(
         def iter_inner_content(self):
             return iter(blocks)
 
+    monkeypatch.setattr(file_text_extractor, "_validate_ooxml_archive", lambda _path: None)
     monkeypatch.setattr(file_text_extractor, "Document", lambda _path: FakeDocument())
     monkeypatch.setattr(file_text_extractor, "Paragraph", FakeParagraph)
     monkeypatch.setattr(file_text_extractor, "Table", FakeTable)
@@ -345,6 +352,7 @@ def test_xlsx_extraction_stops_when_a_row_exactly_fills_character_budget(
         "load_workbook",
         lambda **_kwargs: workbook,
     )
+    monkeypatch.setattr(file_text_extractor, "_validate_ooxml_archive", lambda _path: None)
 
     text = file_text_extractor._read_xlsx_file(tmp_path / "fake.xlsx", max_chars=20)
 
@@ -529,6 +537,7 @@ def test_docx_traversal_budget_bounds_empty_paragraphs(tmp_path: Path, monkeypat
         def iter_inner_content(self):
             return iter(blocks)
 
+    monkeypatch.setattr(file_text_extractor, "_validate_ooxml_archive", lambda _path: None)
     monkeypatch.setattr(file_text_extractor, "Document", lambda _path: FakeDocument())
     monkeypatch.setattr(file_text_extractor, "Paragraph", FakeParagraph)
     monkeypatch.setattr(file_text_extractor, "Table", FakeTable)
@@ -590,7 +599,8 @@ def test_xlsx_traversal_budget_bounds_rows(tmp_path: Path, monkeypatch):
 
     text = file_text_extractor._read_xlsx_file(tmp_path / "fake.xlsx", max_chars=100)
 
-    assert text == ""
+    assert "[ورقة: Data]" in text
+    assert "[تم اختصار المحتوى بسبب الحد المسموح]" in text
     assert worksheet.rows_yielded == 26
 
 
