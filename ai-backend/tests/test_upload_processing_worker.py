@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models import User
+from app.services import storage
 from app.models.file_attachment import FileAttachment
 from app.models.upload_processing_job import UploadProcessingJob
 from app.services.file_text_extractor import FileTextExtractionError
@@ -85,7 +86,7 @@ def test_extraction_worker_persists_result_and_enqueues_index_job(
     user, lease, attachment, job = _committed_attachment(
         client, db_session, "worker-success@example.com"
     )
-    monkeypatch.setattr(worker, "materialize_file", _fake_materialize)
+    monkeypatch.setattr(storage, "materialize_file", _fake_materialize)
     monkeypatch.setattr(worker, "extract_text_isolated", lambda *_args, **_kwargs: "  extracted text  ")
 
     assert process_upload_extraction_job(db_session, job_id=job.id) is True
@@ -113,7 +114,7 @@ def test_extraction_worker_duplicate_delivery_is_noop(
         client, db_session, "worker-duplicate@example.com"
     )
     attachment_id = attachment.id
-    monkeypatch.setattr(worker, "materialize_file", _fake_materialize)
+    monkeypatch.setattr(storage, "materialize_file", _fake_materialize)
     monkeypatch.setattr(worker, "extract_text_isolated", lambda *_args, **_kwargs: "extracted")
 
     assert process_upload_extraction_job(db_session, job_id=job.id) is True
@@ -150,7 +151,7 @@ def test_extraction_worker_marks_invalid_document_terminal(
     _, _, attachment, job = _committed_attachment(
         client, db_session, "worker-invalid@example.com"
     )
-    monkeypatch.setattr(worker, "materialize_file", _fake_materialize)
+    monkeypatch.setattr(storage, "materialize_file", _fake_materialize)
 
     def invalid_document(*_args, **_kwargs):
         raise FileTextExtractionError("sensitive parser details")
@@ -178,7 +179,7 @@ def test_extraction_worker_retries_transient_storage_failure(
     def storage_unavailable(*_args, **_kwargs):
         raise worker.StorageError("sensitive storage backend details")
 
-    monkeypatch.setattr(worker, "materialize_file", storage_unavailable)
+    monkeypatch.setattr(storage, "materialize_file", storage_unavailable)
 
     assert process_upload_extraction_job(db_session, job_id=job.id) is False
 
@@ -201,7 +202,7 @@ def test_extraction_worker_discards_result_when_fence_is_lost(
     _, _, attachment, job = _committed_attachment(
         client, db_session, "worker-lost-fence@example.com"
     )
-    monkeypatch.setattr(worker, "materialize_file", _fake_materialize)
+    monkeypatch.setattr(storage, "materialize_file", _fake_materialize)
     monkeypatch.setattr(worker, "extract_text_isolated", lambda *_args, **_kwargs: "must not persist")
     monkeypatch.setattr(worker, "heartbeat_upload_processing_job", lambda *_args, **_kwargs: False)
 
@@ -235,7 +236,7 @@ def test_extraction_worker_fails_closed_when_parser_cannot_confirm_stop(
         heartbeat_calls.append(True)
         return True
 
-    monkeypatch.setattr(worker, "materialize_file", parser_source)
+    monkeypatch.setattr(storage, "materialize_file", parser_source)
     monkeypatch.setattr(worker, "extract_text_isolated", lambda *_args, **_kwargs: "must not persist")
     monkeypatch.setattr(worker, "heartbeat_upload_processing_job", unexpected_heartbeat)
 
@@ -268,7 +269,7 @@ def test_extraction_worker_classifies_unexpected_materialization_failure(
     def unexpected_materialization_failure(*_args, **_kwargs):
         raise RuntimeError("private storage path and backend details")
 
-    monkeypatch.setattr(worker, "materialize_file", unexpected_materialization_failure)
+    monkeypatch.setattr(storage, "materialize_file", unexpected_materialization_failure)
 
     assert process_upload_extraction_job(db_session, job_id=job.id) is False
 
@@ -288,7 +289,7 @@ def test_extraction_worker_classifies_unexpected_parser_failure(
     _, _, attachment, job = _committed_attachment(
         client, db_session, "worker-unexpected-error@example.com"
     )
-    monkeypatch.setattr(worker, "materialize_file", _fake_materialize)
+    monkeypatch.setattr(storage, "materialize_file", _fake_materialize)
 
     def unexpected_parser_failure(*_args, **_kwargs):
         raise RuntimeError("private parser path and document details")
@@ -314,7 +315,7 @@ def test_extraction_worker_classifies_supervised_parser_timeout(
     _, _, attachment, job = _committed_attachment(
         client, db_session, "worker-parser-timeout@example.com"
     )
-    monkeypatch.setattr(worker, "materialize_file", _fake_materialize)
+    monkeypatch.setattr(storage, "materialize_file", _fake_materialize)
 
     def timed_out(*_args, **_kwargs):
         raise ExtractionSupervisorError("parser_timeout")
@@ -338,7 +339,7 @@ def test_extraction_worker_renews_processing_fence_during_parsing(
     _, _, attachment, job = _committed_attachment(
         client, db_session, "worker-heartbeat@example.com"
     )
-    monkeypatch.setattr(worker, "materialize_file", _fake_materialize)
+    monkeypatch.setattr(storage, "materialize_file", _fake_materialize)
     monkeypatch.setattr(worker, "_renew_processing_fence", lambda **_kwargs: True)
 
     def parser(*_args, **kwargs):
@@ -360,7 +361,7 @@ def test_extraction_worker_leaves_job_processing_on_post_parse_db_failure(
     _, _, attachment, job = _committed_attachment(
         client, db_session, "worker-post-parse-db@example.com"
     )
-    monkeypatch.setattr(worker, "materialize_file", _fake_materialize)
+    monkeypatch.setattr(storage, "materialize_file", _fake_materialize)
     monkeypatch.setattr(
         worker, "extract_text_isolated", lambda *_args, **_kwargs: "parsed text"
     )
@@ -388,7 +389,7 @@ def test_extraction_worker_leaves_job_processing_on_result_commit_failure(
         client, db_session, "worker-result-commit@example.com"
     )
     job_id, attachment_id = job.id, attachment.id
-    monkeypatch.setattr(worker, "materialize_file", _fake_materialize)
+    monkeypatch.setattr(storage, "materialize_file", _fake_materialize)
     monkeypatch.setattr(
         worker, "extract_text_isolated", lambda *_args, **_kwargs: "parsed text"
     )
@@ -417,7 +418,7 @@ def test_upload_job_can_be_durably_cancelled(client, db_session, monkeypatch):
         client, db_session, "worker-cancel@example.com"
     )
     job_id, attachment_id, user_id = job.id, attachment.id, user.id
-    monkeypatch.setattr(worker, "materialize_file", _fake_materialize)
+    monkeypatch.setattr(storage, "materialize_file", _fake_materialize)
     monkeypatch.setattr(
         worker,
         "extract_text_isolated",
@@ -458,7 +459,7 @@ def test_upload_job_hard_lifetime_is_terminal_not_reclaimable(
         seconds=worker.MAX_JOB_LIFETIME_SECONDS + 10
     )
     db_session.commit()
-    monkeypatch.setattr(worker, "materialize_file", _fake_materialize)
+    monkeypatch.setattr(storage, "materialize_file", _fake_materialize)
     monkeypatch.setattr(
         worker,
         "extract_text_isolated",
