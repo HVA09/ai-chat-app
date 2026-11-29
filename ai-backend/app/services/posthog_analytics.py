@@ -20,7 +20,11 @@ async def _send_event(event: str, properties: dict[str, Any]) -> None:
     token = settings.POSTHOG_PROJECT_TOKEN.strip()
     if not token:
         return
-    host = settings.POSTHOG_HOST.rstrip("/")
+    host = settings.POSTHOG_HOST.strip().rstrip("/")
+    if not host:
+        if settings.ENVIRONMENT != "production":
+            logger.warning("POSTHOG_HOST variable required by PostHog is missing or un-configured; events are being skipped")
+        return
     payload = {"api_key": token, "event": event, "properties": properties}
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=1.0)) as client:
@@ -33,6 +37,10 @@ async def _send_event(event: str, properties: dict[str, Any]) -> None:
 
 def _schedule_event(event: str, properties: dict[str, Any]) -> None:
     if not settings.POSTHOG_PROJECT_TOKEN.strip():
+        return
+    if not settings.POSTHOG_HOST.strip():
+        if settings.ENVIRONMENT != "production":
+            logger.warning("POSTHOG_HOST variable required by PostHog is missing or un-configured; events are being skipped")
         return
     try:
         task = asyncio.create_task(_send_event(event, properties))
