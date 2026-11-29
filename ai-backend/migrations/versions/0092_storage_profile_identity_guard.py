@@ -1,13 +1,13 @@
 """Enforce immutable storage backend identity at the database boundary.
 
-Revision ID: 0092_storage_profile_identity_guard
+Revision ID: 0092_storage_profile_guard
 Revises: 0091_upload_processing_jobs
 """
 from typing import Sequence, Union
 
 from alembic import op
 
-revision: str = "0092_storage_profile_identity_guard"
+revision: str = "0092_storage_profile_guard"
 down_revision: Union[str, None] = "0091_upload_processing_jobs"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
