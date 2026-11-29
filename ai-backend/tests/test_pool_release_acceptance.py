@@ -441,7 +441,7 @@ def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
             return rag.PreparedFileIndex(
                 text_fingerprint=extracted_text_fingerprint(indexed_text),
                 chunks=(indexed_text,),
-                embeddings=((0.0,) * 1536,),
+                embeddings=((0.0,) * 768,),
                 provider="test",
                 model="test",
                 embedding_fingerprint="test",
