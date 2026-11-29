@@ -447,7 +447,7 @@ def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
                 embedding_fingerprint="test",
             )
 
-        monkeypatch.setattr(rag, "prepare_file_index", blocked_prepare_file_index)
+        monkeypatch.setattr(image_rag, "prepare_file_index", blocked_prepare_file_index)
 
         def run_image_indexing():
             db = PoolSession()
