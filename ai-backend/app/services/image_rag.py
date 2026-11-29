@@ -82,7 +82,7 @@ async def index_image_file(
 
     # The Vision result is untrusted provider output. Confirm the source row
     # still exists and is readable before sending derived text to embeddings.
-    latest = _reload_available_attachment(db, file_id)
+    _reload_available_attachment(db, file_id)
     indexed_text = f"[IMAGE DESCRIPTION] {description}"
     commit_and_release_connection(db)
 
