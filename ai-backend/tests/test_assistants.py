@@ -797,6 +797,141 @@ def test_restore_revalidates_snapshot_after_project_file_retention_on_postgres(
 
 
 
+def test_assistant_knowledge_changes_create_limited_versions(client, db_session):
+    from app.models.file_attachment import FileAttachment
+
+    token = _register_and_login(client, "assistant-knowledge-versions@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    user_id = client.get("/users/me", headers=headers).json()["id"]
+    assistant = client.post(
+        "/assistants",
+        json={"name": "Knowledge Tutor", "instructions": "اشرح بالعربية."},
+        headers=headers,
+    ).json()
+
+    versions = client.get(
+        f"/assistants/{assistant['id']}/versions", headers=headers
+    ).json()
+    assert [item["version"] for item in versions] == [1]
+    assert versions[0]["knowledge_file_ids"] == []
+
+    file = FileAttachment(
+        user_id=user_id,
+        workspace_id=None,
+        project_id=None,
+        original_filename="knowledge.txt",
+        stored_filename="knowledge.txt",
+        content_type="text/plain",
+        size_bytes=12,
+        extracted_text="knowledge for the assistant",
+    )
+    db_session.add(file)
+    db_session.commit()
+    db_session.refresh(file)
+
+    attached = client.post(
+        f"/assistants/{assistant['id']}/files/{file.id}", headers=headers
+    )
+    assert attached.status_code == 200
+    versions = client.get(
+        f"/assistants/{assistant['id']}/versions", headers=headers
+    ).json()
+    assert [item["version"] for item in versions] == [2, 1]
+    assert versions[0]["knowledge_file_ids"] == [file.id]
+
+    duplicate = client.post(
+        f"/assistants/{assistant['id']}/files/{file.id}", headers=headers
+    )
+    assert duplicate.status_code == 200
+    versions = client.get(
+        f"/assistants/{assistant['id']}/versions", headers=headers
+    ).json()
+    assert [item["version"] for item in versions] == [2, 1]
+
+    detached = client.delete(
+        f"/assistants/{assistant['id']}/files/{file.id}", headers=headers
+    )
+    assert detached.status_code == 204
+    versions = client.get(
+        f"/assistants/{assistant['id']}/versions", headers=headers
+    ).json()
+    assert [item["version"] for item in versions] == [3, 2, 1]
+    assert versions[0]["knowledge_file_ids"] == []
+
+
+def test_assistant_link_mutation_revalidates_ownership_under_lock(
+    client, db_session, monkeypatch
+):
+    from app.models.file_attachment import FileAttachment
+    from app.models.user import User
+    from app.routers import assistants as assistants_router
+
+    token = _register_and_login(client, "assistant-lock-owner@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    user_id = client.get("/users/me", headers=headers).json()["id"]
+    assistant = client.post(
+        "/assistants",
+        json={"name": "Locked Tutor", "instructions": "اشرح بالعربية."},
+        headers=headers,
+    ).json()
+
+    file = FileAttachment(
+        user_id=user_id,
+        workspace_id=None,
+        project_id=None,
+        original_filename="lock.txt",
+        stored_filename="lock.txt",
+        content_type="text/plain",
+        size_bytes=4,
+        extracted_text="locked knowledge",
+    )
+    db_session.add(file)
+    db_session.commit()
+    db_session.refresh(file)
+
+    _register_and_login(client, "assistant-lock-other@example.com")
+    other_id = (
+        db_session.query(User)
+        .filter(User.email == "assistant-lock-other@example.com")
+        .one()
+        .id
+    )
+
+    original_lock = assistants_router._lock_assistant_version_context
+
+    def transfer_owner_while_locking(locked_assistant, db):
+        original_lock(locked_assistant, db)
+        persisted = (
+            db.query(Assistant).filter(Assistant.id == locked_assistant.id).one()
+        )
+        persisted.user_id = other_id
+        db.commit()
+
+    monkeypatch.setattr(
+        assistants_router,
+        "_lock_assistant_version_context",
+        transfer_owner_while_locking,
+    )
+
+    response = client.post(
+        f"/assistants/{assistant['id']}/files/{file.id}", headers=headers
+    )
+    assert response.status_code == 404
+
+    # Restore ownership so the version history can be inspected through the
+    # normal owner-scoped API.
+    persisted = db_session.query(Assistant).filter(Assistant.id == assistant["id"]).one()
+    persisted.user_id = user_id
+    db_session.commit()
+
+    versions = client.get(
+        f"/assistants/{assistant['id']}/versions", headers=headers
+    ).json()
+    assert [item["version"] for item in versions] == [1]
+    assert versions[0]["knowledge_file_ids"] == []
+
+
+
 def test_retention_locks_assistant_with_only_historical_file_reference_on_postgres(
     db_session,
 ):

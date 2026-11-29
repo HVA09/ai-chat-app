@@ -1503,6 +1503,232 @@ def test_project_upload_finalization_waits_for_project_deletion_on_postgres(
             cleanup.query(User).filter(User.id == user_id).delete()
             cleanup.commit()
 
+
+
+def test_project_attachment_routes_enforce_project_acl(client, db_session, tmp_path, monkeypatch):
+    """Workspace membership alone must not expose project-scoped attachments."""
+    from app.models.project import WorkspaceProject
+    from app.models.project_member import ProjectMember, ProjectMemberRole
+    from app.models.user import User
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+    owner_token = _register_and_login(client, "files-acl-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    owner = db_session.query(User).filter_by(
+        email="files-acl-owner@example.com"
+    ).one()
+    workspace = owner.owned_workspaces[0]
+    project_id = client.post(
+        "/projects",
+        json={"workspace_id": workspace.id, "name": "ACL project"},
+        headers=owner_headers,
+    ).json()["id"]
+
+    uploaded = client.post(
+        "/files/upload",
+        params={"project_id": project_id},
+        files={"file": ("private.txt", b"private project text", "text/plain")},
+        headers=owner_headers,
+    )
+    assert uploaded.status_code == 201
+    file_id = uploaded.json()["id"]
+
+    image = client.post(
+        "/files/upload",
+        params={"project_id": project_id},
+        files={
+            "file": (
+                "diagram.png",
+                b"\x89PNG\r\n\x1a\n" + b"image-bytes",
+                "image/png",
+            )
+        },
+        headers=owner_headers,
+    )
+    assert image.status_code == 201
+    image_id = image.json()["id"]
+
+    # Workspace-only member: no ProjectMember row at all.
+    workspace_only_token = _register_and_login(
+        client, "files-acl-workspace-only@example.com"
+    )
+    workspace_only_headers = {
+        "Authorization": f"Bearer {workspace_only_token}"
+    }
+    workspace_only = db_session.query(User).filter_by(
+        email="files-acl-workspace-only@example.com"
+    ).one()
+    db_session.add(
+        WorkspaceMember(
+            workspace_id=workspace.id,
+            user_id=workspace_only.id,
+            role=WorkspaceRole.member,
+        )
+    )
+    db_session.commit()
+
+    assert client.get(
+        "/files", params={"project_id": project_id}, headers=workspace_only_headers
+    ).status_code == 404
+    assert client.get(
+        f"/files/{file_id}", headers=workspace_only_headers
+    ).status_code == 404
+    assert client.post(
+        "/files/upload",
+        params={"project_id": project_id},
+        files={"file": ("denied.txt", b"denied", "text/plain")},
+        headers=workspace_only_headers,
+    ).status_code == 404
+
+    # Project viewer can read, but cannot upload, reindex, or index images.
+    viewer_token = _register_and_login(client, "files-acl-viewer@example.com")
+    viewer_headers = {"Authorization": f"Bearer {viewer_token}"}
+    viewer = db_session.query(User).filter_by(
+        email="files-acl-viewer@example.com"
+    ).one()
+    db_session.add_all(
+        [
+            WorkspaceMember(
+                workspace_id=workspace.id,
+                user_id=viewer.id,
+                role=WorkspaceRole.member,
+            ),
+            ProjectMember(
+                project_id=project_id,
+                user_id=viewer.id,
+                role=ProjectMemberRole.viewer,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    assert client.get(
+        "/files", params={"project_id": project_id}, headers=viewer_headers
+    ).status_code == 200
+    assert client.get(
+        f"/files/{file_id}", headers=viewer_headers
+    ).status_code == 200
+    assert client.post(
+        "/files/upload",
+        params={"project_id": project_id},
+        files={"file": ("viewer.txt", b"denied", "text/plain")},
+        headers=viewer_headers,
+    ).status_code == 403
+    assert client.post(
+        f"/files/{file_id}/reindex", headers=viewer_headers
+    ).status_code == 403
+    assert client.post(
+        f"/files/{image_id}/index-image", headers=viewer_headers
+    ).status_code == 403
+
+    # Editor has the intended write access.
+    editor_token = _register_and_login(client, "files-acl-editor@example.com")
+    editor_headers = {"Authorization": f"Bearer {editor_token}"}
+    editor = db_session.query(User).filter_by(
+        email="files-acl-editor@example.com"
+    ).one()
+    db_session.add_all(
+        [
+            WorkspaceMember(
+                workspace_id=workspace.id,
+                user_id=editor.id,
+                role=WorkspaceRole.member,
+            ),
+            ProjectMember(
+                project_id=project_id,
+                user_id=editor.id,
+                role=ProjectMemberRole.editor,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    editor_upload = client.post(
+        "/files/upload",
+        params={"project_id": project_id},
+        files={"file": ("editor.txt", b"editor content", "text/plain")},
+        headers=editor_headers,
+    )
+    assert editor_upload.status_code == 201
+    assert editor_upload.json()["project_id"] == project_id
+
+
+def test_project_upload_revalidates_revoked_project_access(
+    client, db_session, tmp_path, monkeypatch
+):
+    """A project edit permission revoked during upload I/O must block finalization."""
+    from app.models.file_attachment import FileAttachment
+    from app.models.project_member import ProjectMember, ProjectMemberRole
+    from app.models.user import User
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+    from app.routers import files as files_router
+
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+    owner_token = _register_and_login(client, "files-acl-revoke-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    owner = db_session.query(User).filter_by(
+        email="files-acl-revoke-owner@example.com"
+    ).one()
+    workspace = owner.owned_workspaces[0]
+    project_id = client.post(
+        "/projects",
+        json={"workspace_id": workspace.id, "name": "Revocation project"},
+        headers=owner_headers,
+    ).json()["id"]
+
+    editor_token = _register_and_login(client, "files-acl-revoke-editor@example.com")
+    editor_headers = {"Authorization": f"Bearer {editor_token}"}
+    editor = db_session.query(User).filter_by(
+        email="files-acl-revoke-editor@example.com"
+    ).one()
+    db_session.add(
+        WorkspaceMember(
+            workspace_id=workspace.id,
+            user_id=editor.id,
+            role=WorkspaceRole.member,
+        )
+    )
+    membership = ProjectMember(
+        project_id=project_id,
+        user_id=editor.id,
+        role=ProjectMemberRole.editor,
+    )
+    db_session.add(membership)
+    db_session.commit()
+
+    objects = {}
+
+    def revoke_during_upload(path, object_key, content_type):
+        objects[object_key] = path.read_bytes()
+        db_session.delete(membership)
+        db_session.commit()
+
+    monkeypatch.setattr(files_router, "put_file", revoke_during_upload)
+    monkeypatch.setattr(
+        files_router,
+        "delete_stored_file",
+        lambda object_key, fallback_path: (
+            objects.pop(object_key, None),
+            fallback_path.unlink(missing_ok=True),
+        ),
+    )
+
+    response = client.post(
+        "/files/upload",
+        params={"project_id": project_id},
+        files={"file": ("revoked.txt", b"must not be finalized", "text/plain")},
+        headers=editor_headers,
+    )
+    assert response.status_code == 403
+    assert objects == {}
+    db_session.expire_all()
+    assert db_session.query(FileAttachment).filter(
+        FileAttachment.user_id == editor.id,
+        FileAttachment.project_id == project_id,
+    ).count() == 0
+
+
 def test_upload_rechecks_file_count_quota_after_account_lock(
     client, db_session, tmp_path, monkeypatch
 ):

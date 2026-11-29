@@ -440,3 +440,172 @@ def test_csv_extraction_handles_a_large_field_with_default_character_budget(
     assert text.startswith("A" * max_chars)
     assert "[تم اختصار المحتوى بسبب الحد المسموح]" in text
 
+
+
+def _write_ooxml_archive(path: Path, entries: dict[str, bytes]) -> None:
+    with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+
+
+def test_ooxml_archive_rejects_container_over_byte_limit(tmp_path: Path, monkeypatch):
+    path = tmp_path / "large.docx"
+    path.write_bytes(b"x" * 32)
+    monkeypatch.setattr(file_text_extractor, "MAX_OOXML_ARCHIVE_BYTES", 16)
+
+    with pytest.raises(file_text_extractor.FileTextExtractionError, match="size limit"):
+        file_text_extractor._validate_ooxml_archive(path)
+
+
+def test_ooxml_archive_rejects_too_many_entries(tmp_path: Path, monkeypatch):
+    path = tmp_path / "many.xlsx"
+    _write_ooxml_archive(path, {"a.xml": b"a", "b.xml": b"b"})
+    monkeypatch.setattr(file_text_extractor, "MAX_OOXML_ARCHIVE_ENTRIES", 1)
+
+    with pytest.raises(file_text_extractor.FileTextExtractionError, match="too many entries"):
+        file_text_extractor._validate_ooxml_archive(path)
+
+
+def test_ooxml_archive_rejects_expanded_member_limit(tmp_path: Path, monkeypatch):
+    path = tmp_path / "expanded.docx"
+    _write_ooxml_archive(path, {"word/document.xml": b"x" * 64})
+    monkeypatch.setattr(file_text_extractor, "MAX_OOXML_MEMBER_UNCOMPRESSED_BYTES", 32)
+
+    with pytest.raises(file_text_extractor.FileTextExtractionError, match="member exceeds"):
+        file_text_extractor._validate_ooxml_archive(path)
+
+
+def test_ooxml_archive_rejects_excessive_compression_ratio(tmp_path: Path, monkeypatch):
+    path = tmp_path / "compressed.xlsx"
+    _write_ooxml_archive(path, {"xl/sharedStrings.xml": b"A" * 4096})
+    monkeypatch.setattr(file_text_extractor, "MAX_OOXML_COMPRESSION_RATIO", 2)
+
+    with pytest.raises(file_text_extractor.FileTextExtractionError, match="compression ratio"):
+        file_text_extractor._validate_ooxml_archive(path)
+
+
+def test_ooxml_archive_rejects_invalid_zip_container(tmp_path: Path):
+    path = tmp_path / "invalid.docx"
+    path.write_bytes(b"not a zip archive")
+
+    with pytest.raises(file_text_extractor.FileTextExtractionError, match="archive is invalid"):
+        file_text_extractor._validate_ooxml_archive(path)
+
+
+def test_ooxml_archive_rejects_total_expansion_limit(tmp_path: Path, monkeypatch):
+    path = tmp_path / "total-expanded.docx"
+    _write_ooxml_archive(path, {"one.xml": b"a" * 20, "two.xml": b"b" * 20})
+    monkeypatch.setattr(file_text_extractor, "MAX_OOXML_MEMBER_UNCOMPRESSED_BYTES", 32)
+    monkeypatch.setattr(file_text_extractor, "MAX_OOXML_TOTAL_UNCOMPRESSED_BYTES", 32)
+
+    with pytest.raises(
+        file_text_extractor.FileTextExtractionError,
+        match="archive expansion exceeds",
+    ):
+        file_text_extractor._validate_ooxml_archive(path)
+
+
+def test_docx_traversal_budget_bounds_empty_paragraphs(tmp_path: Path, monkeypatch):
+    from app.services import file_text_extractor
+
+    class FakeParagraph:
+        text = ""
+
+    class FakeTable:
+        pass
+
+    class CountingBlocks:
+        def __init__(self):
+            self.visited = 0
+
+        def __iter__(self):
+            while True:
+                self.visited += 1
+                yield FakeParagraph()
+
+    blocks = CountingBlocks()
+
+    class FakeDocument:
+        def iter_inner_content(self):
+            return iter(blocks)
+
+    monkeypatch.setattr(file_text_extractor, "Document", lambda _path: FakeDocument())
+    monkeypatch.setattr(file_text_extractor, "Paragraph", FakeParagraph)
+    monkeypatch.setattr(file_text_extractor, "Table", FakeTable)
+    monkeypatch.setattr(file_text_extractor, "MAX_DOCX_BLOCKS", 25)
+
+    text = file_text_extractor._read_docx_file(tmp_path / "fake.docx", max_chars=100)
+
+    assert text == ""
+    assert blocks.visited == 26
+
+
+def test_pdf_traversal_budget_bounds_pages(tmp_path: Path, monkeypatch):
+    from app.services import file_text_extractor
+
+    class FakePage:
+        def extract_text(self):
+            return ""
+
+    class Pages:
+        def __iter__(self):
+            for _ in range(file_text_extractor.MAX_PDF_PAGES + 10):
+                yield FakePage()
+
+    class FakeReader:
+        pages = Pages()
+
+    monkeypatch.setattr(file_text_extractor, "PdfReader", lambda _path: FakeReader())
+
+    text = file_text_extractor._read_pdf_file(tmp_path / "fake.pdf", max_chars=100)
+
+    assert text == ""
+
+
+def test_xlsx_traversal_budget_bounds_rows(tmp_path: Path, monkeypatch):
+    from app.services import file_text_extractor
+
+    class Worksheet:
+        title = "Data"
+
+        def __init__(self):
+            self.rows_yielded = 0
+
+        def iter_rows(self, values_only=True):
+            while True:
+                self.rows_yielded += 1
+                yield (None,)
+
+    worksheet = Worksheet()
+
+    class Workbook:
+        worksheets = [worksheet]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(file_text_extractor, "load_workbook", lambda **_kwargs: Workbook())
+    monkeypatch.setattr(file_text_extractor, "_validate_ooxml_archive", lambda _path: None)
+    monkeypatch.setattr(file_text_extractor, "MAX_XLSX_ROWS_PER_SHEET", 25)
+
+    text = file_text_extractor._read_xlsx_file(tmp_path / "fake.xlsx", max_chars=100)
+
+    assert text == ""
+    assert worksheet.rows_yielded == 26
+
+
+def test_extraction_errors_do_not_disclose_parser_internals(tmp_path: Path, monkeypatch):
+    from app.services import file_text_extractor
+
+    def fail_with_sensitive_detail(_path, _max_chars):
+        raise ValueError("secret local path /srv/private/document.txt and fragment")
+
+    monkeypatch.setattr(file_text_extractor, "_read_text_file", fail_with_sensitive_detail)
+
+    with pytest.raises(file_text_extractor.FileTextExtractionError) as raised:
+        extract_text(tmp_path / "secret.txt", "text/plain")
+
+    message = str(raised.value)
+    assert message == "document extraction failed"
+    assert "/srv/private" not in message
+    assert "fragment" not in message
