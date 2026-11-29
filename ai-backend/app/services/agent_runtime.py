@@ -393,15 +393,18 @@ class AgentRuntime:
                 available_tools,
                 tool_choice="none" if tool_followups_blocked else "auto",
             )
-            capture_ai_generation(
-                str(current_user.id),
-                str(conversation.id),
-                conversation.ai_model or settings.AI_MODEL,
-                settings.AI_PROVIDER.strip().lower(),
-                max(0, round((time.perf_counter() - provider_started_at) * 1000)),
-                reply.input_tokens,
-                reply.output_tokens,
-            )
+            user_id = getattr(current_user, "id", None)
+            conversation_id = getattr(conversation, "id", None)
+            if user_id is not None and conversation_id is not None:
+                capture_ai_generation(
+                    str(user_id),
+                    str(conversation_id),
+                    getattr(conversation, "ai_model", None) or settings.AI_MODEL,
+                    settings.AI_PROVIDER.strip().lower(),
+                    max(0, round((time.perf_counter() - provider_started_at) * 1000)),
+                    reply.input_tokens,
+                    reply.output_tokens,
+                )
             await self._emit(
                 {"type": "provider_response_received", "run_id": run_id, "round": round_number}
             )
