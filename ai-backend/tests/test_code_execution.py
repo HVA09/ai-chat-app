@@ -108,3 +108,28 @@ def test_safe_python_rejects_excessive_ast_depth():
         assert "تداخل البنية" in str(exc)
     else:
         raise AssertionError("deep AST was accepted")
+
+
+def test_safe_python_applies_resource_limits_in_child_process(monkeypatch):
+    from app.services.tools import code_execution
+
+    captured = {}
+
+    class FakeProcess:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            captured["timeout"] = timeout
+            return b"ok", None
+
+    def fake_popen(command, **kwargs):
+        captured["command"] = command
+        captured["kwargs"] = kwargs
+        return FakeProcess()
+
+    monkeypatch.setattr(code_execution.subprocess, "Popen", fake_popen)
+
+    assert code_execution.execute_python_code("print('ok')") == "ok"
+    assert "preexec_fn" not in captured["kwargs"]
+    assert "resource.setrlimit" in captured["command"][-1]
+    assert captured["timeout"] == code_execution.MAX_EXECUTION_SECONDS
