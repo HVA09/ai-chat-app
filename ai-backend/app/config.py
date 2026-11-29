@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     AI_API_KEY: str
     # Optional PostHog capture; missing configuration must never block application startup.
     POSTHOG_PROJECT_TOKEN: str = ""
-    POSTHOG_HOST: str = "https://us.i.posthog.com"
+    POSTHOG_HOST: str = ""
     AI_API_BASE_URL: str = "https://api.openai.com/v1"
     AI_MODEL: str = "gpt-4o-mini"
     AI_ALLOWED_MODELS: list[str] = []
