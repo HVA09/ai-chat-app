@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import difflib
+import asyncio
 import re
 import uuid
 import zipfile
@@ -235,8 +236,9 @@ async def _python(arguments: dict[str, Any], context: ToolContext) -> ToolResult
     del context
     code = str(arguments.get("code") or "")
     try:
+        output = await asyncio.to_thread(execute_python_code, code)
         return ToolResult(
-            content=execute_python_code(code),
+            content=output,
             sources=[],
             succeeded=True,
         )
