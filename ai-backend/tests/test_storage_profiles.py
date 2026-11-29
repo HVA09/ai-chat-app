@@ -11,8 +11,10 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
 from app.config import settings
+from app.models.file_attachment import FileAttachment
 from app.models.storage_cleanup_outbox import StorageCleanupOutbox
 from app.models.storage_profile import StorageProfile
+from app.models.user import User
 from app.services import storage_profiles
 
 
@@ -165,7 +167,24 @@ def test_storage_profile_identity_cannot_be_rewritten_in_postgres(
             credential_ref=None,
         )
     )
+    owner = User(
+        email=f"storage-profile-{uuid.uuid4().hex}@example.test",
+        hashed_password="test-hash",
+    )
+    db_session.add(owner)
     db_session.flush()
+    attachment = FileAttachment(
+        user_id=owner.id,
+        original_filename="original.txt",
+        stored_filename=f"{uuid.uuid4().hex}.txt",
+        object_key="users/immutable/file.txt",
+        storage_profile_id=profile_id,
+        content_type="text/plain",
+        size_bytes=1,
+    )
+    db_session.add(attachment)
+    db_session.flush()
+    attachment_id = attachment.id
     cleanup_intent = StorageCleanupOutbox(
         storage_profile_id=profile_id,
         operation="delete_file",
@@ -188,12 +207,15 @@ def test_storage_profile_identity_cannot_be_rewritten_in_postgres(
     db_session.expire_all()
     stored = db_session.get(StorageProfile, profile_id)
     saved_intent = db_session.get(StorageCleanupOutbox, intent_id)
+    saved_attachment = db_session.get(FileAttachment, attachment_id)
     assert stored is not None
     assert stored.id == profile_id
     assert stored.provider == "local"
     assert stored.root_path == original_root
     assert saved_intent is not None
     assert saved_intent.storage_profile_id == profile_id
+    assert saved_attachment is not None
+    assert saved_attachment.storage_profile_id == profile_id
 
 
 def test_storage_profile_metadata_update_is_allowed(db_session, tmp_path):
