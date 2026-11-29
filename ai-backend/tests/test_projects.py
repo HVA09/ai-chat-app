@@ -208,7 +208,7 @@ def test_project_instructions_are_applied_to_chat(client, monkeypatch):
 
     captured = {}
 
-    async def fake_get_ai_reply(message, history, model):
+    async def fake_get_ai_reply(message, history, model, **kwargs):
         captured["message"] = message
         captured["history"] = history
         captured["model"] = model
@@ -255,7 +255,7 @@ def test_project_instructions_are_scoped_to_project(client, monkeypatch):
     ).json()
 
     captured = []
-    async def fake_get_ai_reply(message, history, model):
+    async def fake_get_ai_reply(message, history, model, **kwargs):
         captured.append(message)
         return AIReply(text="رد")
 
