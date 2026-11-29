@@ -387,6 +387,7 @@ def test_extraction_worker_leaves_job_processing_on_result_commit_failure(
     _, _, attachment, job = _committed_attachment(
         client, db_session, "worker-result-commit@example.com"
     )
+    job_id, attachment_id = job.id, attachment.id
     monkeypatch.setattr(worker, "materialize_file", _fake_materialize)
     monkeypatch.setattr(
         worker, "extract_text_isolated", lambda *_args, **_kwargs: "parsed text"
@@ -397,12 +398,15 @@ def test_extraction_worker_leaves_job_processing_on_result_commit_failure(
 
     monkeypatch.setattr(worker, "complete_upload_processing_job", commit_failure)
 
-    assert process_upload_extraction_job(db_session, job_id=job.id) is False
+    assert process_upload_extraction_job(db_session, job_id=job_id) is False
 
-    db_session.refresh(job)
-    db_session.refresh(attachment)
-    assert job.status == "processing"
-    assert attachment.extracted_text is None
+    db_session.expire_all()
+    stored_job = db_session.get(UploadProcessingJob, job_id)
+    stored_attachment = db_session.get(FileAttachment, attachment_id)
+    assert stored_job is not None
+    assert stored_attachment is not None
+    assert stored_job.status == "processing"
+    assert stored_attachment.extracted_text is None
 
 
 def test_upload_job_can_be_durably_cancelled(client, db_session, monkeypatch):
@@ -412,6 +416,7 @@ def test_upload_job_can_be_durably_cancelled(client, db_session, monkeypatch):
     user, _lease, attachment, job = _committed_attachment(
         client, db_session, "worker-cancel@example.com"
     )
+    job_id, attachment_id, user_id = job.id, attachment.id, user.id
     monkeypatch.setattr(worker, "materialize_file", _fake_materialize)
     monkeypatch.setattr(
         worker,
@@ -420,20 +425,23 @@ def test_upload_job_can_be_durably_cancelled(client, db_session, monkeypatch):
     )
 
     assert cancel_upload_processing_job(
-        db_session, job_id=job.id, user_id=user.id
+        db_session, job_id=job_id, user_id=user_id
     )
     db_session.commit()
     assert not cancel_upload_processing_job(
-        db_session, job_id=job.id, user_id=user.id + 1_000_000
+        db_session, job_id=job_id, user_id=user_id + 1_000_000
     )
     db_session.rollback()
 
-    assert process_upload_extraction_job(db_session, job_id=job.id) is False
-    db_session.refresh(job)
-    db_session.refresh(attachment)
-    assert job.status == "cancelled"
-    assert job.owner_token_hash is None
-    assert attachment.extracted_text is None
+    assert process_upload_extraction_job(db_session, job_id=job_id) is False
+    db_session.expire_all()
+    stored_job = db_session.get(UploadProcessingJob, job_id)
+    stored_attachment = db_session.get(FileAttachment, attachment_id)
+    assert stored_job is not None
+    assert stored_attachment is not None
+    assert stored_job.status == "cancelled"
+    assert stored_job.owner_token_hash is None
+    assert stored_attachment.extracted_text is None
 
 
 def test_upload_job_hard_lifetime_is_terminal_not_reclaimable(
