@@ -11,6 +11,7 @@ from fastapi import HTTPException, status
 
 from app.config import settings
 from app.logging_config import get_logger
+from app.services.posthog_analytics import capture_ai_generation
 
 from app.services.ai_providers.base import AIReply
 from app.services.ai_providers.openai_provider import OpenAICompatibleProvider
@@ -82,6 +83,8 @@ async def get_ai_reply(
     message: str,
     history: list[dict[str, str]] | None = None,
     model: str | None = None,
+    distinct_id: str | None = None,
+    session_id: str | None = None,
 ) -> AIReply:
     """رد كامل مع تسجيل المزوّد الذي نجح فعليًا."""
     provider = get_provider(model)
@@ -91,6 +94,7 @@ async def get_ai_reply(
         reply = await provider.get_reply(message, history)
         reply.provider = primary_provider_name
         reply.latency_ms = max(0, round((time.perf_counter() - started_at) * 1000))
+        capture_ai_generation(distinct_id, session_id, model or settings.AI_MODEL, reply.provider, reply.latency_ms, reply.input_tokens, reply.output_tokens)
         return reply
     except Exception as primary_exc:
         primary_latency_ms = max(0, round((time.perf_counter() - started_at) * 1000))
@@ -125,6 +129,7 @@ async def get_ai_reply(
             reply = await fallback.get_reply(message, history)
             reply.provider = fallback_provider_name
             reply.latency_ms = max(0, round((time.perf_counter() - started_at) * 1000))
+            capture_ai_generation(distinct_id, session_id, model or settings.AI_MODEL, reply.provider, reply.latency_ms, reply.input_tokens, reply.output_tokens)
             logger.info(
                 "AI fallback provider succeeded fallback_provider=%s fallback_latency_ms=%s total_latency_ms=%s",
                 fallback_provider_name,
@@ -193,12 +198,16 @@ async def stream_ai_reply(
     history: list[dict[str, str]] | None = None,
     model: str | None = None,
     on_provider_selected: Callable[[str], None] | None = None,
+    distinct_id: str | None = None,
+    session_id: str | None = None,
 ) -> AsyncIterator[str]:
     """رد يُبَث تدريجيًا؛ تنتهي مهلة المزوّد قبل مهلة SSE كي يعمل التحويل الاحتياطي."""
     provider = get_provider(model)
     primary_provider_name = settings.AI_PROVIDER.strip().lower()
     stream_started_at = time.perf_counter()
     emitted = False
+    output_chars = 0
+    selected_provider_name = primary_provider_name
     primary_error: Exception | None = None
 
     # Resolve fallback before the first provider wait so the primary deadline can
@@ -225,10 +234,12 @@ async def stream_ai_reply(
             subsequent_chunk_timeout,
         ):
             emitted = True
+            output_chars += len(chunk)
             if on_provider_selected is not None:
                 on_provider_selected(primary_provider_name)
                 on_provider_selected = None
             yield chunk
+        capture_ai_generation(distinct_id, session_id, model or settings.AI_MODEL, primary_provider_name, max(0, round((time.perf_counter() - stream_started_at) * 1000)), None, None, is_stream=True, output_chars=output_chars)
         logger.info(
             "AI streaming provider succeeded provider=%s latency_ms=%s",
             primary_provider_name,
@@ -283,6 +294,7 @@ async def stream_ai_reply(
                 on_provider_selected(fallback_provider_name)
                 on_provider_selected = None
             yield chunk
+        capture_ai_generation(distinct_id, session_id, model or settings.AI_MODEL, fallback_provider_name, max(0, round((time.perf_counter() - stream_started_at) * 1000)), None, None, is_stream=True, output_chars=output_chars)
         logger.info(
             "AI streaming fallback provider succeeded fallback_provider=%s latency_ms=%s",
             fallback_provider_name,
@@ -307,6 +319,8 @@ async def get_ai_vision_reply(
     image_data_url: str,
     history: list[dict] | None = None,
     model: str | None = None,
+    distinct_id: str | None = None,
+    session_id: str | None = None,
 ) -> AIReply:
     """رد متعدد الوسائط لصورة واحدة عبر المزوّد المتوافق مع OpenAI."""
     provider = get_provider(model)
@@ -320,6 +334,7 @@ async def get_ai_vision_reply(
         reply = await provider.get_vision_reply(message, image_data_url, history)
         reply.provider = settings.AI_PROVIDER.strip().lower()
         reply.latency_ms = max(0, round((time.perf_counter() - started_at) * 1000))
+        capture_ai_generation(distinct_id, session_id, model or settings.AI_MODEL, reply.provider, reply.latency_ms, reply.input_tokens, reply.output_tokens)
         return reply
     except Exception as primary_exc:
         primary_provider_name = settings.AI_PROVIDER.strip().lower()
@@ -353,6 +368,7 @@ async def get_ai_vision_reply(
             reply = await fallback.get_vision_reply(message, image_data_url, history)
             reply.provider = fallback_provider_name
             reply.latency_ms = max(0, round((time.perf_counter() - started_at) * 1000))
+            capture_ai_generation(distinct_id, session_id, model or settings.AI_MODEL, reply.provider, reply.latency_ms, reply.input_tokens, reply.output_tokens)
             logger.info(
                 "AI vision fallback provider succeeded fallback_provider=%s fallback_latency_ms=%s total_latency_ms=%s",
                 fallback_provider_name,
