@@ -692,6 +692,7 @@ async def _build_file_context(
         )
         .filter(
             ConversationFileLink.conversation_id == conversation.id,
+            FileAttachment.deletion_status == "available",
             or_(personal_scope, workspace_scope),
         )
         .order_by(
@@ -838,6 +839,7 @@ async def _build_file_context(
                 project_fallback_scope,
                 assistant_scope,
             ),
+            FileAttachment.deletion_status == "available",
             FileAttachment.extracted_text.isnot(None),
         )
         .order_by(FileAttachment.created_at.asc(), FileAttachment.id.asc())
