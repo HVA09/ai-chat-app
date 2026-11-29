@@ -110,3 +110,44 @@ async def flush_pending_events(timeout_seconds: float = 2.0) -> None:
         task.cancel()
     if waiting and settings.ENVIRONMENT != "production":
         logger.warning("PostHog shutdown flush timed out pending_events=%s", len(waiting))
+
+
+def capture_ai_generation_error(
+    distinct_id: str | None,
+    session_id: str | None,
+    model: str,
+    provider: str | None,
+    latency_ms: int | None,
+    error_type: str,
+    *,
+    is_stream: bool = False,
+) -> None:
+    """Queue a failure generation without sending exception messages or user content."""
+    if not distinct_id or not settings.POSTHOG_PROJECT_TOKEN.strip():
+        return
+    trace_id = str(uuid.uuid4())
+    properties: dict[str, Any] = {
+        "distinct_id": str(distinct_id),
+        "$ai_trace_id": trace_id,
+        "$ai_model": model,
+        "$ai_provider": provider or settings.AI_PROVIDER.strip().lower(),
+        "$ai_stream": is_stream,
+        "$ai_is_error": True,
+        "$ai_error": error_type,
+    }
+    if session_id:
+        properties["$ai_session_id"] = str(session_id)
+    if latency_ms is not None:
+        properties["$ai_latency"] = max(0, latency_ms) / 1000
+    _schedule_event("$ai_generation", properties)
+    _schedule_event(
+        "ai_generation_failed",
+        {
+            "distinct_id": str(distinct_id),
+            "model": model,
+            "provider": properties["$ai_provider"],
+            "stream": is_stream,
+            "latency_ms": max(0, latency_ms or 0),
+            "error_type": error_type,
+        },
+    )
