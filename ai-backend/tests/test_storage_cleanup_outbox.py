@@ -680,3 +680,40 @@ def test_file_delete_storage_failure_preserves_metadata_until_retry_succeeds(
     assert completed.attempt_count == 2
     assert completed.completed_at is not None
     assert len(storage_calls) == 2
+
+@pytest.mark.parametrize(
+    "deferred_error_name",
+    ["ActiveDurableParserHoldError", "ResourceCleanupInProgressError"],
+)
+def test_durable_fence_deferral_does_not_consume_cleanup_retry_budget(
+    db_session, monkeypatch, deferred_error_name
+):
+    _clear_pending_cleanup_rows(db_session)
+    from app.services import storage_resource_cleanup
+
+    error_type = getattr(storage_resource_cleanup, deferred_error_name)
+    row = StorageCleanupOutbox(
+        operation="delete_user_prefix",
+        user_id=987654330,
+        status="pending",
+        attempt_count=4,
+        available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+    )
+    db_session.add(row)
+    db_session.commit()
+    row_id = row.id
+
+    monkeypatch.setattr(tasks, "SessionLocal", _worker_session_factory(db_session))
+    monkeypatch.setattr(
+        tasks,
+        "_perform_storage_cleanup",
+        lambda *_args: (_ for _ in ()).throw(error_type("durable fence active")),
+    )
+
+    assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 1
+    db_session.expire_all()
+    saved = db_session.get(StorageCleanupOutbox, row_id)
+    assert saved.status == "pending"
+    assert saved.attempt_count == 4
+    assert saved.locked_at is None
+    assert saved.available_at > datetime.now(timezone.utc)
