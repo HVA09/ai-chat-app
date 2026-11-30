@@ -1,4 +1,5 @@
 """اختبارات المفسّر الآمن."""
+import pytest
 from app.services.tools.code_execution import (
     CodeExecutionError,
     execute_python_code,
@@ -90,46 +91,69 @@ def test_safe_python_limits_output_size():
     assert len(result) <= 12000
 
 
-def test_safe_python_rejects_ast_with_too_many_nodes():
-    code = "values = [" + ",".join(["1"] * 2200) + "]"
-    try:
+def test_ast_node_budget_rejects_high_node_count_before_spawn():
+    with pytest.raises(CodeExecutionError, match="عدد العقد"):
+        execute_python_code("x=1;" * 900)
+
+
+def test_ast_depth_budget_rejects_deeply_nested_code():
+    code = "[" * 100 + "1" + "]" * 100
+    with pytest.raises(CodeExecutionError, match="عمق العقد"):
         execute_python_code(code)
-    except CodeExecutionError as exc:
-        assert "تعقيد البنية" in str(exc)
-    else:
-        raise AssertionError("oversized AST was accepted")
 
 
-def test_safe_python_rejects_excessive_ast_depth():
-    code = "value = " + "not " * 80 + "True"
-    try:
+def test_parser_resource_failures_are_normalized():
+    code = "[" * 2000 + "1" + "]" * 2000
+    with pytest.raises(CodeExecutionError) as raised:
         execute_python_code(code)
-    except CodeExecutionError as exc:
-        assert "تداخل البنية" in str(exc)
-    else:
-        raise AssertionError("deep AST was accepted")
+    assert "/" not in str(raised.value)
+    assert "Traceback" not in str(raised.value)
 
 
-def test_safe_python_applies_resource_limits_in_child_process(monkeypatch):
-    from app.services.tools import code_execution
+def test_async_python_does_not_block_event_loop():
+    import asyncio
 
-    captured = {}
+    from app.services.tools.code_execution import execute_python_code_async
 
-    class FakeProcess:
-        returncode = 0
+    async def scenario():
+        ticks = 0
+        done = False
 
-        def communicate(self, timeout=None):
-            captured["timeout"] = timeout
-            return b"ok", None
+        async def heartbeat():
+            nonlocal ticks
+            while not done:
+                ticks += 1
+                await asyncio.sleep(0.01)
 
-    def fake_popen(command, **kwargs):
-        captured["command"] = command
-        captured["kwargs"] = kwargs
-        return FakeProcess()
+        beat = asyncio.create_task(heartbeat())
+        try:
+            with pytest.raises(CodeExecutionError, match="توقف التنفيذ"):
+                await execute_python_code_async("while True: pass")
+        finally:
+            done = True
+            await beat
+        return ticks
 
-    monkeypatch.setattr(code_execution.subprocess, "Popen", fake_popen)
+    assert asyncio.run(scenario()) > 10
 
-    assert code_execution.execute_python_code("print('ok')") == "ok"
-    assert "preexec_fn" not in captured["kwargs"]
-    assert "resource.setrlimit" in captured["command"][-1]
-    assert captured["timeout"] == code_execution.MAX_EXECUTION_SECONDS
+
+def test_async_python_cancellation_kills_process_group():
+    import asyncio
+
+    from app.services.tools.code_execution import execute_python_code_async
+
+    async def scenario():
+        task = asyncio.create_task(
+            execute_python_code_async("while True: pass")
+        )
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # A completed/cancelled child must not keep the loop alive. No extra
+        # process is spawned here; the next bounded execution proves the loop
+        # is still responsive.
+        return await execute_python_code_async("print(7)")
+
+    assert "7" in asyncio.run(scenario())

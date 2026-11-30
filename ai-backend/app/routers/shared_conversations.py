@@ -51,6 +51,7 @@ def _get_owned_conversation(
         .filter(
             Conversation.id == conversation_id,
             Conversation.user_id == current_user.id,
+            Conversation.deleted_at.is_(None),
         )
         .first()
     )
@@ -194,7 +195,15 @@ def _get_valid_share(token: str, db: Session) -> ConversationShare:
 
 
 def _safe_shared_sources(sources: list[dict] | None) -> list[dict]:
-    """Project source metadata onto the small public schema used by ChatMessage."""
+    """Project source metadata onto the small public schema used by ChatMessage.
+
+    Consent boundary: a public share deliberately includes the visible message
+    text and the small citation fields below (including any text snippet the
+    assistant already placed in the transcript). It never includes internal
+    attachment IDs or arbitrary source metadata. Creating a share is therefore
+    consent to publishing those excerpts and citations to anyone holding the
+    link; the create-share confirmation must state this explicitly.
+    """
     if not isinstance(sources, list):
         return []
     safe_sources = []

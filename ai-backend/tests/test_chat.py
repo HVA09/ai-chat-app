@@ -1012,6 +1012,75 @@ def test_chat_context_keeps_explicit_upload_when_rag_returns_other_file(
     assert any(source["filename"] == "latest-upload.txt" for source in sources)
 
 
+def test_chat_context_excludes_deletion_pending_files_from_explicit_and_fallback_context(
+    client, db_session, monkeypatch
+):
+    import asyncio
+
+    from app.models.conversation import Conversation
+    from app.models.conversation_file_link import ConversationFileLink
+    from app.models.file_attachment import FileAttachment
+
+    monkeypatch.setattr(
+        chat_router_module,
+        "get_ai_reply",
+        AsyncMock(return_value=AIReply(text="رد تجريبي")),
+    )
+    token = _register_and_login(client, "pending-file-context@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    first = client.post("/chat", json={"message": "ابدأ"}, headers=headers)
+    assert first.status_code == 200
+    conversation_id = first.json()["conversation_id"]
+    conversation = (
+        db_session.query(Conversation)
+        .filter(Conversation.id == conversation_id)
+        .one()
+    )
+    user = (
+        db_session.query(User)
+        .filter(User.email == "pending-file-context@example.com")
+        .one()
+    )
+
+    pending_file = FileAttachment(
+        user_id=user.id,
+        workspace_id=None,
+        project_id=None,
+        original_filename="pending-secret.txt",
+        stored_filename="pending-secret.txt",
+        content_type="text/plain",
+        size_bytes=64,
+        extracted_text="PENDING_FILE_SECRET_MUST_NEVER_REACH_MODEL",
+        deletion_status="deletion_pending",
+    )
+    db_session.add(pending_file)
+    db_session.flush()
+    db_session.add(
+        ConversationFileLink(
+            conversation_id=conversation_id,
+            file_id=pending_file.id,
+        )
+    )
+    db_session.commit()
+
+    monkeypatch.setattr(
+        chat_router_module,
+        "retrieve_relevant_chunks",
+        AsyncMock(return_value=[]),
+    )
+    context, sources = asyncio.run(
+        chat_router_module._build_file_context(
+            conversation,
+            "حلل الملف المرفق",
+            db_session,
+        )
+    )
+
+    assert "PENDING_FILE_SECRET_MUST_NEVER_REACH_MODEL" not in context
+    assert "pending-secret.txt" not in context
+    assert sources == []
+
+
 def test_chat_context_reports_explicit_attachment_when_text_is_unavailable(
     client, db_session, monkeypatch
 ):
@@ -2310,3 +2379,110 @@ def test_vision_neutralizes_prompt_delimiters_before_provider_call(
     assert "USER REQUEST:" not in prompt.upper()
     assert "USER REQUEST∶" in prompt.upper()
     assert "［END USER MEMORY］" in prompt
+
+
+def test_requested_file_attachment_enforces_project_scope(client, db_session):
+    from fastapi import HTTPException
+
+    from app.models.conversation import Conversation
+    from app.models.conversation_file_link import ConversationFileLink
+    from app.models.file_attachment import FileAttachment
+    from app.models.project import WorkspaceProject
+    from app.models.user import User
+    from app.models.workspace import Workspace, WorkspaceMember, WorkspaceRole
+
+    email = "requested-file-scope@example.com"
+    token = _register_and_login(client, email)
+    headers = {"Authorization": f"Bearer {token}"}
+    user_id = client.get("/users/me", headers=headers).json()["id"]
+    user = db_session.query(User).filter(User.id == user_id).one()
+
+    workspace = Workspace(owner_id=user.id, name="Requested file scope")
+    db_session.add(workspace)
+    db_session.flush()
+    db_session.add(
+        WorkspaceMember(
+            workspace_id=workspace.id,
+            user_id=user.id,
+            role=WorkspaceRole.owner,
+        )
+    )
+    project_a = WorkspaceProject(
+        workspace_id=workspace.id,
+        owner_id=user.id,
+        name="Project A",
+        instructions="",
+    )
+    project_b = WorkspaceProject(
+        workspace_id=workspace.id,
+        owner_id=user.id,
+        name="Project B",
+        instructions="",
+    )
+    db_session.add_all([project_a, project_b])
+    db_session.flush()
+
+    file_a = FileAttachment(
+        user_id=user.id,
+        workspace_id=workspace.id,
+        project_id=project_a.id,
+        original_filename="a.txt",
+        stored_filename="a.txt",
+        content_type="text/plain",
+        size_bytes=4,
+        extracted_text="project A text",
+    )
+    workspace_file = FileAttachment(
+        user_id=user.id,
+        workspace_id=workspace.id,
+        original_filename="shared.txt",
+        stored_filename="shared.txt",
+        content_type="text/plain",
+        size_bytes=4,
+        extracted_text="workspace text",
+    )
+    db_session.add_all([file_a, workspace_file])
+    db_session.flush()
+
+    conversation_a = Conversation(
+        user_id=user.id,
+        workspace_id=workspace.id,
+        project_id=project_a.id,
+        title="Project A conversation",
+    )
+    conversation_b = Conversation(
+        user_id=user.id,
+        workspace_id=workspace.id,
+        project_id=project_b.id,
+        title="Project B conversation",
+    )
+    unscoped = Conversation(
+        user_id=user.id,
+        workspace_id=workspace.id,
+        title="Workspace conversation",
+    )
+    db_session.add_all([conversation_a, conversation_b, unscoped])
+    db_session.commit()
+
+    for conversation in (conversation_b, unscoped):
+        with pytest.raises(HTTPException) as raised:
+            chat_router_module._attach_requested_files(
+                [file_a.id], conversation, user, db_session
+            )
+        assert raised.value.status_code == 404
+        assert db_session.query(ConversationFileLink).filter(
+            ConversationFileLink.conversation_id == conversation.id,
+            ConversationFileLink.file_id == file_a.id,
+        ).count() == 0
+
+    chat_router_module._attach_requested_files(
+        [file_a.id, workspace_file.id], conversation_a, user, db_session
+    )
+    db_session.commit()
+    linked_ids = {
+        link.file_id
+        for link in db_session.query(ConversationFileLink).filter(
+            ConversationFileLink.conversation_id == conversation_a.id
+        ).all()
+    }
+    assert linked_ids == {file_a.id, workspace_file.id}

@@ -46,8 +46,13 @@ from app.services.storage_cleanup_outbox import (
     record_file_cleanup_failure,
 )
 from app.services.storage_profiles import get_or_create_active_storage_profile
-from app.services.file_read_leases import acquire_file_read_lease, release_file_read_lease, stream_file_with_lease, FileUnavailableError
-from app.services.project_access import can_edit_project
+from app.services.file_read_leases import (
+    acquire_file_read_lease,
+    release_file_read_lease,
+    stream_file_with_lease,
+    FileUnavailableError,
+)
+from app.services.project_access import can_edit_project, can_read_project
 from app.services.project_file_retention import lock_user_for_update, lock_workspaces_for_update
 from app.services.upload_cleanup_intents import (
     enqueue_upload_cleanup_intent,
@@ -177,12 +182,27 @@ def _get_owned_conversation(conversation_id: int, current_user: User, db: Sessio
 
 
 def _get_accessible_project(
-    project_id: int, current_user: User, db: Session
+    project_id: int,
+    current_user: User,
+    db: Session,
+    *,
+    require_edit: bool = False,
 ) -> WorkspaceProject:
+    """Apply the project ACL, not just workspace membership, to file routes."""
     project = db.get(WorkspaceProject, project_id)
     if not project:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="المشروع غير موجود")
+    # Keep non-member behavior indistinguishable from a missing project. The
+    # explicit membership check preserves the projects router's boundary; the
+    # project ACL check below narrows it further for restricted projects.
     _get_workspace_membership(project.workspace_id, current_user, db)
+    if not can_read_project(project, current_user, db):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="المشروع غير موجود")
+    if require_edit and not can_edit_project(project, current_user, db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="تعديل ملفات المشروع يتطلب ملكية المشروع أو صلاحية محرر/مدير",
+        )
     return project
 
 
@@ -224,6 +244,22 @@ def _get_accessible_file(
         return file
 
     _get_workspace_membership(file.workspace_id, current_user, db)
+    if file.project_id is not None:
+        project = (
+            db.query(WorkspaceProject)
+            .filter(
+                WorkspaceProject.id == file.project_id,
+                WorkspaceProject.workspace_id == file.workspace_id,
+            )
+            .first()
+        )
+        if project is None or not can_read_project(project, current_user, db):
+            # Workspace membership alone must not expose a restricted project's
+            # attachment metadata or bytes.
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="الملف غير موجود",
+            )
     return file
 
 
@@ -323,7 +359,9 @@ async def upload_file(
     upload_user_email = current_user.email
     project = None
     if project_id is not None:
-        project = _get_accessible_project(project_id, current_user, db)
+        project = _get_accessible_project(
+            project_id, current_user, db, require_edit=True
+        )
         if workspace_id is not None and workspace_id != project.workspace_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -573,6 +611,15 @@ async def upload_file(
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="المشروع غير موجود",
+                )
+            # Project membership can be revoked while upload bytes or object
+            # storage I/O are in flight. Revalidate edit access after the
+            # external wait and before the attachment is finalized.
+            if not can_edit_project(current_project, current_user, db):
+                cleanup_unfinalized_upload()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="تعديل ملفات المشروع يتطلب ملكية المشروع أو صلاحية محرر/مدير",
                 )
 
     storage_profile = get_or_create_active_storage_profile(db)
@@ -1001,6 +1048,7 @@ async def index_image_for_rag(
 ):
     """يفهرس صورة صراحةً في RAG بدون استدعاء Vision مخفي أثناء كل رسالة."""
     attachment = _get_accessible_file(file_id, current_user, db)
+    _require_file_reindex_permission(attachment, current_user, db)
     if attachment.deletion_status != "available":
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1029,12 +1077,26 @@ async def index_image_for_rag(
     commit_and_release_connection(db)
     try:
         reply, indexed_chunks = await index_image_file(attachment, db, model)
+        # The vision/embedding calls are external waits. Recheck the current
+        # project ACL before recording usage or returning a successful result.
+        db.expire_all()
+        attachment = _get_accessible_file(file_id, current_user, db)
+        _require_file_reindex_permission(attachment, current_user, db)
+    except FileUnavailableError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="الملف غير متاح للقراءة.",
+        ) from exc
     except (FileNotFoundError, ValueError) as exc:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         ) from exc
+    except HTTPException:
+        db.rollback()
+        raise
 
     db.add(
         UsageLog(

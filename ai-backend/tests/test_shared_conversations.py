@@ -157,3 +157,159 @@ def test_trashed_conversation_share_is_not_accessible(client, monkeypatch, db_se
     db_session.commit()
 
     assert client.get(f"/shared-conversations/{share_token}").status_code == 404
+
+
+def test_soft_deleted_conversation_blocks_shares_until_restored(
+    client, monkeypatch, db_session
+):
+    from datetime import datetime, timezone
+
+    from app.models.conversation import Conversation
+
+    monkeypatch.setattr(
+        chat_router_module,
+        "get_ai_reply",
+        AsyncMock(return_value=AIReply(text="رسالة مشتركة")),
+    )
+    token = _register_and_login(client, "share-lifecycle@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    conversation_id = client.post(
+        "/chat", json={"message": "رسالة للمشاركة"}, headers=headers
+    ).json()["conversation_id"]
+
+    plain = client.post(
+        f"/conversations/{conversation_id}/share",
+        json={},
+        headers=headers,
+    )
+    assert plain.status_code == 200
+    plain_token = plain.json()["url"].rsplit("/", 1)[-1]
+
+    protected = client.post(
+        f"/conversations/{conversation_id}/share",
+        json={"password": "StrongPass123"},
+        headers=headers,
+    )
+    assert protected.status_code == 200
+    protected_token = protected.json()["url"].rsplit("/", 1)[-1]
+    protected_id = protected.json()["id"]
+
+    conversation = db_session.query(Conversation).filter(
+        Conversation.id == conversation_id
+    ).one()
+    conversation.deleted_at = datetime.now(timezone.utc)
+    db_session.commit()
+
+    assert client.get(f"/shared-conversations/{plain_token}").status_code == 404
+    assert client.get(f"/shared-conversations/{protected_token}").status_code == 404
+    assert client.post(
+        f"/shared-conversations/{plain_token}/access",
+        json={"password": "StrongPass123"},
+    ).status_code == 404
+    assert client.post(
+        f"/shared-conversations/{protected_token}/access",
+        json={"password": "StrongPass123"},
+    ).status_code == 404
+    assert client.get(
+        f"/conversations/{conversation_id}/shares", headers=headers
+    ).status_code == 404
+    assert client.post(
+        f"/conversations/{conversation_id}/share", json={}, headers=headers
+    ).status_code == 404
+    assert client.delete(
+        f"/conversations/{conversation_id}/share/{protected_id}",
+        headers=headers,
+    ).status_code == 404
+
+    # Restore keeps the previously issued links valid; explicit revocation is
+    # the terminal state for a share.
+    conversation.deleted_at = None
+    db_session.commit()
+    assert client.get(f"/shared-conversations/{plain_token}").status_code == 200
+    assert client.post(
+        f"/shared-conversations/{protected_token}/access",
+        json={"password": "StrongPass123"},
+    ).status_code == 200
+
+    assert client.delete(
+        f"/conversations/{conversation_id}/share/{protected_id}",
+        headers=headers,
+    ).status_code == 204
+    assert client.get(f"/shared-conversations/{protected_token}").status_code == 404
+    assert client.post(
+        f"/shared-conversations/{protected_token}/access",
+        json={"password": "StrongPass123"},
+    ).status_code == 404
+
+
+def test_public_share_exposes_only_the_declared_source_contract(
+    client, monkeypatch, db_session
+):
+    from app.models.conversation import Conversation
+    from app.models.conversation import Message, MessageRole
+
+    monkeypatch.setattr(
+        chat_router_module,
+        "get_ai_reply",
+        AsyncMock(return_value=AIReply(text="رسالة")),
+    )
+    token = _register_and_login(client, "share-source-contract@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    conversation_id = client.post(
+        "/chat", json={"message": "رسالة"}, headers=headers
+    ).json()["conversation_id"]
+
+    conversation = db_session.query(Conversation).filter(
+        Conversation.id == conversation_id
+    ).one()
+    db_session.add(
+        Message(
+            conversation_id=conversation_id,
+            role=MessageRole.assistant,
+            content="إجابة بمصادر",
+            sources=[
+                {
+                    "id": "source-1",
+                    "filename": "notes.txt",
+                    "title": "Title",
+                    "snippet": "excerpt from a private file",
+                    "url": "https://example.test/doc",
+                    "chunk": 3,
+                    "file_id": 4242,
+                    "internal": "must-not-leak",
+                }
+            ],
+        )
+    )
+    db_session.commit()
+
+    for password in (None, "StrongPass123"):
+        created = client.post(
+            f"/conversations/{conversation_id}/share",
+            json={"password": password} if password else {},
+            headers=headers,
+        )
+        assert created.status_code == 200
+        share_token = created.json()["url"].rsplit("/", 1)[-1]
+        if password:
+            response = client.post(
+                f"/shared-conversations/{share_token}/access",
+                json={"password": password},
+            )
+        else:
+            response = client.get(f"/shared-conversations/{share_token}")
+        assert response.status_code == 200
+        messages = [m for m in response.json()["messages"] if m["content"] == "إجابة بمصادر"]
+        assert len(messages) == 1
+        assert messages[0]["sources"] == [
+            {
+                "id": "source-1",
+                "filename": "notes.txt",
+                "title": "Title",
+                "snippet": "excerpt from a private file",
+                "url": "https://example.test/doc",
+                "chunk": 3,
+            }
+        ]
+        assert "file_id" not in messages[0]["sources"][0]
+        assert "internal" not in messages[0]["sources"][0]

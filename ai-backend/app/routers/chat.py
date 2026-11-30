@@ -465,20 +465,29 @@ def _attach_requested_files(
 
     files = db.query(FileAttachment).filter(FileAttachment.id.in_(unique_ids)).all()
     by_id = {file.id: file for file in files}
+
+    def is_forbidden(file: FileAttachment) -> bool:
+        if file.workspace_id is None:
+            return file.user_id != current_user.id
+        if file.workspace_id != conversation.workspace_id:
+            return True
+        if file.project_id is not None:
+            # Project-scoped files are only valid in a conversation with the
+            # exact same persisted project, and only while the caller still
+            # has project read access. Do not create a cross-project link row
+            # that a later context builder must defensively filter.
+            if conversation.project_id != file.project_id:
+                return True
+            project = db.get(WorkspaceProject, file.project_id)
+            if project is None or project.workspace_id != file.workspace_id:
+                return True
+            return not can_read_project(project, current_user, db)
+        return False
+
     forbidden = [
         file_id
         for file_id in unique_ids
-        if (
-            file_id not in by_id
-            or (
-                by_id[file_id].workspace_id is None
-                and by_id[file_id].user_id != current_user.id
-            )
-            or (
-                by_id[file_id].workspace_id is not None
-                and by_id[file_id].workspace_id != conversation.workspace_id
-            )
-        )
+        if file_id not in by_id or is_forbidden(by_id[file_id])
     ]
     if forbidden:
         raise HTTPException(
@@ -683,6 +692,7 @@ async def _build_file_context(
         )
         .filter(
             ConversationFileLink.conversation_id == conversation.id,
+            FileAttachment.deletion_status == "available",
             or_(personal_scope, workspace_scope),
         )
         .order_by(
@@ -829,6 +839,7 @@ async def _build_file_context(
                 project_fallback_scope,
                 assistant_scope,
             ),
+            FileAttachment.deletion_status == "available",
             FileAttachment.extracted_text.isnot(None),
         )
         .order_by(FileAttachment.created_at.asc(), FileAttachment.id.asc())
@@ -1455,7 +1466,10 @@ async def chat(
     code_request = extract_code_request(payload.message)
     if code_request is not None:
         try:
-            code_result = execute_python_code(code_request)
+            # The child process is bounded, but Popen.communicate() is
+            # synchronous. Run it off the event-loop thread so a Python tool
+            # cannot stall unrelated requests or cancellation handling.
+            code_result = await asyncio.to_thread(execute_python_code, code_request)
         except CodeExecutionError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -1809,7 +1823,10 @@ async def chat_stream(
     code_request = extract_code_request(payload.message)
     if code_request is not None:
         try:
-            code_result = execute_python_code(code_request)
+            # The child process is bounded, but Popen.communicate() is
+            # synchronous. Run it off the event-loop thread so a Python tool
+            # cannot stall unrelated requests or cancellation handling.
+            code_result = await asyncio.to_thread(execute_python_code, code_request)
         except CodeExecutionError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
