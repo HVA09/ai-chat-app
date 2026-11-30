@@ -92,3 +92,17 @@ A merge revision with both 0092 revisions as parents remains a candidate only. I
 - No parser/worker/dispatcher/scheduler/reconciler/cleanup runtime activation.
 - No hosted database migration, deployment, storage deletion, or Render/Supabase/Upstash setting change.
 - No merge authorization is implied by successful CI.
+
+
+## Test-suite coverage review
+
+The repository test fixture defaults to a dedicated PostgreSQL test database via `TEST_DATABASE_URL` (default local `ai_backend_test`), not SQLite.
+
+Existing coverage found on this branch:
+- `test_durable_parser_holds.py`: 5 tests, including a two-independent-session concurrent-admission test that verifies one namespace/object guard pair and two holds.
+- `test_storage_resource_cleanup.py`: 12 tests covering blocking holds, persisted deleting fences, stale generation/token rejection, retry reuse, and cleanup worker fence-before-I/O behavior.
+- `test_file_read_leases.py`: 9 tests covering stream heartbeat lifecycle, account-delete/read-lease ordering, and reader rejection after a persisted cleanup fence.
+
+Remaining test gap: the inspected tests do not yet run the critical parser-admission-versus-object-cleanup or parser-admission-versus-prefix-cleanup race using two independent PostgreSQL sessions and barriers. The existing concurrent-admission test is not a substitute for those cross-operation races. There is also no route-level test proving that upload ingress avoids synchronous extraction, and no test proving a durable parser hold survives the worker's `leased_materialize_file()` finally-release path, read-lease expiry, attachment deletion, or user deletion.
+
+No test command was run during this source audit; these are test cases present in the repository, not a claim that the new audit branch ran them.
