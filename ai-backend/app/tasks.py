@@ -1188,21 +1188,63 @@ def _perform_storage_cleanup(
     if operation == "delete_user_prefix":
         if user_id is None or int(user_id) < 1:
             raise RuntimeError("Invalid user id in storage cleanup outbox")
-        from app.services.file_read_leases import (
-            ActiveFileReadLeaseError,
-            has_active_user_read_leases,
-        )
-        if has_active_user_read_leases(int(user_id)):
-            raise ActiveFileReadLeaseError(
-                "User-prefix cleanup deferred while an active reader lease exists"
+        if not storage_profile_id:
+            raise RuntimeError(
+                "Refusing prefix cleanup because the storage profile identity is unknown"
             )
-        delete_user_objects(int(user_id))
-        user_dir = (Path(settings.UPLOAD_DIR).resolve() / str(int(user_id))).resolve()
-        root = Path(settings.UPLOAD_DIR).resolve()
-        if not user_dir.is_relative_to(root):
-            raise RuntimeError("User cleanup path escaped UPLOAD_DIR")
-        if user_dir.exists():
-            shutil.rmtree(user_dir)
+        if cleanup_outbox_id is None:
+            raise RuntimeError("Refusing prefix cleanup without a durable outbox identity")
+        from app.services.storage_profiles import active_storage_profile_identity
+        active_profile_id, _identity = active_storage_profile_identity()
+        if active_profile_id != storage_profile_id:
+            raise RuntimeError(
+                "Refusing prefix cleanup because the active storage configuration "
+                "does not match the persisted storage profile"
+            )
+
+        fence_db = SessionLocal()
+        try:
+            from app.services.storage_resource_cleanup import begin_storage_cleanup
+            fence = begin_storage_cleanup(
+                fence_db,
+                storage_profile_id=storage_profile_id,
+                namespace_key=f"users/{int(user_id)}/",
+                cleanup_outbox_id=cleanup_outbox_id,
+            )
+            fence_db.commit()
+        except Exception:
+            fence_db.rollback()
+            raise
+        finally:
+            fence_db.close()
+
+        if not fence.already_deleted:
+            from app.services.file_read_leases import (
+                ActiveFileReadLeaseError,
+                has_active_user_read_leases,
+            )
+            if has_active_user_read_leases(int(user_id)):
+                raise ActiveFileReadLeaseError(
+                    "User-prefix cleanup deferred while an active reader lease exists"
+                )
+            delete_user_objects(int(user_id))
+            user_dir = (Path(settings.UPLOAD_DIR).resolve() / str(int(user_id))).resolve()
+            root = Path(settings.UPLOAD_DIR).resolve()
+            if not user_dir.is_relative_to(root):
+                raise RuntimeError("User cleanup path escaped UPLOAD_DIR")
+            if user_dir.exists():
+                shutil.rmtree(user_dir)
+
+            complete_db = SessionLocal()
+            try:
+                from app.services.storage_resource_cleanup import mark_storage_cleanup_complete
+                mark_storage_cleanup_complete(complete_db, fence)
+                complete_db.commit()
+            except Exception:
+                complete_db.rollback()
+                raise
+            finally:
+                complete_db.close()
         return
 
     if operation == "delete_file":
