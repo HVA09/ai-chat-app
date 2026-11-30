@@ -40,7 +40,7 @@ class StorageResourceGuard(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     storage_profile_id: Mapped[str] = mapped_column(
-        ForeignKey("storage_profiles.id", ondelete="RESTRICT"), String(64), nullable=False
+        String(64), ForeignKey("storage_profiles.id", ondelete="RESTRICT"), nullable=False
     )
     identity_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     scope: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -72,7 +72,7 @@ class DurableParserHold(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     storage_resource_guard_id: Mapped[str] = mapped_column(
-        ForeignKey("storage_resource_guards.id", ondelete="RESTRICT"), String(36), nullable=False
+        String(36), ForeignKey("storage_resource_guards.id", ondelete="RESTRICT"), nullable=False
     )
     token: Mapped[str] = mapped_column(String(36), nullable=False, unique=True, default=lambda: str(uuid4()))
     generation: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1, server_default="1")
