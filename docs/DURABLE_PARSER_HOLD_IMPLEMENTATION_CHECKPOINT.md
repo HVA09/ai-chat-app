@@ -1,29 +1,36 @@
 # Implementation checkpoint: durable hold subsystem
 
-This checkpoint is deliberately not a runnable hold implementation. The safe release boundary remains unproven.
+Status: schema foundation implemented in draft PR #811; admission, cleanup fencing, recovery, and runtime integration are not implemented or activated.
 
 ## Existing behavior verified
-- `leased_materialize_file()` in `app/services/file_read_leases.py` acquires a bounded read lease, commits before storage materialization, and unconditionally releases the lease in its context-manager `finally`.
+- `leased_materialize_file()` acquires a bounded read lease, commits before storage materialization, and unconditionally releases that lease in its context-manager `finally`.
 - The bounded read lease is not a durable parser hold. It can expire and cannot establish whether a parser process or descendant remains capable of reading.
-- A cleanup-side check for read leases alone cannot close the race between checking protection and destructive storage cleanup.
-- Cleanup fencing must serialize object-key and user-prefix cleanup against hold creation and resolution, and must survive attachment/account cascades.
+- A cleanup-side read-lease check alone cannot close the race between checking protection and destructive storage cleanup.
+- The cleanup outbox lease token fences database status updates, not the physical storage side effect.
+
+## Schema foundation now present on the reconstruction branch
+- `StorageResourceGuard` stores versioned namespace/object identity, persistent state, generation, and transition token.
+- `DurableParserHold` stores a non-expiring hold tied to an object guard, with no cascading FK to users, attachments, or processing jobs.
+- Alembic revision `0092_resource_guards` follows `0091_posthog_analytics_consent`.
+- The profile and guard foreign keys use `RESTRICT`; guard/hold rows cannot be silently removed through account or attachment cascades.
+
+These records are not yet used by parser admission or cleanup. Their presence does not itself establish the safety invariant.
+
+## Remaining implementation gates
+1. Define and implement canonical storage-profile/namespace/object identity resolution, including legacy attachments with missing profile IDs.
+2. Implement the shared short-transaction lock order and race-safe guard-row creation.
+3. Persist parser holds before materialization or parser process creation; ordinary read-lease release must never release a durable hold.
+4. Integrate both file and user-prefix cleanup with durable holds and persisted `deleting` states.
+5. Add generation/token-fenced completion and audited recovery; no timestamp or PID-only release.
+6. Prove PostgreSQL independent-session races and fail-closed database-outage behavior.
+7. Validate process-tree containment on the actual target host class before considering parser dispatch.
 
 ## Unsafe assumptions explicitly rejected
-1. Treating PID absence as proof of process termination.
-2. Treating parent-process termination as proof all descendants are gone.
-3. Releasing protection when a bounded lease expires.
-4. Adding a separate hold table without a shared fencing protocol with storage cleanup.
-5. Checking a hold in a transaction then deleting outside the serialization boundary.
-6. Starting parser execution before the durable protection record is committed.
-7. Enabling processing runtime or migrations before recovery and containment are reviewed.
-
-## Required design work before code
-- Define object/prefix fencing with cleanup-intent and storage-profile lifecycle.
-- Choose a containment boundary capable of enumerating and terminating descendants and verifying source access is no longer possible. If no such boundary is available, keep parser execution disabled.
-- Define a durable, cascade-independent hold schema and audited recovery states.
-- Define lock/serialization protocol and crash-window analysis, including acquisition vs cleanup and user-prefix sweeps.
-- Write fault-injection tests for DB failure, host restart, orphan process, concurrent cleanup, and uncertain termination.
-- Independently review code and migration before activation.
+- PID absence or direct-child exit proves all descendants are gone.
+- A bounded read lease or job lease expiry is a durable parser hold.
+- A check-then-delete sequence without shared serialization is safe.
+- An ambiguous storage deletion may be reset to `active`.
+- A schema-only change authorizes worker activation or hosted migration.
 
 ## Acceptance gate
 No hold may be automatically released unless containment and source-access termination are positively verified. Uncertainty blocks cleanup. Runtime remains disabled.
