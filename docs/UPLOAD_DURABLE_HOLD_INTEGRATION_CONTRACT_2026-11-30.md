@@ -149,9 +149,9 @@ The route should use this sequence:
 6. In one PostgreSQL transaction:
    - create the attachment metadata;
    - finalize the upload lease with the attachment ID;
-   - create the extraction job in `pending_dispatch`;
    - lock/create namespace then object guard;
-   - create the durable hold in `preparing`, bound to the exact job and object guard;
+   - create the extraction job in `pending_dispatch`, bound to the finalized lease, attachment, and object guard;
+   - create the durable hold in `preparing`, bound to the exact job and same object guard;
    - create the dispatch outbox intent;
    - commit all records together.
 7. After commit, admission finalizer reserves and activates the per-job containment boundary. Only after the hold is active and source identity revalidated may the worker materialize bytes.
