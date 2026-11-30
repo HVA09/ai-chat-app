@@ -1273,10 +1273,11 @@ def _perform_storage_cleanup(
             from app.services.storage_resource_cleanup import begin_storage_cleanup
             object_parts = object_key.split("/")
             if (
-                len(object_parts) < 3
+                len(object_parts) != 3
                 or object_parts[0] != "users"
                 or not object_parts[1].isdigit()
-                or not all(object_parts[2:])
+                or not object_parts[2]
+                or object_parts[2] in {".", ".."}
             ):
                 raise RuntimeError("Refusing cleanup for an unrecognized user object key")
             namespace_key = f"users/{int(object_parts[1])}/"
@@ -1397,8 +1398,20 @@ def _run_storage_cleanup_outbox_batch(batch_size: int = 50) -> int:
                     "last_error": str(exc)[:1000],
                 }
                 from app.services.file_read_leases import ActiveFileReadLeaseError
-                if isinstance(exc, ActiveFileReadLeaseError):
-                    # A live reader is a deferral, not a failed cleanup attempt.
+                from app.services.storage_resource_cleanup import (
+                    ActiveDurableParserHoldError,
+                    ResourceCleanupInProgressError,
+                )
+                if isinstance(
+                    exc,
+                    (
+                        ActiveFileReadLeaseError,
+                        ActiveDurableParserHoldError,
+                        ResourceCleanupInProgressError,
+                    ),
+                ):
+                    # Live readers, parser holds, and competing cleanup fences
+                    # are deferrals, not failed attempts; preserve retry budget.
                     values["status"] = "pending"
                     values["attempt_count"] = max(0, attempt_count - 1)
                     values["available_at"] = datetime.now(timezone.utc) + timedelta(seconds=30)
