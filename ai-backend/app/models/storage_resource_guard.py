@@ -2,7 +2,7 @@
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, Integer, String
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, text
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
 
@@ -25,12 +25,12 @@ class StorageResourceGuard(Base):
         Index(
             "uq_storage_resource_guards_namespace_identity",
             "storage_profile_id", "identity_version", "namespace_key",
-            unique=True, postgresql_where=(scope == "namespace"),
+            unique=True, postgresql_where=text("scope = 'namespace'"),
         ),
         Index(
             "uq_storage_resource_guards_object_identity",
             "storage_profile_id", "identity_version", "namespace_key", "object_key",
-            unique=True, postgresql_where=(scope == "object"),
+            unique=True, postgresql_where=text("scope = 'object'"),
         ),
         Index(
             "ix_storage_resource_guards_namespace_state",
