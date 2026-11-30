@@ -30,9 +30,15 @@ class UserOut(BaseModel):
     is_active: bool
     is_email_verified: bool
     is_2fa_enabled: bool
+    analytics_consent: bool
+    analytics_consent_updated_at: datetime | None
     full_name: str | None
     avatar_url: str | None
     created_at: datetime
+
+
+class AnalyticsConsentUpdate(BaseModel):
+    analytics_consent: bool
 
 
 class ProfileUpdate(BaseModel):
