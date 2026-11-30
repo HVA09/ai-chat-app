@@ -38,6 +38,11 @@ def upgrade() -> None:
         sa.CheckConstraint("state IN ('active', 'deleting', 'deleted')", name="ck_storage_resource_guards_state"),
         sa.CheckConstraint("generation >= 0", name="ck_storage_resource_guards_generation"),
         sa.CheckConstraint(
+            "(state = 'deleting' AND transition_token IS NOT NULL) OR "
+            "(state <> 'deleting' AND transition_token IS NULL)",
+            name="ck_storage_resource_guards_transition_token",
+        ),
+        sa.CheckConstraint(
             "(scope = 'namespace' AND object_key IS NULL) OR "
             "(scope = 'object' AND object_key IS NOT NULL)",
             name="ck_storage_resource_guards_scope_key",
@@ -87,6 +92,13 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "state IN ('preparing', 'active', 'unresolved', 'released_verified')",
             name="ck_durable_parser_holds_state",
+        ),
+        sa.CheckConstraint(
+            "(state = 'released_verified' AND release_evidence_code IS NOT NULL "
+            "AND release_verified_at IS NOT NULL) OR "
+            "(state <> 'released_verified' AND release_evidence_code IS NULL "
+            "AND release_verified_at IS NULL)",
+            name="ck_durable_parser_holds_release_evidence",
         ),
         sa.CheckConstraint("generation > 0", name="ck_durable_parser_holds_generation"),
     )
