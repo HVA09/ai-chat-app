@@ -1,13 +1,13 @@
 """Merge upload-processing and durable-storage-guard migration heads.
 
-Revision ID: 0093_merge_upload_jobs_and_resource_guards
+Revision ID: 0093_merge_upload_heads
 Revises: 0092_storage_profile_guard, 0092_resource_guards
 """
 
 from typing import Sequence, Union
 
 
-revision: str = "0093_merge_upload_jobs_and_resource_guards"
+revision: str = "0093_merge_upload_heads"
 down_revision: Union[str, tuple[str, str], None] = (
     "0092_storage_profile_guard",
     "0092_resource_guards",
