@@ -106,3 +106,53 @@ Existing coverage found on this branch:
 Remaining test gap: the inspected tests do not yet run the critical parser-admission-versus-object-cleanup or parser-admission-versus-prefix-cleanup race using two independent PostgreSQL sessions and barriers. The existing concurrent-admission test is not a substitute for those cross-operation races. There is also no route-level test proving that upload ingress avoids synchronous extraction, and no test proving a durable parser hold survives the worker's `leased_materialize_file()` finally-release path, read-lease expiry, attachment deletion, or user deletion.
 
 No test command was run during this source audit; these are test cases present in the repository, not a claim that the new audit branch ran them.
+
+## Follow-up: hold lifecycle and upload/job transaction gaps
+
+A complete read of the PR #811 hold service and model, plus the PR #767 worker/job/lease services, narrows the integration blocker further:
+
+### 1. The hold API is admission-only
+
+app/services/durable_parser_holds.py exposes acquire_durable_parser_hold() only. The module explicitly states that it does not release holds; release requires a separately implemented and verified host-containment proof. There is no service operation in this module to:
+- transition preparing to active or unresolved;
+- record host/boot/containment identity;
+- release a specific hold using generation/token and verified evidence.
+
+The model permits preparing, active, unresolved, and released_verified states, with required release evidence fields for the final state. The schema is prepared for evidence, but the lifecycle service/API is not implemented. Consequently, the hold foundation cannot yet be safely operated end-to-end, even if ingress called its admission function.
+
+### 2. Job association is currently descriptive, not referential
+
+DurableParserHold.processing_job_id is a nullable string column, not a foreign key to upload_processing_jobs.id. The hold acquisition function accepts an optional job ID but does not verify the job exists, belongs to the same owner/attachment/object, or is at the expected generation. Integration must add a transactional cross-check (and decide whether a schema-level FK is appropriate) so a hold cannot be accidentally associated with an unrelated or stale job.
+
+### 3. PR #767's worker still has no durable-hold protocol
+
+The extraction worker:
+- claims and commits an UploadProcessingJob processing fence;
+- loads a committed UploadLease and matching FileAttachment;
+- materializes through leased_materialize_file();
+- runs the isolated parser and later fences the result write.
+
+It does not import or call acquire_durable_parser_hold(), and it has no verified hold-finalization path. Its processing-job lease/generation protects database result writes; it does not prevent storage cleanup from removing the parser's source bytes.
+
+### 4. The actual upload route has not adopted PR #767's durable ingress/job services
+
+The PR #767 route still performs extract_text(destination, sniffed) synchronously. In the inspected route body there is no create_upload_lease(), finalize_upload_lease(), create_upload_processing_job(), or queue_upload_lease() call. The presence of lease/job service modules and tests therefore does not mean the live route creates the durable ingress ownership and dispatch record.
+
+### 5. Required transaction design before implementation
+
+The integration design must explicitly resolve these ordering and ownership questions before code is changed:
+
+1. **Ingress ownership:** decide whether the upload lease is created under the user-row lock before bytes are accepted, or whether the existing upload staging/cleanup-intent protocol remains authoritative until the object is fully stored. Do not mix two independent ownership authorities without a state-transition map.
+2. **Canonical storage identity:** capture the exact storage_profile_id, provider/bucket identity, namespace, and object key used for the write. The hold and cleanup guard must address the same immutable identity, not recompute it from the current active profile later.
+3. **Atomic finalization:** in one transaction, lock/revalidate the user and workspace/project according to existing lock order; create the FileAttachment; finalize the matching upload lease; create the extraction job; acquire the parser hold bound to that job/object; and commit all dispatch eligibility together. If any step fails, no parser can be dispatched.
+4. **Dispatch ordering:** dispatch only after the database commit. Delivery must be idempotent and duplicate-safe. A broker publish failure must leave a durable outbox state for retry, not roll back or delete a committed source.
+5. **Parser admission:** before materialization or parser spawn, verify the job generation/token and exact attachment/lease/object identity, then commit the durable hold. A hold conflict or DB failure must prevent source access.
+6. **Hold activation and release:** implement a fenced lifecycle service that records containment identity and only releases after positive proof the entire per-job containment boundary is empty/stopped. Unknown, stale, cross-host, post-reboot, or ambiguous evidence leaves the hold unresolved.
+7. **Result and indexing stages:** commit extraction output only under the current job fence and exact attachment/source fingerprint. Create the index stage atomically with extraction completion; indexing must not retain a parser hold if it no longer reads source bytes, but must have its own explicit source/result retention contract.
+8. **Failure and deletion:** account deletion, attachment deletion, worker cancellation, retries, terminal failures, and cleanup recovery must all preserve the same lock order and must never infer source-deletion permission from job timeout or ordinary read-lease release.
+
+### 6. Existing route invariants that the cutover must preserve
+
+The route currently performs early and post-storage quota checks, MIME/signature validation, Office archive bounds checks, owner-row locking after external storage I/O, workspace/project authorization and locking, storage-profile assignment, attachment creation, optional conversation linking, audit logging, and safe pre-finalization cleanup intent handling. An asynchronous cutover must preserve these controls and their transaction/lock semantics; it must not merely replace extract_text() with a queue publish.
+
+No implementation or tests were run as part of this follow-up source review.
