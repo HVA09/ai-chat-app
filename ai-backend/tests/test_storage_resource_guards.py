@@ -158,6 +158,7 @@ def test_hold_and_guard_survive_user_and_attachment_cascades(db_session):
 
     db_session.execute(delete(User).where(User.id == user_id))
     db_session.flush()
+    db_session.expire_all()
 
     assert db_session.get(User, user_id) is None
     assert db_session.get(FileAttachment, attachment_id) is None
