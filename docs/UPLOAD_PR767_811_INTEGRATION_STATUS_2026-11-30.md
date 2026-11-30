@@ -29,7 +29,7 @@ The combined migration tree contains 97 Python migration files. Source-level ins
   └─ 0091_upload_processing_jobs
        └─ 0092_storage_profile_guard
 
-0093_merge_upload_jobs_and_resource_guards
+0093_merge_upload_heads
   parents:
     - 0092_storage_profile_guard
     - 0092_resource_guards
@@ -38,8 +38,8 @@ The combined migration tree contains 97 Python migration files. Source-level ins
 The migration filenames do not always match their declared revision IDs. For example, `0087_file_attachment_read_leases.py` declares `0089_file_attachment_read_leases`, and `0088_durable_file_read_leases.py` declares `0090_durable_file_read_leases`.
 
 Added on this isolated branch:
-- `ai-backend/migrations/versions/0093_merge_upload_jobs_and_resource_guards.py`
-- Revision ID: `0093_merge_upload_jobs_and_resource_guards`
+- `ai-backend/migrations/versions/0093_merge_upload_heads.py`
+- Revision ID: `0093_merge_upload_heads`
 - Parent revisions: `0092_storage_profile_guard`, `0092_resource_guards`
 - It is a graph-only merge revision; it performs no schema operations.
 
