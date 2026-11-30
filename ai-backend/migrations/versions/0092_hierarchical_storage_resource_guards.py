@@ -1,6 +1,6 @@
 """Add durable storage resource guards and parser holds.
 
-Revision ID: 0092_hierarchical_storage_resource_guards
+Revision ID: 0092_resource_guards
 Revises: 0091_posthog_analytics_consent
 """
 from typing import Sequence, Union
@@ -8,7 +8,7 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
-revision: str = "0092_hierarchical_storage_resource_guards"
+revision: str = "0092_resource_guards"
 down_revision: Union[str, None] = "0091_posthog_analytics_consent"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
