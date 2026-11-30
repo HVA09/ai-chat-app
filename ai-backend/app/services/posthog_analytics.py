@@ -14,7 +14,7 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 _pending_tasks: set[asyncio.Task] = set()
-
+_MAX_PENDING_EVENTS = 64\n
 
 async def _send_event(event: str, properties: dict[str, Any]) -> None:
     token = settings.POSTHOG_PROJECT_TOKEN.strip()
