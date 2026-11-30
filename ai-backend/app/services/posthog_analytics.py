@@ -11,10 +11,29 @@ from typing import Any
 import httpx
 
 from app.config import settings
+from app.database import SessionLocal
+from app.models.user import User
 
 logger = logging.getLogger(__name__)
 _pending_tasks: set[asyncio.Task] = set()
 _MAX_PENDING_EVENTS = 64
+
+
+def _has_current_analytics_consent(distinct_id: str) -> bool:
+    """Fail closed unless the account currently has explicit analytics consent."""
+    try:
+        user_id = int(distinct_id)
+    except (TypeError, ValueError):
+        return False
+    db = SessionLocal()
+    try:
+        consent = db.query(User.analytics_consent).filter(User.id == user_id).scalar()
+        return bool(consent)
+    except Exception as exc:
+        logger.warning("PostHog capture skipped: consent check failed error_type=%s", type(exc).__name__)
+        return False
+    finally:
+        db.close()
 
 
 async def _send_event(event: str, properties: dict[str, Any]) -> None:
@@ -25,6 +44,9 @@ async def _send_event(event: str, properties: dict[str, Any]) -> None:
     if not host:
         if settings.ENVIRONMENT != "production":
             logger.warning("POSTHOG_HOST variable required by PostHog is missing or un-configured; events are being skipped")
+        return
+    distinct_id = properties.get("distinct_id")
+    if not distinct_id or not await asyncio.to_thread(_has_current_analytics_consent, str(distinct_id)):
         return
     payload = {"api_key": token, "event": event, "properties": properties}
     try:

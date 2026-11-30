@@ -25,7 +25,7 @@ from app.models.user import User
 from app.models.user_session import UserSession
 from app.models.user_memory import UserMemory
 from app.models.workspace import Workspace, WorkspaceMember
-from app.schemas.user import ChangePasswordRequest, DeleteAccountRequest, ProfileUpdate, UserOut
+from app.schemas.user import AnalyticsConsentUpdate, ChangePasswordRequest, DeleteAccountRequest, ProfileUpdate, UserOut
 from app.services.storage_cleanup_outbox import (
     dispatch_storage_cleanup,
     enqueue_user_storage_cleanup,
@@ -367,6 +367,20 @@ def export_account_data(
         media_type="application/json; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@router.patch("/me/analytics-consent", response_model=UserOut)
+def update_analytics_consent(
+    payload: AnalyticsConsentUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Persist the account owner's explicit PostHog analytics choice."""
+    current_user.analytics_consent = payload.analytics_consent
+    current_user.analytics_consent_updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(current_user)
+    return current_user
 
 
 @router.patch("/me", response_model=UserOut)
