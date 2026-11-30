@@ -78,9 +78,11 @@ jobs:
           REDIS_URL: "redis://localhost:6379/0"
           CELERY_BROKER_URL: "redis://localhost:6379/1"
           CELERY_RESULT_BACKEND: "redis://localhost:6379/1"
-      - name: Verify latest migration downgrade and re-upgrade
+      - name: Verify upload migration branches downgrade and re-upgrade
         run: |
-          alembic downgrade -1
+          # A merge revision has two parents, so a relative one-step downgrade is ambiguous.
+          # Downgrade to the shared ancestor, then verify the complete merged graph upgrades.
+          alembic downgrade 0090_durable_file_read_leases
           alembic upgrade head
         env:
           ENVIRONMENT: test
