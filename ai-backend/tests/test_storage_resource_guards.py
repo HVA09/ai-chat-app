@@ -52,10 +52,9 @@ def test_namespace_guard_identity_is_unique(db_session):
 def test_deleting_guard_requires_transition_token(db_session):
     _storage_profile(db_session)
     guard = _namespace_guard(db_session, "guard-test-profile")
-    guard.state = "deleting"
-
     with pytest.raises(IntegrityError):
         with db_session.begin_nested():
+            guard.state = "deleting"
             db_session.flush()
 
 
@@ -81,9 +80,9 @@ def test_released_parser_hold_requires_verifiable_evidence(db_session):
     db_session.add(hold)
     db_session.flush()
 
-    hold.state = "released_verified"
     with pytest.raises(IntegrityError):
         with db_session.begin_nested():
+            hold.state = "released_verified"
             db_session.flush()
 
 
