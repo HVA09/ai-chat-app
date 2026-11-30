@@ -416,6 +416,7 @@ def test_postgres_two_workers_claim_distinct_outbox_rows_concurrently(monkeypatc
     def fake_storage_cleanup(
         _operation, user_id, _object_key, _fallback_path,
         _storage_profile_id=None, _file_attachment_id=None,
+        _cleanup_outbox_id=None,
     ):
         claimed_user_ids.append(user_id)
         storage_barrier.wait(timeout=15)
