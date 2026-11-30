@@ -14,6 +14,7 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 _pending_tasks: set[asyncio.Task] = set()
+_MAX_PENDING_EVENTS = 64
 
 
 async def _send_event(event: str, properties: dict[str, Any]) -> None:
@@ -41,6 +42,10 @@ def _schedule_event(event: str, properties: dict[str, Any]) -> None:
     if not settings.POSTHOG_HOST.strip():
         if settings.ENVIRONMENT != "production":
             logger.warning("POSTHOG_HOST variable required by PostHog is missing or un-configured; events are being skipped")
+        return
+    if len(_pending_tasks) >= _MAX_PENDING_EVENTS:
+        if settings.ENVIRONMENT != "production":
+            logger.warning("PostHog capture dropped: pending event limit reached")
         return
     try:
         task = asyncio.create_task(_send_event(event, properties))
