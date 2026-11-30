@@ -115,3 +115,65 @@ The smallest safe contract between the two PR workstreams is:
 PR #767 provides reusable upload lease, processing job, dispatcher, worker, and direct-child parser-supervision primitives. It does **not** provide durable parser-source ownership or verified process-tree containment, and it does not wire asynchronous processing into upload ingress.
 
 Do not merge or activate the worker based on component-level checks alone.
+
+
+## Addendum — exact schema and lifecycle contract review (2026-11-30)
+
+This addendum was prepared after reading the exact PR #767 and PR #811 model, service, migration, and test files. Both PR branches remain read-only.
+
+### Durable hold schema — useful protections and missing binding
+
+Confirmed in PR #811:
+
+- `StorageResourceGuard` has partial unique identities:
+  - namespace: `(storage_profile_id, identity_version, namespace_key)`;
+  - object: `(storage_profile_id, identity_version, namespace_key, object_key)`.
+- Guard rows restrict deletion of the referenced storage profile and constrain scope/state/generation/transition-token combinations.
+- `DurableParserHold` restricts deletion of its guard, has a unique token, positive generation, constrained lifecycle states (`preparing`, `active`, `unresolved`, `released_verified`), and requires both evidence code and verification timestamp for `released_verified`.
+- Cleanup blocks on `preparing`, `active`, and `unresolved` holds.
+- Admission locks namespace then object and inserts a `preparing` hold. Its contract explicitly requires the caller to commit before materializing or exposing bytes to a parser.
+
+The following binding is not enforced by the schema:
+
+- `DurableParserHold.processing_job_id` is nullable `String(128)`, not a foreign key to `upload_processing_jobs.id`.
+- It is not unique, and the hold row has no direct foreign key to an upload lease or attachment.
+- The hold references an object guard, which identifies a storage profile, namespace, and object key, but it does not itself prove that the referenced job, lease, attachment, user, and source generation are the same processing operation.
+- The hold tests explicitly insert `processing_job_id="job-locator-only"` without a corresponding job. This demonstrates that the current database accepts an arbitrary locator rather than enforcing a job relationship.
+
+**Required correction before integration:** make job association mandatory for extraction holds and enforce a referentially valid relationship to the persisted job. In the same transaction, validate the job -> lease -> attachment chain against the hold's exact storage profile / namespace / object key and the expected lease/source generation. Prefer a normalized FK/unique constraint or a carefully designed composite key over relying on a free-form string or application convention. Define separately how index-stage jobs relate to the source hold; do not silently create independent parser holds for stages that do not read the original object.
+
+### Job lifecycle and hold lifecycle are currently independent
+
+PR #767's job service confirms:
+
+- `cancel_upload_processing_job()` marks a processing job `cancelled`, clears the owner-token hash and expiry, and documents that cancellation does not authorize source deletion.
+- Success, retry, and terminal-failure transitions update only the job row and caller-owned stage transaction.
+- An expired processing claim is deliberately not reclaimable because expiry is not proof that the prior worker process terminated.
+
+PR #811's hold service intentionally implements admission only; it does not implement activation, recovery, or release. Its hold-state constraints allow verified release only when evidence fields are present, but no service in the reviewed change establishes a complete fenced transition protocol from preparing -> active -> unresolved/released_verified.
+
+Therefore, a terminal job state cannot currently be treated as a hold-release event. The missing controller must bind evidence to hold ID/token/generation, job ID/generation, host instance and boot identity, and the enforceable process-containment boundary. Unknown or ambiguous controller state must leave the hold blocking cleanup.
+
+### Migration graph — exact declarations rechecked
+
+- PR #767 `0091_upload_processing_jobs` revises `0090_durable_file_read_leases`.
+- PR #767 `0092_storage_profile_identity_guard` revises `0091_upload_processing_jobs`.
+- PR #811 `0092_hierarchical_storage_resource_guards` declares revision `0092_resource_guards` and revises `0091_posthog_analytics_consent`.
+- The PR #767 0092 migration adds the immutable-identity trigger/function to the existing `storage_profiles` table.
+- The PR #811 0092 migration creates guard and hold tables referencing the existing `storage_profiles` table.
+
+A merge revision with both 0092 branch heads as parents remains a plausible graph reconciliation, not a validated migration. Full repository revision-reference search, Alembic graph execution, clean PostgreSQL upgrade, representative upgraded-baseline upgrade, and downgrade-policy tests remain mandatory. No migration was created or applied.
+
+### Test evidence boundary
+
+The reviewed PR #811 tests demonstrate:
+- uniqueness and check constraints for guard/hold rows;
+- hold survival across user/attachment cascades;
+- admission blocked by deleting namespace/object guards;
+- two independent PostgreSQL sessions can serialize admission and create one guard pair with two holds.
+
+They do not yet demonstrate the cross-operation races between admission and object cleanup, admission and namespace cleanup, finalization and account deletion, or cleanup reclaim and stale worker completion. Nor do they demonstrate hold release after a real process-tree containment proof. These remain required PostgreSQL integration tests; this source review did not run tests.
+
+### Updated decision
+
+The existing guard and hold schema provides useful persistent cleanup fences, but the hold-to-job/source relationship and complete hold lifecycle are not enforced. Keep PR #767 and PR #811 open and Draft. Do not merge, wire the route, activate workers, or release holds until the schema binding, atomic ingress transaction, process containment, migration graph, and independent-session race tests are complete.
