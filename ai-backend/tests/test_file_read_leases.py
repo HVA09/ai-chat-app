@@ -211,7 +211,7 @@ def test_committed_account_deletion_preserves_reader_lease_until_prefix_cleanup(
     finally:
         verify_db.close()
 
-    with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
+    with pytest.raises(RuntimeError, match="profile identity is unknown"):
         _perform_storage_cleanup("delete_user_prefix", user_id, None, None)
 
     assert file_read_leases.has_active_user_read_leases(user_id) is True
@@ -340,7 +340,7 @@ def test_account_delete_waits_for_inflight_reader_lease_acquisition_on_postgres(
             assert lease.user_id == user_id
             assert lease.expires_at > datetime.now(timezone.utc)
 
-        with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
+        with pytest.raises(RuntimeError, match="profile identity is unknown"):
             _perform_storage_cleanup("delete_user_prefix", user_id, None, None)
         assert file_read_leases.has_active_user_read_leases(user_id) is True
     finally:
@@ -602,3 +602,69 @@ def test_account_delete_wins_before_reader_lease_acquisition_on_postgres(
             ).delete()
             cleanup_db.query(User).filter(User.id == user_id).delete()
             cleanup_db.commit()
+
+def test_reader_admission_is_blocked_by_persisted_object_cleanup_fence(db_session):
+    from app.models.file_attachment import FileAttachment
+    from app.models.storage_profile import StorageProfile
+    from app.models.storage_resource_guard import StorageResourceGuard
+    from app.models.user import User
+    from app.services.file_read_leases import (
+        FileUnavailableError,
+        acquire_file_read_lease,
+    )
+
+    profile_id = "reader-admission-fence-profile"
+    user = User(
+        email="reader-admission-fence@example.test",
+        hashed_password="test-only-hash",
+    )
+    db_session.add_all([
+        StorageProfile(
+            id=profile_id,
+            provider="s3",
+            bucket="reader-admission-fence",
+            endpoint_url="https://storage.invalid",
+            region="test-region",
+            root_path=None,
+            credential_ref="test-credential-reference",
+        ),
+        user,
+    ])
+    db_session.flush()
+
+    object_key = f"users/{user.id}/blocked.txt"
+    attachment = FileAttachment(
+        user_id=user.id,
+        original_filename="blocked.txt",
+        stored_filename="blocked.txt",
+        object_key=object_key,
+        storage_profile_id=profile_id,
+        content_type="text/plain",
+        size_bytes=8,
+    )
+    db_session.add(attachment)
+    db_session.flush()
+    db_session.add_all([
+        StorageResourceGuard(
+            storage_profile_id=profile_id,
+            identity_version=1,
+            scope="namespace",
+            namespace_key=f"users/{user.id}/",
+            state="active",
+            generation=0,
+        ),
+        StorageResourceGuard(
+            storage_profile_id=profile_id,
+            identity_version=1,
+            scope="object",
+            namespace_key=f"users/{user.id}/",
+            object_key=object_key,
+            state="deleting",
+            generation=1,
+            transition_token="object-cleanup-transition",
+        ),
+    ])
+    db_session.flush()
+
+    with pytest.raises(FileUnavailableError, match="object"):
+        acquire_file_read_lease(attachment.id, db_session)

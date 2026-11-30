@@ -445,7 +445,25 @@ def delete_account(
     user_id = current_user.id
     description = f"حذف حساب: {current_user.email}"
     try:
-        enqueue_user_storage_cleanup(db, user_id)
+        # Account cascades remove attachment rows, so snapshot every known
+        # backend identity into independent durable namespace-cleanup intents.
+        # Unknown/legacy identities get an explicit fail-closed intent rather
+        # than being silently mapped to today's active storage configuration.
+        profile_rows = (
+            db.query(FileAttachment.storage_profile_id)
+            .filter(FileAttachment.user_id == user_id)
+            .distinct()
+            .all()
+        )
+        profile_ids = sorted({row[0] for row in profile_rows if row[0]})
+        has_unknown_profile = any(not row[0] for row in profile_rows)
+        for profile_id in profile_ids:
+            enqueue_user_storage_cleanup(
+                db, user_id, storage_profile_id=profile_id
+            )
+        if has_unknown_profile or not profile_ids:
+            enqueue_user_storage_cleanup(db, user_id, storage_profile_id=None)
+
         log_event(
             db,
             "account_deleted",
