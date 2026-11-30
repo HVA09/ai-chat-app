@@ -177,3 +177,10 @@ They do not yet demonstrate the cross-operation races between admission and obje
 ### Updated decision
 
 The existing guard and hold schema provides useful persistent cleanup fences, but the hold-to-job/source relationship and complete hold lifecycle are not enforced. Keep PR #767 and PR #811 open and Draft. Do not merge, wire the route, activate workers, or release holds until the schema binding, atomic ingress transaction, process containment, migration graph, and independent-session race tests are complete.
+
+
+### Repository-state consistency check
+
+A read of `docs/PR_767_811_INTEGRATION_BLOCKERS_2026-11-30.md` on PR #811's reviewed head found stale or self-inconsistent PR metadata in that document: it identifies PR #811's head as `937562fcd29d299c66651872a65dc64b3a985d98` and later as `340c7a4cc4c7e283b34f5fbdaefbe775fdb2c1b9`, while the GitHub pull-request API currently identifies the actual PR #811 head as `f2e3d30c7ab1df350c971dd65f4df57172fe3579`. The document's own stated 9/9 check count therefore should not be reused as current-head evidence without a fresh check-run listing. This audit does not edit that PR document or its branch.
+
+For the exact currently observed heads, GitHub reports completed successful workflow runs named CI, CodeQL, and Playwright E2E for PR #767's head; and CI and CodeQL for PR #811's head. This workflow-run summary is not a substitute for enumerating every required check or reviewing each job result. The PRs remain Draft and merge acceptance remains blocked by the source-level findings above.
