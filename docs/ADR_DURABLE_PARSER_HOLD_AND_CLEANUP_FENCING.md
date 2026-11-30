@@ -1,23 +1,15 @@
 # ADR: durable parser holds and cleanup fencing
 
 ## Decision status
-Proposed; not yet implemented or accepted for runtime.
+The schema foundation is implemented in draft PR #811; it is not integrated into parser admission or cleanup and is not accepted for runtime activation.
 
-## Durable record design (candidate)
-A hold must identify the source independently of user/attachment cascade lifecycle:
-- hold_id (UUID primary key)
-- upload_lease_id (nullable, no cascade dependency)
-- attachment_id (nullable locator only; no FK dependency)
-- user_id (nullable locator only)
-- object_key (immutable storage identity)
-- materialized_source_identity (opaque stable identifier; never store sensitive content)
-- host_instance_id and boot_id
-- process_group_id and process start identity (not PID alone)
-- state: preparing / active / unresolved / release_verified
-- created_at, updated_at, recovery_note_code (bounded non-sensitive code)
-- verifier evidence and timestamp when release_verified
+## Implemented durable record foundation
+Migration `0092_resource_guards` adds:
+- `StorageResourceGuard`: immutable storage profile reference, versioned namespace/object identity, scope, state, generation, transition token, and cleanup-outbox locator.
+- `DurableParserHold`: hold ID, object-guard reference, unique token, generation, state (`preparing`, `active`, `unresolved`, `released_verified`), processing-job locator, host/boot identity, containment identity, and release-evidence code/timestamp.
+- No cascading FK from a hold to user, attachment, or processing job. The guard and storage-profile references use `RESTRICT`.
 
-Unique/locking rules must be specified and migration-reviewed before coding. Rows in active/unresolved states block cleanup. A database outage when checking holds blocks deletion.
+This is only the data layer. Canonical identity resolution, transaction/lock services, cleanup enforcement, and a separately audited manual-recovery path remain to be implemented. Active/preparing/unresolved records must block cleanup once integration exists. A database outage when checking holds must block deletion.
 
 ## Critical limitation
 A process group alone is not a sufficient containment boundary if child processes can escape or use daemon/thread/process spawning, and the existing multiprocessing daemon flag is not proof of OS-level containment. Production hold release requires an OS containment strategy that can establish no descendants remain capable of reading the source (for example, a dedicated OS sandbox/cgroup where available, with robust identity and recovery semantics). If the environment cannot provide this proof, do not start parser execution or automatically release the hold.
