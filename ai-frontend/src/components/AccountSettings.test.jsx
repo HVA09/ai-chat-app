@@ -64,6 +64,7 @@ vi.mock("../lib/authApi", () => ({
 
 vi.mock("../lib/usersApi", () => ({
   updateProfile: vi.fn().mockResolvedValue({}),
+  updateAnalyticsConsent: vi.fn().mockImplementation(async (enabled) => ({ analytics_consent: enabled })),
   changePassword: vi.fn().mockResolvedValue({}),
   deleteAccount: vi.fn().mockResolvedValue({}),
   exportAccountData: vi.fn().mockResolvedValue({}),
@@ -97,6 +98,26 @@ describe("AccountSettings", () => {
   beforeEach(() => {
     window.localStorage.clear();
     listSessions.mockResolvedValue([]);
+  });
+
+  it("shows analytics disabled by default and persists explicit opt-in", async () => {
+    const user = userEvent.setup();
+    const { updateAnalyticsConsent } = await import("../lib/usersApi");
+    render(
+      <AccountSettings
+        user={{ full_name: "", avatar_url: "", analytics_consent: false }}
+        onClose={vi.fn()}
+        onUserUpdated={vi.fn()}
+        onAccountDeleted={vi.fn()}
+      />
+    );
+    const consent = screen.getByRole("checkbox", {
+      name: /أوافق على إرسال بيانات الاستخدام التقنية إلى PostHog/i,
+    });
+    expect(consent).not.toBeChecked();
+    await user.click(consent);
+    await waitFor(() => expect(updateAnalyticsConsent).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(consent).toBeChecked());
   });
 
 
@@ -200,9 +221,9 @@ describe("AccountSettings", () => {
     );
 
     const checkboxes = screen.getAllByRole("checkbox");
-    expect(checkboxes).toHaveLength(3);
+    expect(checkboxes).toHaveLength(4);
 
-    await user.click(checkboxes[2]);
+    await user.click(checkboxes[3]);
 
     expect(onAutoGenerateSummariesChanged).toHaveBeenCalledWith(true);
     expect(window.localStorage.getItem("ai-chat-auto-summary")).toBe("true");
