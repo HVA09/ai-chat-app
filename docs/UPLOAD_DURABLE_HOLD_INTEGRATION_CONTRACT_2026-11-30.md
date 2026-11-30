@@ -311,7 +311,7 @@ The two 0091 revisions have distinct revision IDs; the two 0092 revisions also h
 
 ### 13.3 Merge-revision conclusion
 
-A merge revision whose `down_revision` tuple contains both `0092_storage_profile_guard` and `0092_resource_guards` is structurally consistent with the declarations inspected and would reconcile the two branch heads. The earlier proposed revision ID `0093_merge_upload_jobs_and_resource_guards` remains a candidate name only.
+A merge revision whose `down_revision` tuple contains both `0092_storage_profile_guard` and `0092_resource_guards` is structurally consistent with the declarations inspected and would reconcile the two branch heads. The earlier proposed revision ID `0093_merge_upload_heads` remains a candidate name only.
 
 This is a source-level graph conclusion, not an Alembic runtime validation. Before authoring the merge migration, still required:
 - inventory every revision declaration and reference in the combined target tree, including any branch-specific files not represented in main;
