@@ -33,6 +33,8 @@ class User(Base):
     token_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     totp_secret: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_2fa_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    analytics_consent: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    analytics_consent_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     owned_workspaces = relationship(
         "Workspace", back_populates="owner", cascade="all, delete-orphan", passive_deletes=True
