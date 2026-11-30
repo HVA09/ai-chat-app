@@ -1,6 +1,6 @@
 # ADR: hierarchical database resource guards for parser admission and storage cleanup
 
-Status: proposed design for implementation review; not implemented or activated.
+Status: schema foundation implemented in draft PR #811; transaction protocol, cleanup integration, and runtime remain unimplemented and inactive.
 
 ## Context
 
@@ -96,7 +96,7 @@ Individual file deletion must not mark a namespace as deleted. Namespace deletio
 
 ## Schema implications
 
-Likely entities:
+Schema entities now implemented in `0092_resource_guards` and registered in ORM metadata:
 
 - `StorageResourceGuard`: immutable resource identity, scope, state, generation, deletion intent metadata, timestamps.
 - `DurableParserHold`: independent hold ID, resource guard identity, immutable object target, processing job ID as nullable informational data (no cascading FK), generation/token, state/reason, host boot and containment evidence fields, timestamps.
@@ -123,11 +123,11 @@ Tests must run against PostgreSQL; SQLite does not prove row-lock behavior.
 
 ## Migration and rollout
 
-The current head revision is `0091_posthog_analytics_consent`. New migration revision identifiers must chain from this revision, regardless of migration filename numbering. Verify the full Alembic graph before authoring the migration.
+The verified base revision was `0091_posthog_analytics_consent`; migration `0092_resource_guards` now chains from it. The revision identifier is intentionally kept within Alembic's 32-character version column limit.
 
 Rollout must be fail-closed and staged:
 
-1. schema and model only;
+1. schema and model foundation (present in the draft PR; CI verification still required);
 2. backfill/identity validation with no parser dispatch;
 3. cleanup guard integration in dry-run/blocked mode;
 4. parser admission writes durable holds but remains non-dispatched;
