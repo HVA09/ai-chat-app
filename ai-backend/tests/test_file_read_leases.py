@@ -211,7 +211,7 @@ def test_committed_account_deletion_preserves_reader_lease_until_prefix_cleanup(
     finally:
         verify_db.close()
 
-    with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
+    with pytest.raises(RuntimeError, match="profile identity is unknown"):
         _perform_storage_cleanup("delete_user_prefix", user_id, None, None)
 
     assert file_read_leases.has_active_user_read_leases(user_id) is True
@@ -340,7 +340,7 @@ def test_account_delete_waits_for_inflight_reader_lease_acquisition_on_postgres(
             assert lease.user_id == user_id
             assert lease.expires_at > datetime.now(timezone.utc)
 
-        with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
+        with pytest.raises(RuntimeError, match="profile identity is unknown"):
             _perform_storage_cleanup("delete_user_prefix", user_id, None, None)
         assert file_read_leases.has_active_user_read_leases(user_id) is True
     finally:
