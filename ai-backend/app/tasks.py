@@ -1229,10 +1229,19 @@ def _perform_storage_cleanup(
         fence_db = SessionLocal()
         try:
             from app.services.storage_resource_cleanup import begin_storage_cleanup
+            object_parts = object_key.split("/")
+            if (
+                len(object_parts) < 3
+                or object_parts[0] != "users"
+                or not object_parts[1].isdigit()
+                or not all(object_parts[2:])
+            ):
+                raise RuntimeError("Refusing cleanup for an unrecognized user object key")
+            namespace_key = f"users/{int(object_parts[1])}/"
             fence = begin_storage_cleanup(
                 fence_db,
                 storage_profile_id=storage_profile_id,
-                namespace_key=f"users/{int(file_attachment_id and 0 or 0)}/",
+                namespace_key=namespace_key,
                 object_key=object_key,
                 cleanup_outbox_id=cleanup_outbox_id,
             )
