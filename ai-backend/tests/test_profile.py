@@ -18,6 +18,34 @@ def test_get_me_includes_profile_fields(client):
     assert body["is_2fa_enabled"] is False
 
 
+def test_analytics_consent_is_opt_in_persistent_and_revocable(client):
+    token = _register_and_login(client, "analytics-consent@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    initial = client.get("/users/me", headers=headers)
+    assert initial.status_code == 200
+    assert initial.json()["analytics_consent"] is False
+
+    granted = client.patch(
+        "/users/me/analytics-consent",
+        json={"analytics_consent": True},
+        headers=headers,
+    )
+    assert granted.status_code == 200
+    assert granted.json()["analytics_consent"] is True
+    assert granted.json()["analytics_consent_updated_at"] is not None
+    assert client.get("/users/me", headers=headers).json()["analytics_consent"] is True
+
+    revoked = client.patch(
+        "/users/me/analytics-consent",
+        json={"analytics_consent": False},
+        headers=headers,
+    )
+    assert revoked.status_code == 200
+    assert revoked.json()["analytics_consent"] is False
+    assert client.get("/users/me", headers=headers).json()["analytics_consent"] is False
+
+
 def test_update_profile(client):
     token = _register_and_login(client)
     headers = {"Authorization": f"Bearer {token}"}
