@@ -411,6 +411,7 @@ export default function AccountSettings({
           <label className="flex cursor-pointer items-start gap-3">
             <input
               type="checkbox"
+              aria-label={document.documentElement.lang?.startsWith("ar") ? "أوافق على إرسال بيانات الاستخدام التقنية إلى PostHog" : "Allow technical usage analytics to be sent to PostHog"}
               checked={analyticsConsent}
               disabled={loading}
               onChange={(event) => handleToggleAnalyticsConsent(event.target.checked)}
