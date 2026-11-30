@@ -625,7 +625,7 @@ def test_reader_admission_is_blocked_by_persisted_object_cleanup_fence(db_sessio
             bucket="reader-admission-fence",
             endpoint_url="https://storage.invalid",
             region="test-region",
-            root_path="",
+            root_path=None,
             credential_ref="test-credential-reference",
         ),
         user,
