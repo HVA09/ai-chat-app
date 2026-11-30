@@ -96,8 +96,24 @@ Required acceptance:
 
 ## Current decision
 
-- PR #811 has 9/9 successful checks on head `937562fcd29d299c66651872a65dc64b3a985d98`, but remains Draft and is not accepted for merge because upload-route integration, migration validation, concurrency, and process-containment gates remain open.
-- PR #767 has 10/10 successful checks on head `54c5ad9d019216ee0e793ca8dcd871c73f259018`, but remains Draft and is 37 commits behind current main. Its upload route still invokes synchronous extraction, and the same migration/containment gates remain open.
+- PR #811 has 9/9 successful checks on its current head `340c7a4cc4c7e283b34f5fbdaefbe775fdb2c1b9` (including the documentation update), but remains Draft and is not accepted for merge because upload-route integration, migration validation, concurrency, and process-containment gates remain open.
+- PR #767 has 10/10 successful checks on head `54c5ad9d019216ee0e793ca8dcd871c73f259018`, but remains Draft and is diverged from current main (156 commits ahead / 37 behind in the recorded comparison). Its upload route still invokes synchronous extraction, and the same migration/containment gates remain open.
 - Keep broker consumers, dispatcher, scheduler, reconciler, workers, parser dispatch, and cleanup runtime inactive.
 - No application code, hosted database, storage, secrets, Render, Supabase, or Upstash changes were made in this audit. This document-only update does not change runtime behavior.
 - Do not merge either PR until every required acceptance item is evidenced and independently reviewed.
+
+
+## Addendum — verification after documentation commit (2026-11-30)
+
+- Current PR #811 head is `340c7a4cc4c7e283b34f5fbdaefbe775fdb2c1b9`; all 9 check runs on that exact SHA completed successfully.
+- PR #811 remains open and Draft; its latest PR metadata reports `mergeable=true`. This is not a merge-acceptance result.
+- PR #767 remains open and Draft at `54c5ad9d019216ee0e793ca8dcd871c73f259018`; do not modify its original branch.
+- A fresh inspection of the complete migration directory confirms the exact branch declarations:
+  - main: `0091_posthog_analytics_consent` → `0090_durable_file_read_leases`;
+  - PR #767: `0091_upload_processing_jobs` → `0090_durable_file_read_leases` → `0092_storage_profile_guard`;
+  - PR #811: `0091_posthog_analytics_consent` → `0092_resource_guards`.
+- The inspected PR #767 `0092_storage_profile_identity_guard.py` only adds an immutability trigger/function to the pre-existing `storage_profiles` table. PR #811 `0092_hierarchical_storage_resource_guards.py` creates `storage_resource_guards` and `durable_parser_holds`, with a foreign key to the pre-existing `storage_profiles` table. No direct dependency between the two branch-specific 0092 migrations was found in those migration bodies.
+- The proposed 0093 merge node remains only a design proposal. Full revision-reference search, Alembic graph execution, clean-database upgrade, upgraded-baseline upgrade, and downgrade-policy tests have not been run. No migration was created or applied.
+- PR #811's actual `ai-backend/app/routers/files.py` remains unchanged. The upload route still calls `extract_text(destination, sniffed)` synchronously before attachment finalization. The durable parser-hold module documents that its caller must commit the hold before materializing bytes, but the route does not call it.
+- Therefore CI success is limited to the tested source state; it does not establish that upload ingress is asynchronous or that the parser hold protects the real upload path.
+
