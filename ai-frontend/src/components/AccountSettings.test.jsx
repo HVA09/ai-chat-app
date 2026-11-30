@@ -112,7 +112,7 @@ describe("AccountSettings", () => {
       />
     );
     const consent = screen.getByRole("checkbox", {
-      name: /أوافق على إرسال بيانات الاستخدام التقنية إلى PostHog/i,
+      name: /(أوافق على إرسال بيانات الاستخدام التقنية إلى PostHog|Allow technical usage analytics to be sent to PostHog)/i,
     });
     expect(consent).not.toBeChecked();
     await user.click(consent);
