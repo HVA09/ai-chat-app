@@ -34,6 +34,8 @@ def _lock_or_create_guard(
         raise ValueError("Storage profile and namespace identity are required")
     if (scope == "object") != (object_key is not None):
         raise ValueError("Object guard requires exactly one object key")
+    if scope == "object" and not object_key:
+        raise ValueError("Object guard key must be non-empty")
 
     identity = {
         "storage_profile_id": storage_profile_id,
