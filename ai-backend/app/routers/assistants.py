@@ -49,6 +49,20 @@ def _lock_assistant_version_context(assistant: Assistant, db: Session) -> None:
         .one()
     )
 
+
+def _ensure_owned_assistant_after_lock(
+    assistant: Assistant, current_user: User, db: Session
+) -> None:
+    """Revalidate ownership after the shared lock is held."""
+    db.expire(assistant)
+    db.refresh(assistant)
+    if assistant.user_id != current_user.id:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="المساعد غير موجود",
+        )
+
 def _create_assistant_version(assistant: Assistant, db: Session) -> AssistantVersion:
     current_version = db.query(func.max(AssistantVersion.version)).filter(
         AssistantVersion.assistant_id == assistant.id
@@ -507,25 +521,48 @@ def attach_assistant_file(
     db: Session = Depends(get_db),
 ):
     assistant = _get_owned_assistant(assistant_id, current_user, db)
+
+    # Knowledge links participate in the same workspace -> assistant ->
+    # snapshot/link lock order as retention and version restore. Revalidate
+    # ownership and current link state only after the lock is held.
+    _lock_assistant_version_context(assistant, db)
+    _ensure_owned_assistant_after_lock(assistant, current_user, db)
     file = _get_owned_personal_file(file_id, current_user, db)
-    current_count = (
-        db.query(AssistantFileLink)
-        .filter(AssistantFileLink.assistant_id == assistant.id)
-        .count()
-    )
-    if current_count >= MAX_KNOWLEDGE_FILES:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="وصلت للحد الأقصى لملفات معرفة المساعد")
     link = (
         db.query(AssistantFileLink)
         .filter(
             AssistantFileLink.assistant_id == assistant.id,
             AssistantFileLink.file_id == file.id,
         )
+        .with_for_update()
         .first()
     )
-    if not link:
-        db.add(AssistantFileLink(assistant_id=assistant.id, file_id=file.id))
+    if link is not None:
+        # Duplicate attach is idempotent and must not create a version row.
         db.commit()
+        result = FileOut.model_validate(file)
+        result.is_attached = True
+        result.is_owner = True
+        result.can_delete = True
+        result.is_ai_indexed = file.extracted_text is not None
+        return result
+
+    current_count = (
+        db.query(AssistantFileLink)
+        .filter(AssistantFileLink.assistant_id == assistant.id)
+        .count()
+    )
+    if current_count >= MAX_KNOWLEDGE_FILES:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="وصلت للحد الأقصى لملفات معرفة المساعد",
+        )
+
+    db.add(AssistantFileLink(assistant_id=assistant.id, file_id=file.id))
+    db.flush()
+    _create_assistant_version(assistant, db)
+    db.commit()
     result = FileOut.model_validate(file)
     result.is_attached = True
     result.is_owner = True
@@ -542,6 +579,8 @@ def detach_assistant_file(
     db: Session = Depends(get_db),
 ):
     assistant = _get_owned_assistant(assistant_id, current_user, db)
+    _lock_assistant_version_context(assistant, db)
+    _ensure_owned_assistant_after_lock(assistant, current_user, db)
     _get_owned_personal_file(file_id, current_user, db)
     link = (
         db.query(AssistantFileLink)
@@ -549,9 +588,16 @@ def detach_assistant_file(
             AssistantFileLink.assistant_id == assistant.id,
             AssistantFileLink.file_id == file_id,
         )
+        .with_for_update()
         .first()
     )
     if not link:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ملف المعرفة غير مرتبط بهذا المساعد")
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="ملف المعرفة غير مرتبط بهذا المساعد",
+        )
     db.delete(link)
+    db.flush()
+    _create_assistant_version(assistant, db)
     db.commit()
