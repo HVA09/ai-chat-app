@@ -194,3 +194,135 @@ def test_object_cleanup_rejects_empty_object_identity(db_session):
             object_key="",
             cleanup_outbox_id=62008,
         )
+
+def test_file_cleanup_worker_persists_fence_before_io_and_completes_it(
+    db_session, monkeypatch, tmp_path
+):
+    from sqlalchemy.orm import sessionmaker
+
+    from app import tasks
+    from app.config import settings
+    from app.models.storage_resource_guard import StorageResourceGuard
+    from app.services import storage
+
+    profile_id = "worker-cleanup-local-profile"
+    db_session.add(
+        StorageProfile(
+            id=profile_id,
+            provider="local",
+            bucket=None,
+            endpoint_url=None,
+            region=None,
+            root_path=str(tmp_path),
+            credential_ref=None,
+        )
+    )
+    db_session.flush()
+
+    connection = db_session.connection()
+    factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+    monkeypatch.setattr(tasks, "SessionLocal", factory)
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        "app.services.storage_profiles.active_storage_profile_identity",
+        lambda: (profile_id, {"provider": "local", "root_path": str(tmp_path)}),
+    )
+    deleted = []
+    monkeypatch.setattr(storage, "delete_file", lambda key, path: deleted.append((key, path)))
+
+    tasks._perform_storage_cleanup(
+        "delete_file",
+        None,
+        "users/62009/a.txt",
+        "62009/a.txt",
+        profile_id,
+        None,
+        62009,
+    )
+
+    guard = (
+        db_session.query(StorageResourceGuard)
+        .filter(
+            StorageResourceGuard.storage_profile_id == profile_id,
+            StorageResourceGuard.scope == "object",
+            StorageResourceGuard.object_key == "users/62009/a.txt",
+        )
+        .one()
+    )
+    assert guard.state == "deleted"
+    assert guard.transition_token is None
+    assert len(deleted) == 1
+    assert deleted[0][0] == "users/62009/a.txt"
+
+
+def test_failed_file_cleanup_keeps_fence_and_retry_reuses_same_generation(
+    db_session, monkeypatch, tmp_path
+):
+    from sqlalchemy.orm import sessionmaker
+
+    from app import tasks
+    from app.config import settings
+    from app.models.storage_resource_guard import StorageResourceGuard
+    from app.services import storage
+
+    profile_id = "worker-cleanup-retry-profile"
+    db_session.add(
+        StorageProfile(
+            id=profile_id,
+            provider="local",
+            bucket=None,
+            endpoint_url=None,
+            region=None,
+            root_path=str(tmp_path),
+            credential_ref=None,
+        )
+    )
+    db_session.flush()
+
+    connection = db_session.connection()
+    factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+    monkeypatch.setattr(tasks, "SessionLocal", factory)
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        "app.services.storage_profiles.active_storage_profile_identity",
+        lambda: (profile_id, {"provider": "local", "root_path": str(tmp_path)}),
+    )
+    calls = {"count": 0}
+
+    def fail_once(_key, _path):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OSError("simulated storage failure")
+
+    monkeypatch.setattr(storage, "delete_file", fail_once)
+    args = (
+        "delete_file",
+        None,
+        "users/62010/a.txt",
+        "62010/a.txt",
+        profile_id,
+        None,
+        62010,
+    )
+    with pytest.raises(OSError, match="simulated storage failure"):
+        tasks._perform_storage_cleanup(*args)
+
+    guard = (
+        db_session.query(StorageResourceGuard)
+        .filter(
+            StorageResourceGuard.storage_profile_id == profile_id,
+            StorageResourceGuard.scope == "object",
+            StorageResourceGuard.object_key == "users/62010/a.txt",
+        )
+        .one()
+    )
+    assert guard.state == "deleting"
+    first_generation = guard.generation
+    first_token = guard.transition_token
+
+    tasks._perform_storage_cleanup(*args)
+    db_session.refresh(guard)
+    assert guard.state == "deleted"
+    assert guard.generation == first_generation
+    assert guard.transition_token is None
+    assert calls["count"] == 2
