@@ -3,7 +3,7 @@ import asyncio
 from app.services import posthog_analytics as analytics
 
 
-async def test_send_event_requires_live_explicit_consent(monkeypatch):
+def test_send_event_requires_live_explicit_consent(monkeypatch):
     import httpx
 
     monkeypatch.setattr(analytics.settings, "POSTHOG_PROJECT_TOKEN", "token")
@@ -32,13 +32,21 @@ async def test_send_event_requires_live_explicit_consent(monkeypatch):
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
     event = {"distinct_id": "42", "model": "model-a"}
-    await analytics._send_event("ai_generation_completed", event)
-    assert requests == []
 
-    consent["enabled"] = True
-    await analytics._send_event("ai_generation_completed", event)
-    assert len(requests) == 1
-    assert requests[0][1]["properties"]["distinct_id"] == "42"
+    async def scenario():
+        await analytics._send_event("ai_generation_completed", event)
+        assert requests == []
+
+        consent["enabled"] = True
+        await analytics._send_event("ai_generation_completed", event)
+        assert len(requests) == 1
+        assert requests[0][1]["properties"]["distinct_id"] == "42"
+
+        consent["enabled"] = False
+        await analytics._send_event("ai_generation_completed", event)
+        assert len(requests) == 1
+
+    asyncio.run(scenario())
 
 
 def test_schedule_event_drops_when_pending_task_limit_reached(monkeypatch):
