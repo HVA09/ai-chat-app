@@ -31,6 +31,16 @@ However, the PR #811 upload route does not call this function, and the PR #767 w
 
 PR #811 contains `begin_storage_cleanup()` and `mark_storage_cleanup_complete()`, but the presence of these helpers alone does not prove every physical deletion path invokes them. Before integration, trace both per-file cleanup and user-prefix cleanup call sites and prove that each commits the guard transition before physical storage I/O, then finalizes only with the exact generation/token.
 
+## Cleanup call-site verification update
+
+A follow-up trace of the PR #811 reconstruction branch confirms that the durable storage-cleanup outbox worker does invoke `begin_storage_cleanup()` and commits the returned fence before physical deletion for both:
+- per-object `delete_file` cleanup; and
+- user-prefix `delete_user_prefix` cleanup.
+
+After successful physical deletion, it calls `mark_storage_cleanup_complete()` with the exact fence. The worker also defers on active durable parser holds, active read leases, and competing cleanup fences. This is positive evidence for the attachment/account-retention cleanup-outbox path.
+
+The separate `cleanup_unfinalized_upload()` route helper uses `upload_cleanup_intents` and directly deletes an object after persisting its intent. Its current call sites are pre-attachment-finalization failure paths; the helper returns immediately once `attachment_committed` is true. The eventual async cutover must preserve that invariant: no parser may start until attachment + job + durable hold are committed, so pre-finalization cleanup cannot race a parser. Do not silently reuse this direct-delete helper for a committed attachment.
+
 ## Required integration architecture
 
 Do not wire the current worker directly into ingress. First implement and test a single authoritative transaction contract:
@@ -69,6 +79,12 @@ The inspected revision declarations are:
 - The earlier storage lineage is `0083_upload_leases` → `0084_upload_cleanup_intents` → `0085_storage_cleanup_outbox` → `0086_storage_cleanup_lease_token` → `0087_storage_profiles` → `0088_transactional_file_delete` → `0089_file_attachment_read_leases` → `0090_durable_file_read_leases`. Some migration filenames have numeric prefixes that differ from their declared revision IDs; use the declared IDs when reasoning about Alembic.
 
 A merge revision with both 0092 revisions as parents remains a candidate only. It must not be added until every migration's declared `revision`, `down_revision`, `depends_on`, and application references are audited and Alembic graph plus PostgreSQL upgrade tests pass from all supported baselines.
+
+## Updated cleanup assessment
+
+- **Verified:** committed-attachment object cleanup and user-prefix cleanup use the persistent resource guard fence before storage I/O.
+- **Still required:** prove the complete independent-session race matrix against parser-hold admission, and preserve the distinction between pre-finalization orphan cleanup and committed-attachment cleanup.
+- **Still blocked:** actual upload ingress and extraction worker do not yet establish or consume the durable parser hold.
 
 ## Explicit non-actions
 
