@@ -130,6 +130,23 @@ def begin_storage_cleanup(
                 )
             raise ResourceCleanupInProgressError("Object cleanup is already in progress")
 
+    if scope == "namespace":
+        object_cleanup_in_progress = db.execute(
+            select(StorageResourceGuard.id)
+            .where(
+                StorageResourceGuard.storage_profile_id == storage_profile_id,
+                StorageResourceGuard.identity_version == 1,
+                StorageResourceGuard.namespace_key == namespace_key,
+                StorageResourceGuard.scope == "object",
+                StorageResourceGuard.state == "deleting",
+            )
+            .limit(1)
+        ).first()
+        if object_cleanup_in_progress is not None:
+            raise ResourceCleanupInProgressError(
+                "An object cleanup is already in progress in this namespace"
+            )
+
     if _has_blocking_holds(
         db,
         storage_profile_id=storage_profile_id,
