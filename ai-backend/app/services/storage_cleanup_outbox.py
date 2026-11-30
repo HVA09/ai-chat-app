@@ -11,10 +11,16 @@ from app.models.storage_cleanup_outbox import StorageCleanupOutbox
 logger = logging.getLogger(__name__)
 
 
-def enqueue_user_storage_cleanup(db: Session, user_id: int) -> StorageCleanupOutbox:
-    """Add a prefix cleanup instruction to the caller's current transaction."""
+def enqueue_user_storage_cleanup(
+    db: Session,
+    user_id: int,
+    *,
+    storage_profile_id: str | None = None,
+) -> StorageCleanupOutbox:
+    """Add a profile-scoped prefix cleanup instruction to the current transaction."""
     row = StorageCleanupOutbox(
         user_id=user_id,
+        storage_profile_id=storage_profile_id,
         operation="delete_user_prefix",
         status="pending",
     )
