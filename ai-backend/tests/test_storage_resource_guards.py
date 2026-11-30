@@ -18,7 +18,7 @@ def _storage_profile(db_session, profile_id="guard-test-profile"):
         bucket="guard-test-bucket",
         endpoint_url="https://storage.invalid",
         region="test-region",
-        root_path="",
+        root_path=None,
         credential_ref="test-credential-reference",
     )
     db_session.add(profile)
