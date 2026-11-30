@@ -18,6 +18,11 @@ class StorageResourceGuard(Base):
         CheckConstraint("state IN ('active', 'deleting', 'deleted')", name="ck_storage_resource_guards_state"),
         CheckConstraint("generation >= 0", name="ck_storage_resource_guards_generation"),
         CheckConstraint(
+            "(state = 'deleting' AND transition_token IS NOT NULL) OR "
+            "(state <> 'deleting' AND transition_token IS NULL)",
+            name="ck_storage_resource_guards_transition_token",
+        ),
+        CheckConstraint(
             "(scope = 'namespace' AND object_key IS NULL) OR "
             "(scope = 'object' AND object_key IS NOT NULL)",
             name="ck_storage_resource_guards_scope_key",
@@ -66,6 +71,13 @@ class DurableParserHold(Base):
             name="ck_durable_parser_holds_state",
         ),
         CheckConstraint("generation > 0", name="ck_durable_parser_holds_generation"),
+        CheckConstraint(
+            "(state = 'released_verified' AND release_evidence_code IS NOT NULL "
+            "AND release_verified_at IS NOT NULL) OR "
+            "(state <> 'released_verified' AND release_evidence_code IS NULL "
+            "AND release_verified_at IS NULL)",
+            name="ck_durable_parser_holds_release_evidence",
+        ),
         Index("ix_durable_parser_holds_guard_state", "storage_resource_guard_id", "state"),
         Index("ix_durable_parser_holds_state_created", "state", "created_at"),
     )
