@@ -156,3 +156,20 @@ The integration design must explicitly resolve these ordering and ownership ques
 The route currently performs early and post-storage quota checks, MIME/signature validation, Office archive bounds checks, owner-row locking after external storage I/O, workspace/project authorization and locking, storage-profile assignment, attachment creation, optional conversation linking, audit logging, and safe pre-finalization cleanup intent handling. An asynchronous cutover must preserve these controls and their transaction/lock semantics; it must not merely replace extract_text() with a queue publish.
 
 No implementation or tests were run as part of this follow-up source review.
+
+
+## Follow-up: canonical storage identity and dispatch semantics
+
+### 7. Storage profile identity must be captured before object I/O
+
+The PR #767 StorageProfile model records provider, bucket, sanitized endpoint URL, region, root path, and credential reference. Its profile service derives a deterministic profile ID by hashing those configuration fields. This is a useful immutable identity mechanism.
+
+However, the upload route writes the object with put_file() before it calls get_or_create_active_storage_profile() to assign storage_profile_id to the FileAttachment. The route therefore does not persist the exact profile snapshot before the storage side effect. The eventual cutover should capture and persist the immutable profile identity before writing the object (or use an equivalent ingress lease identity), then use that same profile ID for the attachment, parser hold, and cleanup guard. Legacy attachments with a nullable storage_profile_id need an explicit fail-closed classification/reconciliation path; do not silently map them to whichever profile is active now.
+
+The guard admission API also requires namespace_key from its caller. It does not derive or validate that namespace against the storage profile/provider configuration. The integration must define one canonical namespace function shared by object admission, object cleanup, and prefix cleanup, and test that every caller produces identical identity for the same object.
+
+### 8. Dispatcher ordering is useful but remains inactive
+
+The PR #767 dispatcher treats UploadProcessingJob as the outbox record, locks due rows, publishes the job ID while holding the row lock, then marks the row queued in the caller's transaction. Duplicate broker delivery is expected and is intended to be harmless through worker fencing. This is a viable dispatch pattern only after job creation is atomically coupled to attachment finalization and durable parser-hold admission. The dispatcher is not currently wired to production startup or a broker consumer, and must remain inactive until the integration and containment gates pass.
+
+No implementation, deployment, hosted migration, or test execution was performed in this follow-up.
