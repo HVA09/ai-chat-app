@@ -17,7 +17,7 @@ def _profile(db_session):
             bucket="durable-hold-test",
             endpoint_url="https://storage.invalid",
             region="test-region",
-            root_path="",
+            root_path=None,
             credential_ref="test-credential-reference",
         )
     )
@@ -164,7 +164,7 @@ def test_concurrent_admissions_create_one_guard_pair_and_two_holds(db_session):
             bucket="concurrent-guard-test",
             endpoint_url="https://storage.invalid",
             region="test-region",
-            root_path="",
+            root_path=None,
             credential_ref="test-credential-reference",
         )
     )
