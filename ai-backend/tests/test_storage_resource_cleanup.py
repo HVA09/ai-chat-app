@@ -28,7 +28,7 @@ def _profile(db_session):
             bucket="cleanup-fence-test",
             endpoint_url="https://storage.invalid",
             region="test-region",
-            root_path="",
+            root_path=None,
             credential_ref="test-credential-reference",
         )
     )
