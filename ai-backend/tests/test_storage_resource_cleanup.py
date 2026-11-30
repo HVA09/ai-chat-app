@@ -2,7 +2,7 @@
 import pytest
 
 from app.models.storage_profile import StorageProfile
-from app.models.storage_resource_guard import DurableParserHold, StorageResourceGuard
+from app.models.storage_resource_guard import StorageResourceGuard
 from app.services.durable_parser_holds import (
     ParserAdmissionBlockedError,
     acquire_durable_parser_hold,
