@@ -379,7 +379,7 @@ async def developer_chat(
     history = _build_history(conversation, db)
     ai_message, _sources = await _augment_message(payload.message, conversation, db)
     commit_and_release_connection(db)
-    reply = await get_ai_reply(ai_message, history, conversation.ai_model)
+    reply = await get_ai_reply(ai_message, history, conversation.ai_model, distinct_id=str(current_user.id), session_id=str(conversation.id))
 
     db.add(
         Message(

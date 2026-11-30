@@ -19,6 +19,7 @@ from app.models.conversation import Conversation
 from app.models.user import User, UserRole
 from app.services.prompt_context import safe_context_text
 from app.services.tool_security import wrap_untrusted_tool_output
+from app.services.posthog_analytics import capture_ai_generation
 from app.services.ai_providers.base import AIToolReply
 from app.services.mcp_client import discover_mcp_tools
 from app.services.tools.registry import ToolContext, ToolRegistry, ToolResult, tool_registry
@@ -386,11 +387,24 @@ class AgentRuntime:
                 {"type": "provider_request_start", "run_id": run_id, "round": round_number}
             )
             commit_and_release_connection(db)
+            provider_started_at = time.perf_counter()
             reply = await self.provider.get_reply_with_tools(
                 messages,
                 available_tools,
                 tool_choice="none" if tool_followups_blocked else "auto",
             )
+            user_id = getattr(current_user, "id", None)
+            conversation_id = getattr(conversation, "id", None)
+            if user_id is not None and conversation_id is not None:
+                capture_ai_generation(
+                    str(user_id),
+                    str(conversation_id),
+                    getattr(conversation, "ai_model", None) or settings.AI_MODEL,
+                    settings.AI_PROVIDER.strip().lower(),
+                    max(0, round((time.perf_counter() - provider_started_at) * 1000)),
+                    reply.input_tokens,
+                    reply.output_tokens,
+                )
             await self._emit(
                 {"type": "provider_response_received", "run_id": run_id, "round": round_number}
             )

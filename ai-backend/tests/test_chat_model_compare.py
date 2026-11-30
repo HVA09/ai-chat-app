@@ -22,7 +22,7 @@ def test_compare_two_allowed_models(client, monkeypatch):
         lambda *_args, **_kwargs: ["model-a", "model-b"],
     )
 
-    async def fake_reply(message, history, model):
+    async def fake_reply(message, history, model, **kwargs):
         return AIReply(
             text=f"reply from {model}",
             input_tokens=10,

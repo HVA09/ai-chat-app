@@ -46,7 +46,7 @@ def test_scheduled_task_releases_db_before_provider_wait(monkeypatch):
         lambda session: events.append(("release", session)),
     )
 
-    async def fake_reply(prompt, history, model):
+    async def fake_reply(prompt, history, model, **kwargs):
         events.append(("provider", prompt, history, model))
         return SimpleNamespace(text="scheduled reply")
 

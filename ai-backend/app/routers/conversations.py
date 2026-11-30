@@ -598,6 +598,8 @@ async def generate_conversation_title(
         prompt,
         history=[],
         model=conversation.ai_model,
+        distinct_id=str(current_user.id),
+        session_id=str(conversation.id),
     )
     generated_title = _normalize_generated_title(reply.text or "")
     if not generated_title:
@@ -668,6 +670,8 @@ async def summarize_conversation(
         prompt,
         history=[],
         model=conversation.ai_model,
+        distinct_id=str(current_user.id),
+        session_id=str(conversation.id),
     )
     summary = reply.text.strip()
     if not summary:

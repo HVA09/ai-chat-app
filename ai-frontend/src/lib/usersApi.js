@@ -10,6 +10,13 @@ export async function updateProfile(fields) {
   return data;
 }
 
+export async function updateAnalyticsConsent(enabled) {
+  const { data } = await api.patch("/users/me/analytics-consent", {
+    analytics_consent: Boolean(enabled),
+  });
+  return data;
+}
+
 export async function changePassword(currentPassword, newPassword) {
   const { data } = await api.post("/users/me/change-password", {
     current_password: currentPassword,

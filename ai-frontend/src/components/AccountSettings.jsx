@@ -6,7 +6,7 @@ import {
   enableTwoFactor,
   disableTwoFactor,
 } from "../lib/authApi";
-import { updateProfile, changePassword, deleteAccount, exportAccountData } from "../lib/usersApi";
+import { updateProfile, updateAnalyticsConsent, changePassword, deleteAccount, exportAccountData } from "../lib/usersApi";
 import { listSessions, revokeSession, revokeAllSessions } from "../lib/sessionsApi";
 import { listMemories, createMemory, updateMemory, deleteMemory } from "../lib/memoriesApi";
 import { listApiKeys, createApiKey, revokeApiKey, getApiKeyUsage } from "../lib/apiKeysApi";
@@ -73,6 +73,7 @@ export default function AccountSettings({
   const [notificationToasts, setNotificationToasts] = useState(
     Boolean(notificationToastsEnabled)
   );
+  const [analyticsConsent, setAnalyticsConsent] = useState(Boolean(user?.analytics_consent));
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -144,10 +145,22 @@ export default function AccountSettings({
     setNotificationToasts(Boolean(notificationToastsEnabled));
   }, [notificationToastsEnabled]);
 
+  useEffect(() => {
+    setAnalyticsConsent(Boolean(user?.analytics_consent));
+  }, [user?.analytics_consent]);
+
   const handleToggleNotificationToasts = (enabled) => {
     setNotificationToasts(enabled);
     onNotificationToastsChanged?.(enabled);
   };
+
+  const handleToggleAnalyticsConsent = (enabled) =>
+    runAction(async () => {
+      const updated = await updateAnalyticsConsent(enabled);
+      setAnalyticsConsent(Boolean(updated.analytics_consent));
+      onUserUpdated?.();
+      setMessage(enabled ? "تم تفعيل تحليلات الاستخدام بموافقتك." : "تم إيقاف تحليلات الاستخدام.");
+    });
 
   const handleToggleAutoGenerateTitles = (enabled) => {
     window.localStorage.setItem("ai-chat-auto-title", enabled ? "true" : "false");
@@ -389,6 +402,29 @@ export default function AccountSettings({
               </span>
               <span className="mt-1 block text-xs text-slate-500">
                 {t("account.notificationToastsDescription")}
+              </span>
+            </span>
+          </label>
+        </Section>
+
+        <Section title={document.documentElement.lang?.startsWith("ar") ? "تحليلات الاستخدام (اختياري)" : "Usage analytics (optional)"}>
+          <label className="flex cursor-pointer items-start gap-3">
+            <input
+              type="checkbox"
+              aria-label={document.documentElement.lang?.startsWith("ar") ? "أوافق على إرسال بيانات الاستخدام التقنية إلى PostHog" : "Allow technical usage analytics to be sent to PostHog"}
+              checked={analyticsConsent}
+              disabled={loading}
+              onChange={(event) => handleToggleAnalyticsConsent(event.target.checked)}
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-500"
+            />
+            <span>
+              <span className="block text-sm font-medium text-slate-900">
+                {document.documentElement.lang?.startsWith("ar") ? "أوافق على إرسال بيانات الاستخدام التقنية إلى PostHog" : "Allow technical usage analytics to be sent to PostHog"}
+              </span>
+              <span className="mt-1 block text-xs text-slate-500">
+                {document.documentElement.lang?.startsWith("ar")
+                  ? "اختياري ومغلق افتراضياً. عند الموافقة قد نرسل معرّف الحساب والجلسة، ونوع الحدث، واسم النموذج والمزوّد، وزمن الاستجابة واستخدام الرموز، وطول الرد بعدد الأحرف في أحداث البث، ونوع الخطأ في أحداث الفشل. لا نرسل نصوص مطالباتك أو ردود النموذج أو محتوى الملفات أو بريدك أو بيانات الدخول. مدة الاحتفاظ الحالية 12 شهراً. يمكنك سحب الموافقة هنا؛ ويتحقق الخادم من الموافقة الحالية قبل إرسال كل حدث."
+                  : "Optional and off by default. If enabled, we may send account and session identifiers, event type, model and provider, latency, token usage, streamed response length in characters, and error type for failed generations. Prompts, model responses, file contents, email addresses, and credentials are not sent. Current retention is 12 months. You can withdraw consent here; the server checks current consent before each event is sent."}
               </span>
             </span>
           </label>

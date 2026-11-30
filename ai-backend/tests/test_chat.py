@@ -435,7 +435,7 @@ def test_regenerate_replaces_last_assistant_without_duplicate_user_message(clien
     assert first.status_code == 200
     conversation_id = first.json()["conversation_id"]
 
-    async def fake_stream(message, history, model=None):
+    async def fake_stream(message, history, model=None, **kwargs):
         assert message == "ما هو لينكس؟"
         assert history == []
         yield "الرد الجديد"
@@ -489,7 +489,7 @@ def test_regenerate_retries_user_message_without_duplicate_user_turn(client, mon
     db_session.delete(assistant)
     db_session.commit()
 
-    async def fake_stream(message, history, model=None):
+    async def fake_stream(message, history, model=None, **kwargs):
         assert message == "رسالة فشلت لاحقًا"
         assert history == []
         yield "رد بعد إعادة المحاولة"
@@ -541,7 +541,7 @@ def test_regenerate_idle_timeout_does_not_persist_partial_reply(client, monkeypa
     db_session.delete(assistant)
     db_session.commit()
 
-    async def fake_stream(message, history, model=None):
+    async def fake_stream(message, history, model=None, **kwargs):
         yield "جزء أول"
         await asyncio.sleep(0.05)
         yield "جزء ثان"
@@ -591,7 +591,7 @@ def test_edit_user_message_replaces_turn_and_truncates_following_history(client,
     )
     assert second.status_code == 200
 
-    async def fake_stream(message, history, model=None):
+    async def fake_stream(message, history, model=None, **kwargs):
         assert message == "ما هي بايثون؟ باختصار"
         assert history == [
             {"role": "user", "content": "ما هو لينكس؟"},
@@ -641,7 +641,7 @@ def test_edit_stream_idle_timeout_does_not_persist_partial_reply(client, monkeyp
     assert first.status_code == 200
     conversation_id = first.json()["conversation_id"]
 
-    async def fake_stream(message, history, model=None):
+    async def fake_stream(message, history, model=None, **kwargs):
         yield "جزء أول"
         await asyncio.sleep(0.05)
         yield "جزء ثان"
@@ -716,7 +716,7 @@ def test_delete_user_message_removes_its_assistant_reply_and_preserves_later_tur
 
 
 def test_stream_idle_timeout_does_not_persist_partial_reply(client, monkeypatch, db_session):
-    async def fake_stream(message, history=None, model=None, on_provider_selected=None):
+    async def fake_stream(message, history=None, model=None, on_provider_selected=None, **kwargs):
         if on_provider_selected:
             on_provider_selected("gemini")
         yield "الجزء الأول"
@@ -1928,7 +1928,7 @@ def test_chat_compare_releases_db_before_each_provider_wait(client, monkeypatch)
         lambda _db: events.append("release"),
     )
 
-    async def fake_reply(_prompt, _history, model=None):
+    async def fake_reply(_prompt, _history, model=None, **kwargs):
         events.append(f"provider:{model}")
         return AIReply(
             text=f"reply from {model}",

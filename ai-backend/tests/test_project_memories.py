@@ -116,7 +116,7 @@ def test_project_memory_is_included_only_for_selected_project(client, monkeypatc
 
     captured = []
 
-    async def fake_get_ai_reply(message, history, model):
+    async def fake_get_ai_reply(message, history, model, **kwargs):
         captured.append(message)
         return AIReply(text="رد")
 

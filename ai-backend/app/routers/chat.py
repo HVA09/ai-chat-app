@@ -231,7 +231,7 @@ async def compare_ai_models(
         # Quota and context reads are complete; release the PostgreSQL checkout
         # before waiting for this model's external provider response.
         commit_and_release_connection(db)
-        reply = await get_ai_reply(prompt, history, model=model)
+        reply = await get_ai_reply(prompt, history, model=model, distinct_id=str(current_user.id), session_id=str(payload.conversation_id) if payload.conversation_id else None)
         db.add(
             UsageLog(
                 user_id=current_user.id,
@@ -1229,6 +1229,8 @@ async def analyze_attached_image(
             image_data_url,
             history,
             conversation.ai_model,
+            distinct_id=str(current_user.id),
+            session_id=str(conversation.id),
         )
         # Access can be revoked while the remote provider is processing the image.
         # Revalidate the live conversation scope and attachment link before accepting
@@ -1596,7 +1598,7 @@ async def chat(
         Message(conversation_id=conversation.id, role=MessageRole.user, content=payload.message)
     )
 
-    reply = await get_ai_reply(ai_message, history, conversation.ai_model)
+    reply = await get_ai_reply(ai_message, history, conversation.ai_model, distinct_id=str(current_user.id), session_id=str(conversation.id))
 
     db.add(
         Message(conversation_id=conversation.id, role=MessageRole.assistant, content=reply.text, sources=sources or None)
@@ -2002,6 +2004,8 @@ async def chat_stream(
             history,
             conversation.ai_model,
             on_provider_selected=_on_provider_selected,
+            distinct_id=str(current_user.id),
+            session_id=str(conversation.id),
         ).__aiter__()
         try:
             while True:
@@ -2239,7 +2243,7 @@ async def regenerate_chat_stream(
         yield f"event: conversation\ndata: {conversation_id}\n\n"
         yield f"event: sources\ndata: {json.dumps(sources, ensure_ascii=False)}\n\n"
         full_reply = ""
-        stream_iterator = stream_ai_reply(ai_message, history, ai_model).__aiter__()
+        stream_iterator = stream_ai_reply(ai_message, history, ai_model, distinct_id=str(user_id), session_id=str(conversation_id)).__aiter__()
         try:
             while True:
                 try:
@@ -2374,7 +2378,7 @@ async def edit_chat_stream(
         yield f"event: conversation\ndata: {conversation_id}\n\n"
         yield f"event: sources\ndata: {json.dumps(sources, ensure_ascii=False)}\n\n"
         full_reply = ""
-        stream_iterator = stream_ai_reply(ai_message, history, ai_model).__aiter__()
+        stream_iterator = stream_ai_reply(ai_message, history, ai_model, distinct_id=str(user_id), session_id=str(conversation_id)).__aiter__()
         try:
             while True:
                 try:
