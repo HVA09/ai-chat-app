@@ -423,8 +423,8 @@ export default function AccountSettings({
               </span>
               <span className="mt-1 block text-xs text-slate-500">
                 {document.documentElement.lang?.startsWith("ar")
-                  ? "اختياري ومغلق افتراضياً. عند الموافقة قد نرسل معرّف الحساب والجلسة، ونوع الحدث، واسم النموذج والمزوّد، وزمن الاستجابة واستخدام الرموز. لا نرسل نصوص مطالباتك أو ردود النموذج أو محتوى الملفات أو بريدك أو بيانات الدخول. يمكنك سحب الموافقة هنا؛ ويتحقق الخادم من الموافقة الحالية قبل إرسال كل حدث."
-                  : "Optional and off by default. If enabled, we may send account and session identifiers, event type, model and provider, latency, and token usage. Prompts, model responses, file contents, email addresses, and credentials are not sent. You can withdraw consent here; the server checks current consent before each event is sent."}
+                  ? "اختياري ومغلق افتراضياً. عند الموافقة قد نرسل معرّف الحساب والجلسة، ونوع الحدث، واسم النموذج والمزوّد، وزمن الاستجابة واستخدام الرموز، وطول الرد بعدد الأحرف في أحداث البث، ونوع الخطأ في أحداث الفشل. لا نرسل نصوص مطالباتك أو ردود النموذج أو محتوى الملفات أو بريدك أو بيانات الدخول. مدة الاحتفاظ الحالية 12 شهراً. يمكنك سحب الموافقة هنا؛ ويتحقق الخادم من الموافقة الحالية قبل إرسال كل حدث."
+                  : "Optional and off by default. If enabled, we may send account and session identifiers, event type, model and provider, latency, token usage, streamed response length in characters, and error type for failed generations. Prompts, model responses, file contents, email addresses, and credentials are not sent. Current retention is 12 months. You can withdraw consent here; the server checks current consent before each event is sent."}
               </span>
             </span>
           </label>
