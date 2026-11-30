@@ -322,3 +322,15 @@ This is a source-level graph conclusion, not an Alembic runtime validation. Befo
 - define downgrade behavior and test it where safe.
 
 No merge revision has been created, no Alembic command has been run, and no database has been migrated in this audit.
+
+
+### 13.4 PR base drift
+
+A live GitHub compare was also performed between PR #767's base SHA `f4008f89ce74fb51fd4d1d2c1330ca484b597534` and current main `cb3cd2a985c8569661e9ba084ccdb4c6c5f5c833`.
+
+- Current main is 50 commits ahead of PR #767's base, with no commits behind.
+- Those intervening commits include storage/file-read-lease work and the PostHog opt-in consent migration `0091_posthog_analytics_consent`.
+- PR #811 is based directly on current main SHA `cb3cd2a985c8569661e9ba084ccdb4c6c5f5c833`.
+- GitHub currently reports both PRs as mergeable/clean, but this does not mean PR #767 has been rebased onto current main or that its migration graph has been validated in the combined target tree.
+
+**Integration requirement:** before implementation or merge, rebase/update PR #767 onto the intended current main (or build a fresh integration branch from current main) and re-run the complete backend test, migration graph, migration-upgrade, and security checks. Do not assume the old PR base's CI evidence covers the 50 intervening main commits. This audit did not update the PR branch.
