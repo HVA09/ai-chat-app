@@ -181,6 +181,7 @@ def mark_storage_cleanup_complete(
         select(StorageResourceGuard)
         .where(StorageResourceGuard.id == fence.guard_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if (
         guard is None
