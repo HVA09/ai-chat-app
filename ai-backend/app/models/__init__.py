@@ -42,6 +42,7 @@ from app.models.webhook_delivery import WebhookDelivery
 from app.models.storage_cleanup_outbox import StorageCleanupOutbox
 from app.models.storage_profile import StorageProfile
 from app.models.file_attachment_read_lease import FileAttachmentReadLease
+from app.models.storage_resource_guard import StorageResourceGuard, DurableParserHold
 
 __all__ = [
     "User",
@@ -96,6 +97,8 @@ __all__ = [
     "StorageCleanupOutbox",
     "StorageProfile",
     "FileAttachmentReadLease",
+    "StorageResourceGuard",
+    "DurableParserHold",
     "WorkspaceRBACRole",
     "WorkspaceRBACPermission",
 ]
