@@ -182,3 +182,15 @@ def test_prefix_cleanup_waits_for_object_cleanup_in_progress(db_session):
             namespace_key="users/62007/",
             cleanup_outbox_id=72007,
         )
+
+def test_object_cleanup_rejects_empty_object_identity(db_session):
+    _profile(db_session)
+
+    with pytest.raises(ValueError, match="non-empty"):
+        begin_storage_cleanup(
+            db_session,
+            storage_profile_id=PROFILE_ID,
+            namespace_key="users/62008/",
+            object_key="",
+            cleanup_outbox_id=62008,
+        )
