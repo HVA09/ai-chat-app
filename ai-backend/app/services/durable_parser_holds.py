@@ -78,6 +78,7 @@ def _lock_or_create_guard(
             else StorageResourceGuard.object_key == object_key,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     guard = db.execute(statement).scalar_one_or_none()
     if guard is None:
