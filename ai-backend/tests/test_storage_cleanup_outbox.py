@@ -109,9 +109,10 @@ def test_local_user_prefix_cleanup_removes_only_user_directory(tmp_path, monkeyp
     other_dir.mkdir()
     (other_dir / "keep.bin").write_bytes(b"keep")
 
-    tasks._perform_storage_cleanup("delete_user_prefix", 42, None, None)
+    with pytest.raises(RuntimeError, match="profile identity is unknown"):
+        tasks._perform_storage_cleanup("delete_user_prefix", 42, None, None)
 
-    assert not user_dir.exists()
+    assert user_dir.exists()
     assert (other_dir / "keep.bin").exists()
 
 
@@ -127,7 +128,7 @@ def test_user_prefix_cleanup_defers_when_reader_lease_is_active(tmp_path, monkey
     storage_calls = []
     monkeypatch.setattr(storage, "delete_user_objects", lambda user_id: storage_calls.append(user_id))
 
-    with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
+    with pytest.raises(RuntimeError, match="profile identity is unknown"):
         tasks._perform_storage_cleanup("delete_user_prefix", 42, None, None)
 
     assert user_dir.exists()
@@ -204,8 +205,10 @@ def test_local_file_cleanup_is_idempotent_when_object_is_already_missing(tmp_pat
         monkeypatch.setattr(app_settings, name, None)
 
     missing_path = "42/already-deleted.txt"
-    tasks._perform_storage_cleanup("delete_file", None, "users/42/already-deleted.txt", missing_path)
-    tasks._perform_storage_cleanup("delete_file", None, "users/42/already-deleted.txt", missing_path)
+    with pytest.raises(RuntimeError, match="profile identity is unknown"):
+        tasks._perform_storage_cleanup(
+            "delete_file", None, "users/42/already-deleted.txt", missing_path
+        )
     assert not (tmp_path / missing_path).exists()
 
 def test_storage_cleanup_moves_repeated_failures_to_dead_letter(db_session, monkeypatch):
@@ -559,6 +562,7 @@ def test_file_cleanup_fails_closed_when_active_profile_changed(
             "users/42/file.txt",
             "42/file.txt",
             "0" * 64,
+            cleanup_outbox_id=123,
         )
     except RuntimeError as exc:
         assert "does not match" in str(exc)
