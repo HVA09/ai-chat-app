@@ -143,3 +143,76 @@ def test_object_deleting_state_blocks_parser_admission(db_session):
             namespace_key="users/51004/",
             object_key="users/51004/source.txt",
         )
+
+
+
+def test_concurrent_admissions_create_one_guard_pair_and_two_holds(db_session):
+    """Independent PostgreSQL sessions serialize on namespace then object rows."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from uuid import uuid4
+
+    from sqlalchemy.orm import sessionmaker
+
+    engine = db_session.get_bind().engine
+    profile_id = f"concurrent-{uuid4().hex}"
+    setup = sessionmaker(bind=engine)()
+    setup.add(
+        StorageProfile(
+            id=profile_id,
+            provider="s3",
+            bucket="concurrent-guard-test",
+            endpoint_url="https://storage.invalid",
+            region="test-region",
+            root_path="",
+            credential_ref="test-credential-reference",
+        )
+    )
+    setup.commit()
+    setup.close()
+
+    barrier = Barrier(2)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+
+    def admit(job_id):
+        session = factory()
+        try:
+            barrier.wait(timeout=5)
+            hold = acquire_durable_parser_hold(
+                session,
+                storage_profile_id=profile_id,
+                namespace_key="users/concurrent/",
+                object_key="users/concurrent/shared.bin",
+                processing_job_id=job_id,
+            )
+            result = (hold.id, hold.storage_resource_guard_id)
+            session.commit()
+            return result
+        finally:
+            session.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_future = pool.submit(admit, "concurrent-job-1")
+        second_future = pool.submit(admit, "concurrent-job-2")
+        first = first_future.result(timeout=20)
+        second = second_future.result(timeout=20)
+
+    assert first[0] != second[0]
+    assert first[1] == second[1]
+
+    verify = factory()
+    try:
+        assert (
+            verify.query(StorageResourceGuard)
+            .filter(StorageResourceGuard.storage_profile_id == profile_id)
+            .count()
+            == 2
+        )
+        assert (
+            verify.query(DurableParserHold)
+            .filter(DurableParserHold.storage_resource_guard_id == first[1])
+            .count()
+            == 2
+        )
+    finally:
+        verify.close()
