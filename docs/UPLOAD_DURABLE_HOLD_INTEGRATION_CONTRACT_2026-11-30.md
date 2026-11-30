@@ -265,3 +265,60 @@ The route and worker remain disabled until every gate passes:
 ## 12. Acceptance decision
 
 The integration should be implemented on a new branch only after the schema and process-containment contracts are accepted and migration ancestry is reconciled. PR #767 and PR #811 remain open and Draft. Component-level CI success is necessary but not sufficient for merge or production activation.
+
+
+## 13. Alembic ancestry verification — repository evidence update (2026-11-30)
+
+This section corrects a potential naming trap: migration filenames are not the Alembic revision IDs. The graph must be built from the Python `revision` and `down_revision` declarations, never from filename prefixes.
+
+### 13.1 Main branch migration tail
+
+At main commit `cb3cd2a985c8569661e9ba084ccdb4c6c5f5c833`, the migration files in the storage/upload tail declare this chain:
+
+```text
+0082_file_index_fingerprints
+  -> 0083_upload_leases
+  -> 0084_upload_cleanup_intents
+  -> 0085_storage_cleanup_outbox
+  -> 0086_storage_cleanup_lease_token
+  -> 0087_storage_profiles
+  -> 0088_transactional_file_delete
+  -> 0089_file_attachment_read_leases
+  -> 0090_durable_file_read_leases
+  -> 0091_posthog_analytics_consent
+```
+
+The path/revision mismatch is confirmed:
+- `0087_file_attachment_read_leases.py` declares revision `0089_file_attachment_read_leases`, down_revision `0088_transactional_file_delete`.
+- `0088_durable_file_read_leases.py` declares revision `0090_durable_file_read_leases`, down_revision `0089_file_attachment_read_leases`.
+- Main's `0091_posthog_analytics_consent.py` revises `0090_durable_file_read_leases`.
+
+The main branch recursive tree at the cited commit contains the above files and reports no additional migration files after `0091_posthog_analytics_consent` in the migration directory.
+
+### 13.2 PR branch ancestry
+
+Exact declarations read from the current reviewed PR heads:
+
+- PR #767 `0091_upload_processing_jobs.py`: revision `0091_upload_processing_jobs`, down_revision `0090_durable_file_read_leases`.
+- PR #767 `0092_storage_profile_identity_guard.py`: revision `0092_storage_profile_guard`, down_revision `0091_upload_processing_jobs`.
+- PR #811 `0092_hierarchical_storage_resource_guards.py`: revision `0092_resource_guards`, down_revision `0091_posthog_analytics_consent`.
+
+Thus the combined graph has two post-0090 branches:
+- Consent branch: `0090 -> 0091_posthog_analytics_consent -> 0092_resource_guards`.
+- Upload-processing branch: `0090 -> 0091_upload_processing_jobs -> 0092_storage_profile_guard`.
+
+The two 0091 revisions have distinct revision IDs; the two 0092 revisions also have distinct revision IDs. Their similar numeric prefixes are not themselves a collision.
+
+### 13.3 Merge-revision conclusion
+
+A merge revision whose `down_revision` tuple contains both `0092_storage_profile_guard` and `0092_resource_guards` is structurally consistent with the declarations inspected and would reconcile the two branch heads. The earlier proposed revision ID `0093_merge_upload_jobs_and_resource_guards` remains a candidate name only.
+
+This is a source-level graph conclusion, not an Alembic runtime validation. Before authoring the merge migration, still required:
+- inventory every revision declaration and reference in the combined target tree, including any branch-specific files not represented in main;
+- confirm there are no duplicate `revision` IDs and that every `down_revision` resolves exactly once;
+- execute Alembic graph commands (`heads`, `history`, and `branches`) in a clean checkout containing both PR branches;
+- upgrade a clean PostgreSQL database and a representative database at main's current revision;
+- inspect generated SQL and validate constraints/indexes/triggers;
+- define downgrade behavior and test it where safe.
+
+No merge revision has been created, no Alembic command has been run, and no database has been migrated in this audit.
