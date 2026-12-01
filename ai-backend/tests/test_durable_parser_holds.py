@@ -25,8 +25,11 @@ from app.services.durable_parser_holds import (
 
 
 def _claim_kwargs(db_session, job):
-    claim = claim_upload_processing_job(db_session, job_id=job.id)
-    assert claim is not None
+    claim = getattr(job, "_worker_claim", None)
+    if claim is None:
+        claim = claim_upload_processing_job(db_session, job_id=job.id)
+        assert claim is not None
+        job._worker_claim = claim
     generation, owner_token = claim
     return {
         "processing_job_generation": generation,
@@ -189,6 +192,7 @@ def test_namespace_deleting_state_blocks_parser_admission(db_session):
             namespace_key=namespace_key,
             object_key=lease.object_key,
             processing_job_id=job.id,
+        **_claim_kwargs(db_session, job),
         )
 
 
@@ -226,6 +230,7 @@ def test_object_deleting_state_blocks_parser_admission(db_session):
             namespace_key=namespace_key,
             object_key=lease.object_key,
             processing_job_id=job.id,
+        **_claim_kwargs(db_session, job),
         )
 
 
@@ -376,6 +381,7 @@ def test_admission_rejects_missing_or_mismatched_processing_job(db_session):
             namespace_key=f"users/{user.id}/",
             object_key=f"users/{user.id}/different.txt",
             processing_job_id=job.id,
+        **_claim_kwargs(db_session, job),
         )
 
 
@@ -392,6 +398,7 @@ def test_admission_rejects_lease_without_finalized_attachment(db_session):
             namespace_key=f"users/{user.id}/",
             object_key=lease.object_key,
             processing_job_id=job.id,
+        **_claim_kwargs(db_session, job),
         )
 
 
@@ -406,6 +413,7 @@ def test_admission_rejects_attachment_storage_profile_mismatch(db_session):
             namespace_key=f"users/{user.id}/",
             object_key=lease.object_key,
             processing_job_id=job.id,
+        **_claim_kwargs(db_session, job),
         )
 
 
@@ -423,4 +431,5 @@ def test_admission_rejects_attachment_object_identity_mismatch(db_session):
             namespace_key=f"users/{user.id}/",
             object_key=lease.object_key,
             processing_job_id=job.id,
+        **_claim_kwargs(db_session, job),
         )
