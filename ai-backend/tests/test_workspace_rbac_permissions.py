@@ -167,3 +167,68 @@ def test_custom_billing_permission_controls_usage_csv_export(client, db_session)
     )
     assert allowed.status_code == 200
     assert "text/csv" in allowed.headers.get("content-type", "")
+
+
+
+def test_custom_workspace_settings_permission_controls_limits_and_budget(client, db_session):
+    owner_token = _register_and_login(client, "limits-rbac-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    workspace = client.post(
+        "/workspaces", json={"name": "Limits and Budget RBAC"}, headers=owner_headers
+    ).json()
+
+    member_token = _register_and_login(client, "limits-rbac-member@example.com")
+    member_headers = {"Authorization": f"Bearer {member_token}"}
+    member = db_session.query(User).filter_by(
+        email="limits-rbac-member@example.com"
+    ).one()
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+
+    db_session.add(
+        WorkspaceMember(
+            workspace_id=workspace["id"],
+            user_id=member.id,
+            role=WorkspaceRole.member,
+        )
+    )
+    db_session.commit()
+
+    updates = [
+        ("/limit", {"daily_ai_request_limit": 25}, "daily_ai_request_limit", 25),
+        ("/budget", {"monthly_ai_budget_usd": 125.5}, "monthly_ai_budget_usd", 125.5),
+    ]
+    for endpoint, payload, field, expected in updates:
+        denied = client.patch(
+            f"/workspaces/{workspace['id']}{endpoint}",
+            json=payload,
+            headers=member_headers,
+        )
+        assert denied.status_code == 403
+
+    role = client.post(
+        f"/workspaces/{workspace['id']}/rbac/roles",
+        json={"name": "Workspace Settings Manager", "permissions": ["workspace.settings"]},
+        headers=owner_headers,
+    )
+    assert role.status_code == 201
+    members = client.get(
+        f"/workspaces/{workspace['id']}/members", headers=owner_headers
+    ).json()
+    target = next(
+        item for item in members if item["email"] == "limits-rbac-member@example.com"
+    )
+    assigned = client.patch(
+        f"/workspaces/{workspace['id']}/members/{target['id']}/rbac-role",
+        json={"rbac_role_id": role.json()["id"]},
+        headers=owner_headers,
+    )
+    assert assigned.status_code == 200
+
+    for endpoint, payload, field, expected in updates:
+        allowed = client.patch(
+            f"/workspaces/{workspace['id']}{endpoint}",
+            json=payload,
+            headers=member_headers,
+        )
+        assert allowed.status_code == 200
+        assert allowed.json()[field] == expected
