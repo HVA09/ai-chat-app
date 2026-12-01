@@ -6,7 +6,7 @@ from app.models.file_attachment import FileAttachment
 from app.models.storage_profile import StorageProfile
 from app.models.user import User
 from app.services.upload_leases import claim_upload_lease, create_upload_lease, finalize_upload_lease, queue_upload_lease
-from app.services.upload_processing_jobs import create_upload_processing_job
+from app.services.upload_processing_jobs import claim_upload_processing_job, create_upload_processing_job
 from app.models.storage_resource_guard import StorageResourceGuard
 from app.services.durable_parser_holds import (
     ParserAdmissionBlockedError,
@@ -64,6 +64,9 @@ def _parser_source(db_session, label):
     db_session.flush()
     job, created = create_upload_processing_job(db_session, lease_id=lease.id, stage="extract")
     assert created
+    claim = claim_upload_processing_job(db_session, job_id=job.id)
+    assert claim is not None
+    job._worker_claim = claim
     return user, lease, job
 
 
@@ -73,6 +76,8 @@ def _object_hold(db_session, *, label):
         db_session, storage_profile_id=PROFILE_ID,
         namespace_key=f"users/{user.id}/", object_key=lease.object_key,
         processing_job_id=job.id,
+        processing_job_generation=job._worker_claim[0],
+        processing_job_owner_token=job._worker_claim[1],
     )
     return user, lease, job, hold
 
