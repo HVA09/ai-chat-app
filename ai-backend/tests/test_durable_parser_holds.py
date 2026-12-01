@@ -12,12 +12,26 @@ from app.services.upload_leases import (
     finalize_upload_lease,
     queue_upload_lease,
 )
-from app.services.upload_processing_jobs import create_upload_processing_job
+from app.services.upload_processing_jobs import (
+    claim_upload_processing_job,
+    create_upload_processing_job,
+)
 from app.models.storage_resource_guard import DurableParserHold, StorageResourceGuard
 from app.services.durable_parser_holds import (
     ParserAdmissionBlockedError,
     acquire_durable_parser_hold,
 )
+
+
+
+def _claim_kwargs(db_session, job):
+    claim = claim_upload_processing_job(db_session, job_id=job.id)
+    assert claim is not None
+    generation, owner_token = claim
+    return {
+        "processing_job_generation": generation,
+        "processing_job_owner_token": owner_token,
+    }
 
 
 def _profile(db_session):
@@ -89,6 +103,7 @@ def test_admission_creates_namespace_and_object_guards_and_persistent_hold(db_se
         namespace_key=f"users/{user.id}/",
         object_key=lease.object_key,
         processing_job_id=job.id,
+        **_claim_kwargs(db_session, job),
     )
 
     assert hold.state == "preparing"
@@ -124,8 +139,10 @@ def test_multiple_parser_holds_can_share_one_object_guard(db_session):
         "object_key": lease.object_key,
     }
 
-    first = acquire_durable_parser_hold(db_session, processing_job_id=first_job.id, **kwargs)
-    second = acquire_durable_parser_hold(db_session, processing_job_id=second_job.id, **kwargs)
+    first = acquire_durable_parser_hold(db_session, processing_job_id=first_job.id,
+        **_claim_kwargs(db_session, first_job), **kwargs)
+    second = acquire_durable_parser_hold(db_session, processing_job_id=second_job.id,
+        **_claim_kwargs(db_session, second_job), **kwargs)
 
     assert first.id != second.id
     assert first.storage_resource_guard_id == second.storage_resource_guard_id
@@ -276,13 +293,16 @@ def test_concurrent_admissions_create_one_guard_pair_and_two_holds(db_session):
         second_job, _ = create_upload_processing_job(
             setup, lease_id=lease.id, stage="extract", stage_revision=2
         )
+        first_claim = claim_upload_processing_job(setup, job_id=first_job.id)
+        second_claim = claim_upload_processing_job(setup, job_id=second_job.id)
+        assert first_claim is not None and second_claim is not None
         setup.commit()
     finally:
         setup.close()
 
     barrier = Barrier(2)
 
-    def admit(job_id):
+    def admit(job_id, claim):
         session = factory()
         try:
             barrier.wait(timeout=5)
@@ -292,6 +312,8 @@ def test_concurrent_admissions_create_one_guard_pair_and_two_holds(db_session):
                 namespace_key=namespace_key,
                 object_key=object_key,
                 processing_job_id=job_id,
+                processing_job_generation=claim[0],
+                processing_job_owner_token=claim[1],
             )
             result = (hold.id, hold.storage_resource_guard_id)
             session.commit()
@@ -300,8 +322,8 @@ def test_concurrent_admissions_create_one_guard_pair_and_two_holds(db_session):
             session.close()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first_future = pool.submit(admit, first_job.id)
-        second_future = pool.submit(admit, second_job.id)
+        first_future = pool.submit(admit, first_job.id, first_claim)
+        second_future = pool.submit(admit, second_job.id, second_claim)
         first = first_future.result(timeout=20)
         second = second_future.result(timeout=20)
 
@@ -344,6 +366,7 @@ def test_admission_rejects_missing_or_mismatched_processing_job(db_session):
             namespace_key=f"users/{user.id}/",
             object_key=lease.object_key,
             processing_job_id="00000000-0000-0000-0000-000000000000",
+            **_claim_kwargs(db_session, job),
         )
 
     with pytest.raises(ValueError, match="does not own"):
