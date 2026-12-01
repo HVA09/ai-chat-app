@@ -1,7 +1,13 @@
 """Admission tests for durable parser holds and namespace/object locking order."""
 import pytest
+from uuid import uuid4
 
+from app.models.user import User
+from app.models.upload_lease import UploadLease
+from app.models.upload_processing_job import UploadProcessingJob
 from app.models.storage_profile import StorageProfile
+from app.services.upload_leases import create_upload_lease, queue_upload_lease
+from app.services.upload_processing_jobs import create_upload_processing_job
 from app.models.storage_resource_guard import DurableParserHold, StorageResourceGuard
 from app.services.durable_parser_holds import (
     ParserAdmissionBlockedError,
@@ -24,19 +30,41 @@ def _profile(db_session):
     db_session.flush()
 
 
+def _queued_extraction_job(db_session, *, label):
+    user = User(
+        email=f"durable-hold-{label}-{uuid4().hex}@example.test",
+        hashed_password="test-only",
+    )
+    db_session.add(user)
+    db_session.flush()
+    object_key = f"users/{user.id}/{label}.txt"
+    lease, token = create_upload_lease(
+        db_session, user_id=user.id, object_key=object_key
+    )
+    assert queue_upload_lease(
+        db_session, lease_id=lease.id, generation=1, owner_token=token
+    )
+    job, created = create_upload_processing_job(
+        db_session, lease_id=lease.id, stage="extract"
+    )
+    assert created
+    return user, lease, job
+
+
 def test_admission_creates_namespace_and_object_guards_and_persistent_hold(db_session):
     _profile(db_session)
+    user, lease, job = _queued_extraction_job(db_session, label="admission")
 
     hold = acquire_durable_parser_hold(
         db_session,
         storage_profile_id="durable-hold-admission-profile",
-        namespace_key="users/51001/",
-        object_key="users/51001/source.txt",
-        processing_job_id="job-51001",
+        namespace_key=f"users/{user.id}/",
+        object_key=lease.object_key,
+        processing_job_id=job.id,
     )
 
     assert hold.state == "preparing"
-    assert hold.processing_job_id == "job-51001"
+    assert hold.processing_job_id == job.id
     assert hold.token
     assert hold.generation == 1
 
@@ -57,14 +85,15 @@ def test_admission_creates_namespace_and_object_guards_and_persistent_hold(db_se
 
 def test_multiple_parser_holds_can_share_one_object_guard(db_session):
     _profile(db_session)
+    user, lease, job = _queued_extraction_job(db_session, label="shared")
     kwargs = {
         "storage_profile_id": "durable-hold-admission-profile",
-        "namespace_key": "users/51002/",
-        "object_key": "users/51002/shared.txt",
+        "namespace_key": f"users/{user.id}/",
+        "object_key": lease.object_key,
     }
 
-    first = acquire_durable_parser_hold(db_session, **kwargs)
-    second = acquire_durable_parser_hold(db_session, **kwargs)
+    first = acquire_durable_parser_hold(db_session, processing_job_id=job.id, **kwargs)
+    second = acquire_durable_parser_hold(db_session, processing_job_id=job.id, **kwargs)
 
     assert first.id != second.id
     assert first.storage_resource_guard_id == second.storage_resource_guard_id
@@ -90,11 +119,13 @@ def test_multiple_parser_holds_can_share_one_object_guard(db_session):
 
 def test_namespace_deleting_state_blocks_parser_admission(db_session):
     _profile(db_session)
+    user, lease, job = _queued_extraction_job(db_session, label="namespace-blocked")
+    namespace_key = f"users/{user.id}/"
     namespace = StorageResourceGuard(
         storage_profile_id="durable-hold-admission-profile",
         identity_version=1,
         scope="namespace",
-        namespace_key="users/51003/",
+        namespace_key=namespace_key,
         state="deleting",
         generation=1,
         transition_token="cleanup-transition-token",
@@ -106,18 +137,21 @@ def test_namespace_deleting_state_blocks_parser_admission(db_session):
         acquire_durable_parser_hold(
             db_session,
             storage_profile_id="durable-hold-admission-profile",
-            namespace_key="users/51003/",
-            object_key="users/51003/source.txt",
+            namespace_key=namespace_key,
+            object_key=lease.object_key,
+            processing_job_id=job.id,
         )
 
 
 def test_object_deleting_state_blocks_parser_admission(db_session):
     _profile(db_session)
+    user, lease, job = _queued_extraction_job(db_session, label="object-blocked")
+    namespace_key = f"users/{user.id}/"
     namespace = StorageResourceGuard(
         storage_profile_id="durable-hold-admission-profile",
         identity_version=1,
         scope="namespace",
-        namespace_key="users/51004/",
+        namespace_key=namespace_key,
         state="active",
         generation=0,
     )
@@ -127,8 +161,8 @@ def test_object_deleting_state_blocks_parser_admission(db_session):
         storage_profile_id="durable-hold-admission-profile",
         identity_version=1,
         scope="object",
-        namespace_key="users/51004/",
-        object_key="users/51004/source.txt",
+        namespace_key=namespace_key,
+        object_key=lease.object_key,
         state="deleting",
         generation=1,
         transition_token="object-cleanup-token",
@@ -140,8 +174,9 @@ def test_object_deleting_state_blocks_parser_admission(db_session):
         acquire_durable_parser_hold(
             db_session,
             storage_profile_id="durable-hold-admission-profile",
-            namespace_key="users/51004/",
-            object_key="users/51004/source.txt",
+            namespace_key=namespace_key,
+            object_key=lease.object_key,
+            processing_job_id=job.id,
         )
 
 
@@ -156,23 +191,45 @@ def test_concurrent_admissions_create_one_guard_pair_and_two_holds(db_session):
 
     engine = db_session.get_bind().engine
     profile_id = f"concurrent-{uuid4().hex}"
-    setup = sessionmaker(bind=engine)()
-    setup.add(
-        StorageProfile(
-            id=profile_id,
-            provider="s3",
-            bucket="concurrent-guard-test",
-            endpoint_url="https://storage.invalid",
-            region="test-region",
-            root_path=None,
-            credential_ref="test-credential-reference",
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    setup = factory()
+    try:
+        setup.add(
+            StorageProfile(
+                id=profile_id,
+                provider="s3",
+                bucket="concurrent-guard-test",
+                endpoint_url="https://storage.invalid",
+                region="test-region",
+                root_path=None,
+                credential_ref="test-credential-reference",
+            )
         )
-    )
-    setup.commit()
-    setup.close()
+        user = User(
+            email=f"durable-hold-concurrent-{uuid4().hex}@example.test",
+            hashed_password="test-only",
+        )
+        setup.add(user)
+        setup.flush()
+        object_key = f"users/{user.id}/shared.bin"
+        namespace_key = f"users/{user.id}/"
+        lease, owner_token = create_upload_lease(
+            setup, user_id=user.id, object_key=object_key
+        )
+        assert queue_upload_lease(
+            setup, lease_id=lease.id, generation=1, owner_token=owner_token
+        )
+        first_job, _ = create_upload_processing_job(
+            setup, lease_id=lease.id, stage="extract", stage_revision=1
+        )
+        second_job, _ = create_upload_processing_job(
+            setup, lease_id=lease.id, stage="extract", stage_revision=2
+        )
+        setup.commit()
+    finally:
+        setup.close()
 
     barrier = Barrier(2)
-    factory = sessionmaker(bind=engine, expire_on_commit=False)
 
     def admit(job_id):
         session = factory()
@@ -181,8 +238,8 @@ def test_concurrent_admissions_create_one_guard_pair_and_two_holds(db_session):
             hold = acquire_durable_parser_hold(
                 session,
                 storage_profile_id=profile_id,
-                namespace_key="users/concurrent/",
-                object_key="users/concurrent/shared.bin",
+                namespace_key=namespace_key,
+                object_key=object_key,
                 processing_job_id=job_id,
             )
             result = (hold.id, hold.storage_resource_guard_id)
@@ -192,8 +249,8 @@ def test_concurrent_admissions_create_one_guard_pair_and_two_holds(db_session):
             session.close()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first_future = pool.submit(admit, "concurrent-job-1")
-        second_future = pool.submit(admit, "concurrent-job-2")
+        first_future = pool.submit(admit, first_job.id)
+        second_future = pool.submit(admit, second_job.id)
         first = first_future.result(timeout=20)
         second = second_future.result(timeout=20)
 
@@ -214,5 +271,35 @@ def test_concurrent_admissions_create_one_guard_pair_and_two_holds(db_session):
             .count()
             == 2
         )
+        assert (
+            verify.query(UploadProcessingJob)
+            .filter(UploadProcessingJob.id.in_([first_job.id, second_job.id]))
+            .count()
+            == 2
+        )
     finally:
         verify.close()
+
+
+
+def test_admission_rejects_missing_or_mismatched_processing_job(db_session):
+    _profile(db_session)
+    user, lease, job = _queued_extraction_job(db_session, label="identity")
+
+    with pytest.raises(ValueError, match="does not exist"):
+        acquire_durable_parser_hold(
+            db_session,
+            storage_profile_id="durable-hold-admission-profile",
+            namespace_key=f"users/{user.id}/",
+            object_key=lease.object_key,
+            processing_job_id="00000000-0000-0000-0000-000000000000",
+        )
+
+    with pytest.raises(ValueError, match="does not own"):
+        acquire_durable_parser_hold(
+            db_session,
+            storage_profile_id="durable-hold-admission-profile",
+            namespace_key=f"users/{user.id}/",
+            object_key=f"users/{user.id}/different.txt",
+            processing_job_id=job.id,
+        )
