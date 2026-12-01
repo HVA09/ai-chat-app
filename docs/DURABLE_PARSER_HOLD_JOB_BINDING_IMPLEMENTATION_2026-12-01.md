@@ -6,7 +6,7 @@ Implementation checkpoint on `integration/upload-durable-hold-20261130`. This ch
 
 ## Changes committed
 
-Latest branch head: `02591bc2ea6cd68941419fe0b83a4dc5ae8696bc`
+Implementation code commit: `02591bc2ea6cd68941419fe0b83a4dc5ae8696bc`
 
 - `ai-backend/app/models/storage_resource_guard.py`
   - Added a nullable restrictive foreign key from `durable_parser_holds.processing_job_id` to `upload_processing_jobs.id`.
@@ -29,7 +29,7 @@ Latest branch head: `02591bc2ea6cd68941419fe0b83a4dc5ae8696bc`
 ## Verification status
 
 - The branch and PR #813 head match the latest commit above.
-- GitHub Actions were triggered for this head:
+- GitHub Actions were triggered for the implementation commit:
   - CI run: `46606147093`
   - CodeQL run: `46606147065`
   - Playwright E2E run: `46606147169`
