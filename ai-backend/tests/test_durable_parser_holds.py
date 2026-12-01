@@ -3,7 +3,6 @@ import pytest
 from uuid import uuid4
 
 from app.models.user import User
-from app.models.upload_lease import UploadLease
 from app.models.upload_processing_job import UploadProcessingJob
 from app.models.storage_profile import StorageProfile
 from app.services.upload_leases import create_upload_lease, queue_upload_lease
@@ -110,7 +109,7 @@ def test_multiple_parser_holds_can_share_one_object_guard(db_session):
         db_session.query(StorageResourceGuard)
         .filter(
             StorageResourceGuard.scope == "object",
-            StorageResourceGuard.object_key == "users/51002/shared.txt",
+            StorageResourceGuard.object_key == lease.object_key,
         )
         .count()
         == 1
