@@ -65,3 +65,13 @@ The static declaration scan found no duplicate revision IDs and no unresolved pa
 - Only after all gates pass should this branch be considered for a ready-for-review PR to main.
 
 No Alembic runtime command or database migration was run as part of this source-level integration.
+
+
+## CI validation addendum — 2026-12-01
+
+- PR #813 head `f89ae5f8ee23d7a12a64fa7c36599391aa6fea3b` was validated by workflow run `46490487391`.
+- Backend, frontend, SDK tests, preview-builder, production-compose, Playwright E2E, and CodeQL all completed successfully.
+- Backend validation included dependency audit, compileall, Alembic upgrade to head, ORM/PostgreSQL metadata consistency, downgrade to the shared ancestor `0090_durable_file_read_leases` and re-upgrade to head, and backend tests.
+- A previous attempt exposed a migration revision identifier longer than PostgreSQL's `alembic_version.version_num` limit; it was shortened to `0093_merge_upload_heads`. A subsequent CI run exposed ambiguous `alembic downgrade -1` at a two-parent merge revision; CI now explicitly downgrades to the shared ancestor and upgrades to head.
+- This CI evidence is specific to the tested commit and CI environment. It does not close route-level async-ingress, durable-hold lifecycle, process-tree containment, cleanup race, or source identity binding gates.
+- PR #813 remains Draft and is not accepted for merge. No hosted migration, deployment, worker activation, or cleanup runtime was enabled.
