@@ -45,33 +45,34 @@ Added on this isolated branch:
 
 The static declaration scan found no duplicate revision IDs and no unresolved parent references in the inspected 97-file tree. This is not an Alembic runtime validation.
 
-## Important remaining blockers — do not merge
+## Remaining blockers — do not merge
 
-1. The upload route still performs synchronous extraction; no atomic ingress transaction yet creates attachment + finalized lease + extraction job + durable parser hold + dispatch intent before parser bytes are exposed.
-2. PR #767's worker still relies on a short-lived read lease, not a durable parser hold.
-3. PR #811's hold lifecycle is incomplete: acquisition exists, but activation/recovery/verified-release APIs and authenticated containment proof are not implemented.
-4. `processing_job_id` on the durable hold remains an optional free-form string; it is not constrained to the exact persisted job, lease, attachment, profile, namespace, object identity, and generation.
-5. The parser supervisor verifies a direct child, not the full descendant process tree. Parent-death signal and multiprocessing daemon mode do not establish a durable containment boundary.
-6. The combined PR branch has not yet had CI, PostgreSQL migration-upgrade tests, or route-level race tests run on this integration head.
+1. The upload route still performs synchronous extraction; atomic asynchronous ingress has not yet committed the attachment, finalized lease, extraction job, durable hold, and dispatch intent before parser materialization.
+2. The worker is not integrated with durable parser-hold acquisition for the complete parser lifetime. Keep it inactive.
+3. Hold activation, recovery, and verified-release lifecycle APIs remain incomplete. Release must depend on trusted containment evidence, not caller-supplied strings.
+4. The hold now has a nullable foreign-key relationship to `upload_processing_jobs.id`; the service also requires an existing job, a valid processing claim (generation and owner token), extract stage, committed lease, and matching attachment/user/storage identity. This supersedes the earlier statement that `processing_job_id` is merely a free-form string. However, a complete relational binding across job, lease, attachment, profile, namespace/object identity, and fencing generation is not yet established by database constraints.
+5. Full descendant process-tree containment is not proven. Direct-child exit, parent-death signal, daemon mode, timeout, PID disappearance, or expired heartbeat are not sufficient proof.
+6. PostgreSQL concurrency/race acceptance for ingress versus object/prefix cleanup and verified-only hold release remains outstanding.
 
-## Next required gates
+## Required gates
 
-- Run the full CI suite on this integration branch and resolve failures without weakening assertions.
-- Run Alembic `heads`, `history`, and `branches` in a clean checkout of this branch.
-- Upgrade both a clean PostgreSQL database and a representative database at the current main revision.
-- Add PostgreSQL concurrency tests for ingress-vs-object/prefix cleanup, hold survival after ordinary read-lease release, cancellation/account deletion with descendants retaining file descriptors, and verified-only hold release.
-- Implement route-level atomic asynchronous ingress and bind hold identity to the exact job/lease/attachment/storage identity.
-- Prove process-tree containment using a disposable Linux cgroup-v2 or equivalent boundary; fail closed when the hosting environment cannot provide it.
-- Only after all gates pass should this branch be considered for a ready-for-review PR to main.
+- Complete the hold state machine and trusted verified-release contract.
+- Implement atomic asynchronous ingress without exposing parser bytes before durable admission is committed.
+- Bind the exact job/lease/attachment/storage identity and fencing generation; add PostgreSQL constraint and independent-session race tests.
+- Prove process-tree containment in a disposable Linux cgroup-v2 or equivalent environment; fail closed if unavailable.
+- Keep worker, broker, dispatcher, scheduler, reconciler, and cleanup runtime inactive until independently reviewed.
+- Require all CI workflows on the exact candidate HEAD and an independent review before changing the PR from Draft.
 
-No Alembic runtime command or database migration was run as part of this source-level integration.
-
+No hosted migration, deployment, worker activation, or production cleanup runtime is authorized.
 
 ## CI validation addendum — 2026-12-01
 
-- PR #813 head `f89ae5f8ee23d7a12a64fa7c36599391aa6fea3b` was validated by workflow run `46490487391`.
-- Backend, frontend, SDK tests, preview-builder, production-compose, Playwright E2E, and CodeQL all completed successfully.
-- Backend validation included dependency audit, compileall, Alembic upgrade to head, ORM/PostgreSQL metadata consistency, downgrade to the shared ancestor `0090_durable_file_read_leases` and re-upgrade to head, and backend tests.
-- A previous attempt exposed a migration revision identifier longer than PostgreSQL's `alembic_version.version_num` limit; it was shortened to `0093_merge_upload_heads`. A subsequent CI run exposed ambiguous `alembic downgrade -1` at a two-parent merge revision; CI now explicitly downgrades to the shared ancestor and upgrades to head.
-- This CI evidence is specific to the tested commit and CI environment. It does not close route-level async-ingress, durable-hold lifecycle, process-tree containment, cleanup race, or source identity binding gates.
-- PR #813 remains Draft and is not accepted for merge. No hosted migration, deployment, worker activation, or cleanup runtime was enabled.
+- Earlier CI validation at commit `f89ae5f8ee23d7a12a64fa7c36599391aa6fea3b` passed backend, frontend, SDK, preview-builder, production-compose, Playwright E2E, and CodeQL.
+- A subsequent validation on the current PR #813 HEAD `e0377508b5affe75ae0cc2a098394ec49cd708c1` completed successfully: CI run `46623089507`, Playwright E2E run `46623090984`, and CodeQL run `46623089868` all concluded `success`.
+- Backend validation on the current HEAD included dependency audit, compileall, Alembic upgrade/schema checks, migration downgrade/re-upgrade checks, and backend tests.
+- These successful workflows do not close the route-level async-ingress, durable-hold lifecycle, process-tree containment, or remaining relational-identity gates.
+- PR #813 remains Draft and is not accepted for merge.
+
+## Correction addendum — current source review
+
+The earlier blocker wording about a nullable/free-form job identifier was stale. The current source adds a nullable FK from `durable_parser_holds.processing_job_id` to `upload_processing_jobs.id`, and the service validates the persisted job claim and matching committed lease/attachment/storage identity before acquiring guards. This is a meaningful improvement, but it does not prove the complete database-enforced identity graph or the missing lifecycle/containment guarantees. This correction supersedes the outdated wording above and in earlier status notes.
