@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.models.file_attachment import FileAttachment
 from app.models.storage_resource_guard import DurableParserHold, StorageResourceGuard
 from app.models.upload_lease import UploadLease
-from app.models.upload_processing_job import UploadProcessingJob
+from app.services.upload_processing_jobs import lock_owned_upload_processing_job
 
 
 class ParserAdmissionBlockedError(RuntimeError):
@@ -98,6 +98,8 @@ def acquire_durable_parser_hold(
     namespace_key: str,
     object_key: str,
     processing_job_id: str | None = None,
+    processing_job_generation: int | None = None,
+    processing_job_owner_token: str | None = None,
 ) -> DurableParserHold:
     """Lock namespace then object, then persist a non-expiring preparing hold.
 
@@ -109,14 +111,21 @@ def acquire_durable_parser_hold(
     if not processing_job_id:
         raise ValueError("A persisted extraction processing job is required")
 
-    job_source = db.execute(
-        select(UploadProcessingJob, UploadLease)
-        .join(UploadLease, UploadLease.id == UploadProcessingJob.lease_id)
-        .where(UploadProcessingJob.id == processing_job_id)
-    ).one_or_none()
-    if job_source is None:
-        raise ValueError("Processing job does not exist")
-    processing_job, lease = job_source
+    if processing_job_generation is None or not processing_job_owner_token:
+        raise ValueError("A current processing-job claim token and generation are required")
+    processing_job = lock_owned_upload_processing_job(
+        db,
+        job_id=processing_job_id,
+        generation=processing_job_generation,
+        owner_token=processing_job_owner_token,
+    )
+    if processing_job is None:
+        raise ValueError("Processing job claim is not current or not owned by this worker")
+    # The claim verifier already locked User -> UploadLease -> UploadProcessingJob.
+    # Reuse the locked lease before taking storage-guard locks.
+    lease = db.get(UploadLease, processing_job.lease_id)
+    if lease is None:
+        raise ValueError("Processing job lease does not exist")
     if processing_job.stage != "extract":
         raise ValueError("Parser holds require an extraction processing job")
     if lease.user_id is None or lease.object_key != object_key:
