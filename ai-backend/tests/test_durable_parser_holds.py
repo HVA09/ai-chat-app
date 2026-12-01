@@ -364,7 +364,7 @@ def test_admission_rejects_missing_or_mismatched_processing_job(db_session):
     _profile(db_session)
     user, lease, job = _queued_extraction_job(db_session, label="identity")
 
-    with pytest.raises(ValueError, match="does not exist"):
+    with pytest.raises(ValueError, match="claim is not current"):
         acquire_durable_parser_hold(
             db_session,
             storage_profile_id="durable-hold-admission-profile",
