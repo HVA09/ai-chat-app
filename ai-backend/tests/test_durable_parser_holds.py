@@ -71,6 +71,7 @@ def _queued_extraction_job(db_session, *, label):
         attachment_id=attachment.id,
     )
     db_session.flush()
+    db_session.refresh(lease)
     job, created = create_upload_processing_job(
         db_session, lease_id=lease.id, stage="extract"
     )
