@@ -9,6 +9,8 @@ from app.models.file_attachment import FileAttachment
 from app.models.storage_profile import StorageProfile
 from app.models.storage_resource_guard import DurableParserHold, StorageResourceGuard
 from app.models.user import User
+from app.services.upload_leases import claim_upload_lease, create_upload_lease, finalize_upload_lease, queue_upload_lease
+from app.services.upload_processing_jobs import create_upload_processing_job
 
 
 def _storage_profile(db_session, profile_id="guard-test-profile"):
@@ -131,6 +133,24 @@ def test_hold_and_guard_survive_user_and_attachment_cascades(db_session):
     )
     db_session.add(attachment)
     db_session.flush()
+    lease, ingress_token = create_upload_lease(
+        db_session, user_id=user.id, object_key=attachment.object_key
+    )
+    assert queue_upload_lease(
+        db_session, lease_id=lease.id, generation=1, owner_token=ingress_token
+    )
+    claimed = claim_upload_lease(db_session, lease_id=lease.id, lease_seconds=300)
+    assert claimed is not None
+    lease_generation, processing_token = claimed
+    assert finalize_upload_lease(
+        db_session, lease_id=lease.id, generation=lease_generation,
+        owner_token=processing_token, attachment_id=attachment.id,
+    )
+    db_session.flush()
+    job, created = create_upload_processing_job(
+        db_session, lease_id=lease.id, stage="extract"
+    )
+    assert created
 
     namespace = _namespace_guard(db_session, profile.id, f"users/{user.id}/")
     object_guard = StorageResourceGuard(
@@ -146,7 +166,7 @@ def test_hold_and_guard_survive_user_and_attachment_cascades(db_session):
     db_session.flush()
     hold = DurableParserHold(
         storage_resource_guard_id=object_guard.id,
-        processing_job_id="job-locator-only",
+        processing_job_id=job.id,
         generation=1,
         state="unresolved",
     )
