@@ -38,10 +38,11 @@ def _make_job(client, db_session, email, stage="extract"):
 
 def test_dispatch_marks_job_queued_and_worker_can_claim(client, db_session):
     job = _make_job(client, db_session, "upload-dispatch-success@example.com")
+    job.available_at = datetime(1970, 1, 1, tzinfo=timezone.utc)
     published = []
 
     dispatched = dispatch_upload_processing_jobs(
-        db_session, publish=lambda job_id: published.append(job_id)
+        db_session, publish=lambda job_id: published.append(job_id), batch_size=1
     )
 
     assert job.id in dispatched
@@ -51,10 +52,13 @@ def test_dispatch_marks_job_queued_and_worker_can_claim(client, db_session):
     assert job.status == "queued"
 
     # A fresh queued row is not repeatedly published on every dispatcher tick.
+    next_published = []
     next_batch = dispatch_upload_processing_jobs(
-        db_session, publish=lambda job_id: pytest.fail("unexpected duplicate")
+        db_session, publish=lambda job_id: next_published.append(job_id),
+        batch_size=1,
     )
     assert job.id not in next_batch
+    assert job.id not in next_published
 
     claim = claim_upload_processing_job(db_session, job_id=job.id)
     assert claim is not None
@@ -64,13 +68,14 @@ def test_dispatch_marks_job_queued_and_worker_can_claim(client, db_session):
 
 def test_dispatch_publish_failure_leaves_job_retryable(client, db_session):
     job = _make_job(client, db_session, "upload-dispatch-failure@example.com")
+    job.available_at = datetime(1970, 1, 1, tzinfo=timezone.utc)
     db_session.commit()
 
     def fail_publish(_job_id):
         raise RuntimeError("broker unavailable")
 
     with pytest.raises(RuntimeError, match="broker unavailable"):
-        dispatch_upload_processing_jobs(db_session, publish=fail_publish)
+        dispatch_upload_processing_jobs(db_session, publish=fail_publish, batch_size=1)
 
     # A failed publish occurs before the dispatcher mutates/flushed the row.
     # Avoid rolling back the test fixture savepoint, which would discard setup data.
@@ -82,9 +87,10 @@ def test_dispatch_publish_failure_leaves_job_retryable(client, db_session):
 
 def test_dispatch_redelivers_stale_queued_message(client, db_session):
     job = _make_job(client, db_session, "upload-dispatch-redelivery@example.com")
+    job.available_at = datetime(1970, 1, 1, tzinfo=timezone.utc)
     published = []
     first_dispatch = dispatch_upload_processing_jobs(
-        db_session, publish=lambda job_id: published.append(job_id)
+        db_session, publish=lambda job_id: published.append(job_id), batch_size=1
     )
     # The outbox is global: other tests may have due rows in the shared
     # PostgreSQL test database. Assert this job was dispatched, not that it
@@ -99,6 +105,7 @@ def test_dispatch_redelivers_stale_queued_message(client, db_session):
     redelivered = dispatch_upload_processing_jobs(
         db_session, publish=lambda job_id: published.append(job_id),
         redeliver_after_seconds=60,
+        batch_size=1,
     )
     assert job.id in redelivered
     assert published.count(job.id) == 2
@@ -170,6 +177,7 @@ def test_concurrent_dispatchers_skip_rows_locked_by_another_dispatcher(db_sessio
             )
             assert created
             job_id = job.id
+            job.available_at = datetime(1970, 1, 1, tzinfo=timezone.utc)
             setup.commit()
 
         def first_dispatcher():
@@ -184,7 +192,7 @@ def test_concurrent_dispatchers_skip_rows_locked_by_another_dispatcher(db_sessio
 
                     first_results.extend(
                         dispatch_upload_processing_jobs(
-                            session, publish=blocking_publish
+                            session, publish=blocking_publish, batch_size=1
                         )
                     )
                     session.commit()
@@ -202,7 +210,7 @@ def test_concurrent_dispatchers_skip_rows_locked_by_another_dispatcher(db_sessio
         with factory() as second:
             second_published = []
             second_results = dispatch_upload_processing_jobs(
-                second, publish=lambda value: second_published.append(value)
+                second, publish=lambda value: second_published.append(value), batch_size=1
             )
             second.commit()
 
@@ -268,6 +276,8 @@ def test_partial_batch_failure_rolls_back_earlier_queued_transitions(
     first = _make_job(client, db_session, "upload-dispatch-batch-a@example.com")
     second = _make_job(client, db_session, "upload-dispatch-batch-b@example.com")
     first_id, second_id = first.id, second.id
+    first.available_at = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    second.available_at = datetime(1970, 1, 1, tzinfo=timezone.utc)
     db_session.commit()
     published = []
 
