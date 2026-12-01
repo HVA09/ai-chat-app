@@ -471,6 +471,7 @@ def test_preserve_materialized_file_releases_read_lease_but_keeps_durable_hold(
 
     from sqlalchemy.orm import sessionmaker
 
+    from app.models.file_attachment import FileAttachment
     from app.models.file_attachment_read_lease import FileAttachmentReadLease
     from app.services import file_read_leases, storage
     from app.services.durable_parser_holds import acquire_durable_parser_hold
@@ -505,9 +506,12 @@ def test_preserve_materialized_file_releases_read_lease_but_keeps_durable_hold(
 
     monkeypatch.setattr(storage, "materialize_file", materialized_source)
 
+    attachment = db_session.get(FileAttachment, lease.attachment_id)
+    assert attachment is not None
+
     with pytest.raises(PreserveMaterializedFile):
         with file_read_leases.leased_materialize_file(
-            db_session, db_session, Path("/tmp/fallback-parser-source.txt")
+            attachment, db_session, Path("/tmp/fallback-parser-source.txt")
         ):
             raise PreserveMaterializedFile(Path("/tmp/preserved-parser-source.txt"))
 
