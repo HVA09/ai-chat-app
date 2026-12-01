@@ -1,7 +1,12 @@
 """Tests for persistent cleanup fences shared with parser admission."""
 import pytest
+from uuid import uuid4
 
+from app.models.file_attachment import FileAttachment
 from app.models.storage_profile import StorageProfile
+from app.models.user import User
+from app.services.upload_leases import claim_upload_lease, create_upload_lease, finalize_upload_lease, queue_upload_lease
+from app.services.upload_processing_jobs import create_upload_processing_job
 from app.models.storage_resource_guard import StorageResourceGuard
 from app.services.durable_parser_holds import (
     ParserAdmissionBlockedError,
@@ -35,56 +40,74 @@ def _profile(db_session):
     db_session.flush()
 
 
-def _object_hold(db_session, namespace_key="users/62001/", object_key="users/62001/a.txt"):
-    return acquire_durable_parser_hold(
-        db_session,
-        storage_profile_id=PROFILE_ID,
-        namespace_key=namespace_key,
-        object_key=object_key,
-        processing_job_id="cleanup-fence-test-job",
+def _parser_source(db_session, label):
+    user = User(email=f"cleanup-parser-{label}-{uuid4().hex}@example.test", hashed_password="test-only")
+    db_session.add(user)
+    db_session.flush()
+    object_key = f"users/{user.id}/{label}.txt"
+    lease, token = create_upload_lease(db_session, user_id=user.id, object_key=object_key)
+    assert queue_upload_lease(db_session, lease_id=lease.id, generation=1, owner_token=token)
+    claimed = claim_upload_lease(db_session, lease_id=lease.id, lease_seconds=300)
+    assert claimed is not None
+    generation, processing_token = claimed
+    attachment = FileAttachment(
+        user_id=user.id, original_filename=f"{label}.txt",
+        stored_filename=f"{uuid4().hex}.txt", object_key=object_key,
+        storage_profile_id=PROFILE_ID, content_type="text/plain", size_bytes=1,
     )
+    db_session.add(attachment)
+    db_session.flush()
+    assert finalize_upload_lease(
+        db_session, lease_id=lease.id, generation=generation,
+        owner_token=processing_token, attachment_id=attachment.id,
+    )
+    db_session.flush()
+    job, created = create_upload_processing_job(db_session, lease_id=lease.id, stage="extract")
+    assert created
+    return user, lease, job
+
+
+def _object_hold(db_session, *, label):
+    user, lease, job = _parser_source(db_session, label)
+    hold = acquire_durable_parser_hold(
+        db_session, storage_profile_id=PROFILE_ID,
+        namespace_key=f"users/{user.id}/", object_key=lease.object_key,
+        processing_job_id=job.id,
+    )
+    return user, lease, job, hold
 
 
 def test_file_cleanup_is_blocked_by_preparing_parser_hold(db_session):
     _profile(db_session)
-    _object_hold(db_session)
+    user, lease, _job, _hold = _object_hold(db_session, label="blocked-file")
 
     with pytest.raises(ActiveDurableParserHoldError):
         begin_storage_cleanup(
-            db_session,
-            storage_profile_id=PROFILE_ID,
-            namespace_key="users/62001/",
-            object_key="users/62001/a.txt",
+            db_session, storage_profile_id=PROFILE_ID,
+            namespace_key=f"users/{user.id}/", object_key=lease.object_key,
             cleanup_outbox_id=62001,
         )
 
 
 def test_prefix_cleanup_is_blocked_by_unresolved_hold_on_any_object(db_session):
     _profile(db_session)
-    hold = _object_hold(
-        db_session,
-        namespace_key="users/62002/",
-        object_key="users/62002/other.txt",
-    )
+    user, _lease, _job, hold = _object_hold(db_session, label="blocked-prefix")
     hold.state = "unresolved"
     db_session.flush()
 
     with pytest.raises(ActiveDurableParserHoldError):
         begin_storage_cleanup(
-            db_session,
-            storage_profile_id=PROFILE_ID,
-            namespace_key="users/62002/",
-            cleanup_outbox_id=62002,
+            db_session, storage_profile_id=PROFILE_ID,
+            namespace_key=f"users/{user.id}/", cleanup_outbox_id=62002,
         )
 
 
 def test_object_cleanup_persists_deleting_fence_and_blocks_new_parser_holds(db_session):
     _profile(db_session)
+    user, lease, job = _parser_source(db_session, "blocked-by-fence")
     fence = begin_storage_cleanup(
-        db_session,
-        storage_profile_id=PROFILE_ID,
-        namespace_key="users/62003/",
-        object_key="users/62003/a.txt",
+        db_session, storage_profile_id=PROFILE_ID,
+        namespace_key=f"users/{user.id}/", object_key=lease.object_key,
         cleanup_outbox_id=62003,
     )
 
@@ -98,8 +121,9 @@ def test_object_cleanup_persists_deleting_fence_and_blocks_new_parser_holds(db_s
         acquire_durable_parser_hold(
             db_session,
             storage_profile_id=PROFILE_ID,
-            namespace_key="users/62003/",
-            object_key="users/62003/a.txt",
+            namespace_key=f"users/{user.id}/",
+            object_key=lease.object_key,
+            processing_job_id=job.id,
         )
 
 
