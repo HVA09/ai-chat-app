@@ -41,7 +41,7 @@ def upgrade() -> None:
         ["processing_job_id"],
     )
     op.create_foreign_key(
-        "fk_durable_parser_holds_processing_job_id_upload_processing_jobs",
+        "fk_durable_parser_holds_job_id",
         "durable_parser_holds",
         "upload_processing_jobs",
         ["processing_job_id"],
@@ -52,7 +52,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_constraint(
-        "fk_durable_parser_holds_processing_job_id_upload_processing_jobs",
+        "fk_durable_parser_holds_job_id",
         "durable_parser_holds",
         type_="foreignkey",
     )
