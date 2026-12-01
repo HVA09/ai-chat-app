@@ -3,9 +3,15 @@ import pytest
 from uuid import uuid4
 
 from app.models.user import User
+from app.models.file_attachment import FileAttachment
 from app.models.upload_processing_job import UploadProcessingJob
 from app.models.storage_profile import StorageProfile
-from app.services.upload_leases import create_upload_lease, queue_upload_lease
+from app.services.upload_leases import (
+    claim_upload_lease,
+    create_upload_lease,
+    finalize_upload_lease,
+    queue_upload_lease,
+)
 from app.services.upload_processing_jobs import create_upload_processing_job
 from app.models.storage_resource_guard import DurableParserHold, StorageResourceGuard
 from app.services.durable_parser_holds import (
@@ -43,6 +49,28 @@ def _queued_extraction_job(db_session, *, label):
     assert queue_upload_lease(
         db_session, lease_id=lease.id, generation=1, owner_token=token
     )
+    claimed = claim_upload_lease(db_session, lease_id=lease.id, lease_seconds=300)
+    assert claimed is not None
+    generation, processing_token = claimed
+    attachment = FileAttachment(
+        user_id=user.id,
+        original_filename=f"{label}.txt",
+        stored_filename=f"{uuid4().hex}.txt",
+        object_key=object_key,
+        storage_profile_id="durable-hold-admission-profile",
+        content_type="text/plain",
+        size_bytes=1,
+    )
+    db_session.add(attachment)
+    db_session.flush()
+    assert finalize_upload_lease(
+        db_session,
+        lease_id=lease.id,
+        generation=generation,
+        owner_token=processing_token,
+        attachment_id=attachment.id,
+    )
+    db_session.flush()
     job, created = create_upload_processing_job(
         db_session, lease_id=lease.id, stage="extract"
     )
@@ -304,5 +332,52 @@ def test_admission_rejects_missing_or_mismatched_processing_job(db_session):
             storage_profile_id="durable-hold-admission-profile",
             namespace_key=f"users/{user.id}/",
             object_key=f"users/{user.id}/different.txt",
+            processing_job_id=job.id,
+        )
+
+
+def test_admission_rejects_lease_without_finalized_attachment(db_session):
+    _profile(db_session)
+    user, lease, job = _queued_extraction_job(db_session, label="missing-attachment")
+    lease.attachment_id = None
+    db_session.flush()
+
+    with pytest.raises(ValueError, match="finalized attachment-backed lease"):
+        acquire_durable_parser_hold(
+            db_session,
+            storage_profile_id="durable-hold-admission-profile",
+            namespace_key=f"users/{user.id}/",
+            object_key=lease.object_key,
+            processing_job_id=job.id,
+        )
+
+
+def test_admission_rejects_attachment_storage_profile_mismatch(db_session):
+    _profile(db_session)
+    user, lease, job = _queued_extraction_job(db_session, label="profile-mismatch")
+
+    with pytest.raises(ValueError, match="attachment identity"):
+        acquire_durable_parser_hold(
+            db_session,
+            storage_profile_id="different-storage-profile",
+            namespace_key=f"users/{user.id}/",
+            object_key=lease.object_key,
+            processing_job_id=job.id,
+        )
+
+
+def test_admission_rejects_attachment_object_identity_mismatch(db_session):
+    _profile(db_session)
+    user, lease, job = _queued_extraction_job(db_session, label="attachment-object")
+    attachment = db_session.get(FileAttachment, lease.attachment_id)
+    attachment.object_key = f"users/{user.id}/other-object.txt"
+    db_session.flush()
+
+    with pytest.raises(ValueError, match="attachment identity"):
+        acquire_durable_parser_hold(
+            db_session,
+            storage_profile_id="durable-hold-admission-profile",
+            namespace_key=f"users/{user.id}/",
+            object_key=lease.object_key,
             processing_job_id=job.id,
         )
