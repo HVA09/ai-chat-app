@@ -84,15 +84,19 @@ def test_admission_creates_namespace_and_object_guards_and_persistent_hold(db_se
 
 def test_multiple_parser_holds_can_share_one_object_guard(db_session):
     _profile(db_session)
-    user, lease, job = _queued_extraction_job(db_session, label="shared")
+    user, lease, first_job = _queued_extraction_job(db_session, label="shared")
+    second_job, created = create_upload_processing_job(
+        db_session, lease_id=lease.id, stage="extract", stage_revision=2
+    )
+    assert created
     kwargs = {
         "storage_profile_id": "durable-hold-admission-profile",
         "namespace_key": f"users/{user.id}/",
         "object_key": lease.object_key,
     }
 
-    first = acquire_durable_parser_hold(db_session, processing_job_id=job.id, **kwargs)
-    second = acquire_durable_parser_hold(db_session, processing_job_id=job.id, **kwargs)
+    first = acquire_durable_parser_hold(db_session, processing_job_id=first_job.id, **kwargs)
+    second = acquire_durable_parser_hold(db_session, processing_job_id=second_job.id, **kwargs)
 
     assert first.id != second.id
     assert first.storage_resource_guard_id == second.storage_resource_guard_id
