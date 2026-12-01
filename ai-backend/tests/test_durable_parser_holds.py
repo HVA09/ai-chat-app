@@ -496,8 +496,13 @@ def test_preserve_materialized_file_releases_read_lease_but_keeps_durable_hold(
     )
     hold_id = hold.id
 
-    engine = db_session.get_bind().engine
-    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    # Reuse the fixture's externally managed connection. A new engine session
+    # cannot see rows inside db_session's outer rollback-only transaction.
+    session_factory = sessionmaker(
+        bind=db_session.connection(),
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
     monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
 
     @contextmanager
@@ -515,27 +520,24 @@ def test_preserve_materialized_file_releases_read_lease_but_keeps_durable_hold(
         ):
             raise PreserveMaterializedFile(Path("/tmp/preserved-parser-source.txt"))
 
-    verify = session_factory()
-    try:
-        # The ordinary bounded read lease is released by the context manager.
-        assert (
-            verify.query(FileAttachmentReadLease)
-            .filter(FileAttachmentReadLease.file_attachment_id == lease.attachment_id)
-            .count()
-            == 0
-        )
-        # The separate non-expiring hold survives and still fences physical cleanup.
-        persisted_hold = verify.get(DurableParserHold, hold_id)
-        assert persisted_hold is not None
-        assert persisted_hold.state == "preparing"
+    # Query through the fixture session so assertions observe the same
+    # transaction/savepoint that owns the test's setup rows.
+    assert (
+        db_session.query(FileAttachmentReadLease)
+        .filter(FileAttachmentReadLease.file_attachment_id == lease.attachment_id)
+        .count()
+        == 0
+    )
+    # The separate non-expiring hold survives and still fences physical cleanup.
+    persisted_hold = db_session.get(DurableParserHold, hold_id)
+    assert persisted_hold is not None
+    assert persisted_hold.state == "preparing"
 
-        with pytest.raises(ActiveDurableParserHoldError):
-            begin_storage_cleanup(
-                verify,
-                storage_profile_id="durable-hold-admission-profile",
-                namespace_key=f"users/{user.id}/",
-                object_key=lease.object_key,
-            )
-        verify.rollback()
-    finally:
-        verify.close()
+    with pytest.raises(ActiveDurableParserHoldError):
+        begin_storage_cleanup(
+            db_session,
+            storage_profile_id="durable-hold-admission-profile",
+            namespace_key=f"users/{user.id}/",
+            object_key=lease.object_key,
+        )
+    db_session.rollback()
