@@ -79,6 +79,7 @@ class DurableParserHold(Base):
             name="ck_durable_parser_holds_release_evidence",
         ),
         Index("ix_durable_parser_holds_guard_state", "storage_resource_guard_id", "state"),
+        Index("ix_durable_parser_holds_processing_job_id", "processing_job_id"),
         Index("ix_durable_parser_holds_state_created", "state", "created_at"),
     )
 
@@ -88,7 +89,9 @@ class DurableParserHold(Base):
     )
     token: Mapped[str] = mapped_column(String(36), nullable=False, unique=True, default=lambda: str(uuid4()))
     generation: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1, server_default="1")
-    processing_job_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    processing_job_id: Mapped[str | None] = mapped_column(
+        String(128), ForeignKey("upload_processing_jobs.id", ondelete="RESTRICT"), nullable=True
+    )
     state: Mapped[str] = mapped_column(String(24), nullable=False, default="preparing", server_default="preparing")
     host_instance_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     host_boot_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
