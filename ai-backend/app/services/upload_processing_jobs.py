@@ -75,6 +75,21 @@ def _owned_job(
     return job
 
 
+def lock_owned_upload_processing_job(
+    db: Session, *, job_id: str, generation: int, owner_token: str
+) -> UploadProcessingJob | None:
+    """Lock and verify the current worker claim using its secret token and generation.
+
+    Acquires locks in the documented User -> UploadLease -> UploadProcessingJob
+    order. The plaintext token is compared by hash and is never persisted.
+    """
+    if not job_id or generation <= 0 or not owner_token:
+        return None
+    return _owned_job(
+        db, job_id=job_id, generation=generation, owner_token=owner_token
+    )
+
+
 def create_upload_processing_job(
     db: Session, *, lease_id: str, stage: str, stage_revision: int = 1,
     max_attempts: int = 4,
