@@ -251,6 +251,25 @@ def test_concurrent_admissions_create_one_guard_pair_and_two_holds(db_session):
         assert queue_upload_lease(
             setup, lease_id=lease.id, generation=1, owner_token=owner_token
         )
+        claimed = claim_upload_lease(setup, lease_id=lease.id, lease_seconds=300)
+        assert claimed is not None
+        lease_generation, processing_token = claimed
+        attachment = FileAttachment(
+            user_id=user.id,
+            original_filename="shared.bin",
+            stored_filename=f"{uuid4().hex}.bin",
+            object_key=object_key,
+            storage_profile_id=profile_id,
+            content_type="application/octet-stream",
+            size_bytes=1,
+        )
+        setup.add(attachment)
+        setup.flush()
+        assert finalize_upload_lease(
+            setup, lease_id=lease.id, generation=lease_generation,
+            owner_token=processing_token, attachment_id=attachment.id,
+        )
+        setup.flush()
         first_job, _ = create_upload_processing_job(
             setup, lease_id=lease.id, stage="extract", stage_revision=1
         )
