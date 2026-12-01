@@ -461,3 +461,77 @@ def test_admission_rejects_attachment_object_identity_mismatch(db_session):
             processing_job_id=job.id,
         **_claim_kwargs(db_session, job),
         )
+
+def test_preserve_materialized_file_releases_read_lease_but_keeps_durable_hold(
+    db_session, monkeypatch
+):
+    """An uncertain parser stop must remain protected after the read context exits."""
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.file_attachment_read_lease import FileAttachmentReadLease
+    from app.services import file_read_leases, storage
+    from app.services.durable_parser_holds import acquire_durable_parser_hold
+    from app.services.storage import PreserveMaterializedFile
+    from app.services.storage_resource_cleanup import (
+        ActiveDurableParserHoldError,
+        begin_storage_cleanup,
+    )
+
+    _profile(db_session)
+    user, lease, job = _queued_extraction_job(
+        db_session, label="preserve-read-lease-hold"
+    )
+    claim_kwargs = _claim_kwargs(db_session, job)
+    hold = acquire_durable_parser_hold(
+        db_session,
+        storage_profile_id="durable-hold-admission-profile",
+        namespace_key=f"users/{user.id}/",
+        object_key=lease.object_key,
+        processing_job_id=job.id,
+        **claim_kwargs,
+    )
+    hold_id = hold.id
+
+    engine = db_session.get_bind().engine
+    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
+
+    @contextmanager
+    def materialized_source(*_args, **_kwargs):
+        yield Path("/tmp/preserved-parser-source.txt")
+
+    monkeypatch.setattr(storage, "materialize_file", materialized_source)
+
+    with pytest.raises(PreserveMaterializedFile):
+        with file_read_leases.leased_materialize_file(
+            db_session, db_session, Path("/tmp/fallback-parser-source.txt")
+        ):
+            raise PreserveMaterializedFile(Path("/tmp/preserved-parser-source.txt"))
+
+    verify = session_factory()
+    try:
+        # The ordinary bounded read lease is released by the context manager.
+        assert (
+            verify.query(FileAttachmentReadLease)
+            .filter(FileAttachmentReadLease.file_attachment_id == lease.attachment_id)
+            .count()
+            == 0
+        )
+        # The separate non-expiring hold survives and still fences physical cleanup.
+        persisted_hold = verify.get(DurableParserHold, hold_id)
+        assert persisted_hold is not None
+        assert persisted_hold.state == "preparing"
+
+        with pytest.raises(ActiveDurableParserHoldError):
+            begin_storage_cleanup(
+                verify,
+                storage_profile_id="durable-hold-admission-profile",
+                namespace_key=f"users/{user.id}/",
+                object_key=lease.object_key,
+            )
+        verify.rollback()
+    finally:
+        verify.close()
