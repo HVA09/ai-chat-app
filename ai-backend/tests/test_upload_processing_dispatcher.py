@@ -83,9 +83,14 @@ def test_dispatch_publish_failure_leaves_job_retryable(client, db_session):
 def test_dispatch_redelivers_stale_queued_message(client, db_session):
     job = _make_job(client, db_session, "upload-dispatch-redelivery@example.com")
     published = []
-    assert dispatch_upload_processing_jobs(
+    first_dispatch = dispatch_upload_processing_jobs(
         db_session, publish=lambda job_id: published.append(job_id)
-    ) == [job.id]
+    )
+    # The outbox is global: other tests may have due rows in the shared
+    # PostgreSQL test database. Assert this job was dispatched, not that it
+    # was the only eligible row.
+    assert job.id in first_dispatch
+    assert job.id in published
     db_session.commit()
 
     job.updated_at = datetime.now(timezone.utc) - timedelta(minutes=5)
@@ -201,8 +206,10 @@ def test_concurrent_dispatchers_skip_rows_locked_by_another_dispatcher(db_sessio
             )
             second.commit()
 
-        assert second_results == []
-        assert second_published == []
+        # SKIP LOCKED guarantees the locked target row is skipped. Other
+        # tests may have independent due rows in the shared test database.
+        assert job_id not in second_results
+        assert job_id not in second_published
         allow_publish_to_finish.set()
         thread.join(timeout=15)
         assert not thread.is_alive(), "first dispatcher hung"
