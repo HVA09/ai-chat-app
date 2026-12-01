@@ -360,6 +360,34 @@ def test_concurrent_admissions_create_one_guard_pair_and_two_holds(db_session):
 
 
 
+def test_admission_rejects_stale_generation_and_wrong_worker_token(db_session):
+    _profile(db_session)
+    user, lease, job = _queued_extraction_job(db_session, label="claim-fence")
+    claim = _claim_kwargs(db_session, job)
+    base = {
+        "storage_profile_id": "durable-hold-admission-profile",
+        "namespace_key": f"users/{user.id}/",
+        "object_key": lease.object_key,
+        "processing_job_id": job.id,
+    }
+
+    with pytest.raises(ValueError, match="claim is not current"):
+        acquire_durable_parser_hold(
+            db_session,
+            **base,
+            processing_job_generation=claim["processing_job_generation"] + 1,
+            processing_job_owner_token=claim["processing_job_owner_token"],
+        )
+
+    with pytest.raises(ValueError, match="claim is not current"):
+        acquire_durable_parser_hold(
+            db_session,
+            **base,
+            processing_job_generation=claim["processing_job_generation"],
+            processing_job_owner_token="not-the-worker-token",
+        )
+
+
 def test_admission_rejects_missing_or_mismatched_processing_job(db_session):
     _profile(db_session)
     user, lease, job = _queued_extraction_job(db_session, label="identity")
