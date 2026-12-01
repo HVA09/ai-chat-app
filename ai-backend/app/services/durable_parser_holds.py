@@ -13,6 +13,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.models.storage_resource_guard import DurableParserHold, StorageResourceGuard
+from app.models.upload_lease import UploadLease
+from app.models.upload_processing_job import UploadProcessingJob
 
 
 class ParserAdmissionBlockedError(RuntimeError):
@@ -103,6 +105,24 @@ def acquire_durable_parser_hold(
     """
     if not object_key:
         raise ValueError("Object identity is required")
+    if not processing_job_id:
+        raise ValueError("A persisted extraction processing job is required")
+
+    job_source = db.execute(
+        select(UploadProcessingJob, UploadLease)
+        .join(UploadLease, UploadLease.id == UploadProcessingJob.lease_id)
+        .where(UploadProcessingJob.id == processing_job_id)
+    ).one_or_none()
+    if job_source is None:
+        raise ValueError("Processing job does not exist")
+    processing_job, lease = job_source
+    if processing_job.stage != "extract":
+        raise ValueError("Parser holds require an extraction processing job")
+    if lease.user_id is None or lease.object_key != object_key:
+        raise ValueError("Processing job does not own the requested source object")
+    expected_namespace = f"users/{lease.user_id}/"
+    if namespace_key != expected_namespace or not object_key.startswith(expected_namespace):
+        raise ValueError("Processing job does not own the requested source namespace")
 
     # Every parser admission and cleanup path must preserve this lock order.
     namespace_guard = _lock_or_create_guard(
