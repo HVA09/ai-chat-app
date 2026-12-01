@@ -12,6 +12,7 @@ from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from app.models.file_attachment import FileAttachment
 from app.models.storage_resource_guard import DurableParserHold, StorageResourceGuard
 from app.models.upload_lease import UploadLease
 from app.models.upload_processing_job import UploadProcessingJob
@@ -120,6 +121,17 @@ def acquire_durable_parser_hold(
         raise ValueError("Parser holds require an extraction processing job")
     if lease.user_id is None or lease.object_key != object_key:
         raise ValueError("Processing job does not own the requested source object")
+    if lease.status != "committed" or lease.attachment_id is None:
+        raise ValueError("Parser holds require a finalized attachment-backed lease")
+    attachment = db.get(FileAttachment, lease.attachment_id)
+    if attachment is None:
+        raise ValueError("Finalized upload attachment does not exist")
+    if (
+        attachment.user_id != lease.user_id
+        or attachment.object_key != object_key
+        or attachment.storage_profile_id != storage_profile_id
+    ):
+        raise ValueError("Finalized attachment identity does not match the parser source")
     expected_namespace = f"users/{lease.user_id}/"
     if namespace_key != expected_namespace or not object_key.startswith(expected_namespace):
         raise ValueError("Processing job does not own the requested source namespace")
