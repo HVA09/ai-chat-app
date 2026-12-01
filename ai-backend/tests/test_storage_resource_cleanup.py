@@ -129,6 +129,8 @@ def test_object_cleanup_persists_deleting_fence_and_blocks_new_parser_holds(db_s
             namespace_key=f"users/{user.id}/",
             object_key=lease.object_key,
             processing_job_id=job.id,
+            processing_job_generation=job._worker_claim[0],
+            processing_job_owner_token=job._worker_claim[1],
         )
 
 
