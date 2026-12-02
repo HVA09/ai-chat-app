@@ -2441,7 +2441,17 @@ def test_requested_file_attachment_enforces_project_scope(client, db_session):
         size_bytes=4,
         extracted_text="workspace text",
     )
-    db_session.add_all([file_a, workspace_file])
+    pending_file = FileAttachment(
+        user_id=user.id,
+        workspace_id=workspace.id,
+        original_filename="pending.txt",
+        stored_filename="pending.txt",
+        content_type="text/plain",
+        size_bytes=7,
+        extracted_text="must not be linked",
+        deletion_status="deletion_pending",
+    )
+    db_session.add_all([file_a, workspace_file, pending_file])
     db_session.flush()
 
     conversation_a = Conversation(
@@ -2474,6 +2484,16 @@ def test_requested_file_attachment_enforces_project_scope(client, db_session):
             ConversationFileLink.conversation_id == conversation.id,
             ConversationFileLink.file_id == file_a.id,
         ).count() == 0
+
+    with pytest.raises(HTTPException) as pending_error:
+        chat_router_module._attach_requested_files(
+            [pending_file.id], conversation_a, user, db_session
+        )
+    assert pending_error.value.status_code == 404
+    assert db_session.query(ConversationFileLink).filter(
+        ConversationFileLink.conversation_id == conversation_a.id,
+        ConversationFileLink.file_id == pending_file.id,
+    ).count() == 0
 
     chat_router_module._attach_requested_files(
         [file_a.id, workspace_file.id], conversation_a, user, db_session
