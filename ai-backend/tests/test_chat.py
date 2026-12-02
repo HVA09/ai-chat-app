@@ -2381,6 +2381,80 @@ def test_vision_neutralizes_prompt_delimiters_before_provider_call(
     assert "［END USER MEMORY］" in prompt
 
 
+def test_vision_discards_provider_result_if_image_enters_deletion_pending(
+    client, db_session, monkeypatch, tmp_path
+):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        chat_router_module,
+        "get_ai_reply",
+        AsyncMock(return_value=AIReply(text="start")),
+    )
+    token = _register_and_login(client, "vision-delete-race@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    created = client.post(
+        "/chat",
+        json={"message": "start"},
+        headers=headers,
+    )
+    assert created.status_code == 200
+    conversation_id = created.json()["conversation_id"]
+
+    image_path = tmp_path / "race.png"
+    image_path.write_bytes(b"fake-image")
+    attachment = SimpleNamespace(
+        object_key="fake-object-key",
+        content_type="image/png",
+        original_filename="race.png",
+    )
+    lookup_state = {"available": True, "calls": 0}
+
+    def get_attached_image(*_args, **_kwargs):
+        lookup_state["calls"] += 1
+        if not lookup_state["available"]:
+            raise HTTPException(
+                status_code=404,
+                detail="الصورة غير موجودة أو غير مرفقة بهذه المحادثة",
+            )
+        return attachment, image_path
+
+    monkeypatch.setattr(
+        chat_router_module, "_get_attached_image", get_attached_image
+    )
+    monkeypatch.setattr(
+        chat_router_module,
+        "leased_materialize_file",
+        lambda *_args, **_kwargs: nullcontext(image_path),
+    )
+
+    async def provider_finishes_after_deletion(*_args, **_kwargs):
+        lookup_state["available"] = False
+        return AIReply(text="must not be persisted")
+
+    vision_reply = AsyncMock(side_effect=provider_finishes_after_deletion)
+    monkeypatch.setattr(chat_router_module, "get_ai_vision_reply", vision_reply)
+
+    response = client.post(
+        "/chat/vision",
+        json={
+            "conversation_id": conversation_id,
+            "file_id": 123,
+            "message": "Describe this image",
+        },
+        headers=headers,
+    )
+
+    assert response.status_code == 404
+    assert lookup_state["calls"] == 2
+    vision_reply.assert_awaited_once()
+    assert db_session.query(Message).filter(
+        Message.conversation_id == conversation_id,
+        Message.content == "must not be persisted",
+    ).count() == 0
+
+
 def test_requested_file_attachment_enforces_project_scope(client, db_session):
     from fastapi import HTTPException
 
