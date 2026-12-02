@@ -4,7 +4,7 @@ import asyncio
 import threading
 import time
 
-from app.services.tools import registry
+from app.services.tools import code_execution, registry
 
 
 def test_python_tool_does_not_block_the_event_loop(monkeypatch):
@@ -15,7 +15,28 @@ def test_python_tool_does_not_block_the_event_loop(monkeypatch):
         time.sleep(0.05)
         return "heartbeat-ran" if heartbeat_ran.is_set() else "event-loop-blocked"
 
-    monkeypatch.setattr(registry, "execute_python_code", slow_execution)
+    monkeypatch.setattr(code_execution, "_prepare_python_execution", lambda _code: "worker")
+    
+    async def fake_create_subprocess_exec(*_args, **_kwargs):
+        class FakeProcess:
+            returncode = 0
+
+            async def communicate(self):
+                await asyncio.sleep(0.05)
+                output = (
+                    "heartbeat-ran"
+                    if heartbeat_ran.is_set()
+                    else "event-loop-blocked"
+                )
+                return output.encode("utf-8"), b""
+
+        return FakeProcess()
+
+    monkeypatch.setattr(
+        code_execution.asyncio,
+        "create_subprocess_exec",
+        fake_create_subprocess_exec,
+    )
 
     async def scenario():
         async def heartbeat():
