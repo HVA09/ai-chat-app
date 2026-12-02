@@ -467,6 +467,9 @@ def _attach_requested_files(
     by_id = {file.id: file for file in files}
 
     def is_forbidden(file: FileAttachment) -> bool:
+        # A pending deletion must not acquire new conversation links.
+        if file.deletion_status != "available":
+            return True
         if file.workspace_id is None:
             return file.user_id != current_user.id
         if file.workspace_id != conversation.workspace_id:
@@ -1036,6 +1039,7 @@ def _get_attached_data_attachment(
         .filter(
             ConversationFileLink.conversation_id == conversation.id,
             FileAttachment.user_id == current_user.id,
+            FileAttachment.deletion_status == "available",
         )
         .order_by(ConversationFileLink.created_at.asc())
         .all()
@@ -1147,6 +1151,7 @@ def _get_attached_image(
             ConversationFileLink.conversation_id == conversation_id,
             ConversationFileLink.file_id == file_id,
             FileAttachment.user_id == current_user.id,
+            FileAttachment.deletion_status == "available",
         )
         .first()
     )
