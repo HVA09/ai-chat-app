@@ -15,6 +15,7 @@ from app.database import SessionLocal, commit_and_release_connection
 from app.models.file_attachment import FileAttachment
 from app.models.file_attachment_read_lease import FileAttachmentReadLease
 from app.models.user import User
+from app.services.durable_parser_holds import _lock_or_create_guard
 
 
 class FileUnavailableError(RuntimeError):
@@ -56,6 +57,33 @@ def acquire_file_read_lease(file_id: int, db: Session, lease_seconds: int = 900)
     )
     if attachment is None or attachment.deletion_status != "available":
         raise FileUnavailableError("File is unavailable for reading")
+
+    # Files with a persisted storage identity participate in the durable
+    # namespace/object fence. Legacy rows without an identity remain readable,
+    # but cannot be destructively cleaned up by a guessed active profile.
+    if attachment.storage_profile_id:
+        namespace_key = f"users/{attachment.user_id}/"
+        object_key = attachment.object_key or (
+            f"users/{attachment.user_id}/{attachment.stored_filename}"
+        )
+        namespace_guard = _lock_or_create_guard(
+            db,
+            storage_profile_id=attachment.storage_profile_id,
+            namespace_key=namespace_key,
+            scope="namespace",
+        )
+        if namespace_guard.state != "active":
+            raise FileUnavailableError("File namespace is unavailable for reading")
+        object_guard = _lock_or_create_guard(
+            db,
+            storage_profile_id=attachment.storage_profile_id,
+            namespace_key=namespace_key,
+            scope="object",
+            object_key=object_key,
+        )
+        if object_guard.state != "active":
+            raise FileUnavailableError("File object is unavailable for reading")
+
     db.add(
         FileAttachmentReadLease(
             id=lease_id,
