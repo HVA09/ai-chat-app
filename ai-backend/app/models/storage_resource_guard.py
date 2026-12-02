@@ -78,6 +78,12 @@ class DurableParserHold(Base):
             "AND release_verified_at IS NULL)",
             name="ck_durable_parser_holds_release_evidence",
         ),
+        # Fail closed until a trusted verifier-issued, hold-bound proof contract
+        # exists. Caller-supplied labels/timestamps are not process-containment proof.
+        CheckConstraint(
+            "state <> 'released_verified'",
+            name="ck_durable_parser_holds_release_disabled_until_verifier",
+        ),
         Index("ix_durable_parser_holds_guard_state", "storage_resource_guard_id", "state"),
         Index("ix_durable_parser_holds_processing_job_id", "processing_job_id"),
         Index("ix_durable_parser_holds_state_created", "state", "created_at"),
