@@ -1,6 +1,6 @@
 """Disable parser-hold release until trusted containment proof exists.
 
-Revision ID: 0095_disable_unverified_parser_hold_release
+Revision ID: 0095_hold_release_guard
 Revises: 0094_durable_parser_hold_job_fk
 """
 from typing import Sequence, Union
@@ -9,7 +9,7 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision: str = "0095_disable_unverified_parser_hold_release"
+revision: str = "0095_hold_release_guard"
 down_revision: Union[str, None] = "0094_durable_parser_hold_job_fk"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
