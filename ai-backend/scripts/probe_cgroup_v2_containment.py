@@ -178,20 +178,29 @@ def run(timeout: float = 5.0) -> dict[str, object]:
             ),
         }
     finally:
-        if helper is not None and helper.poll() is None:
-            # Best-effort cleanup is confined to the uniquely created probe group.
+        if helper is not None:
+            # Clean up descendants even if the helper itself exited unexpectedly.
             try:
-                (child_group / "cgroup.kill").write_text("1\n")
-                _wait_empty(child_group / "cgroup.events", timeout)
-                helper.wait(timeout=timeout)
-            except (OSError, subprocess.TimeoutExpired):
+                events = child_group / "cgroup.events"
+                if child_group.exists() and _populated(events) != "0":
+                    (child_group / "cgroup.kill").write_text("1\\n")
+                    _wait_empty(events, timeout)
+            except (OSError, ProbeError):
                 # The helper has a dedicated process group; kill the entire
                 # probe group if cgroup.kill unexpectedly cannot be used.
                 try:
                     os.killpg(helper.pid, signal.SIGKILL)
-                    helper.wait(timeout=timeout)
-                except (OSError, subprocess.TimeoutExpired):
+                except OSError:
                     pass
+            if helper.poll() is None:
+                try:
+                    helper.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(helper.pid, signal.SIGKILL)
+                        helper.wait(timeout=timeout)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
         if child_group.exists():
             try:
                 if _populated(child_group / "cgroup.events") == "0":
