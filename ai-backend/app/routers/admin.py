@@ -616,7 +616,23 @@ def delete_user(
     # Persist storage cleanup with the account deletion; the outbox survives
     # the user cascade and workers can retry after transient storage failures.
     try:
-        enqueue_user_storage_cleanup(db, user.id)
+        # Snapshot every persisted backend identity before the user cascade.
+        # Legacy rows with unknown identities receive a fail-closed intent.
+        profile_rows = (
+            db.query(FileAttachment.storage_profile_id)
+            .filter(FileAttachment.user_id == user.id)
+            .distinct()
+            .all()
+        )
+        profile_ids = sorted({row[0] for row in profile_rows if row[0]})
+        has_unknown_profile = any(not row[0] for row in profile_rows)
+        for profile_id in profile_ids:
+            enqueue_user_storage_cleanup(
+                db, user.id, storage_profile_id=profile_id
+            )
+        if has_unknown_profile or not profile_ids:
+            enqueue_user_storage_cleanup(db, user.id, storage_profile_id=None)
+
         log_event(
             db,
             "admin_user_deleted",
