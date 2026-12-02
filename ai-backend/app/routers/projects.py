@@ -449,6 +449,19 @@ def add_project_member(
     membership = _get_membership(project.workspace_id, current_user, db)
     _can_manage(project, membership, db)
 
+    # Serialize grant creation with workspace-member removal. Re-read both
+    # the project and actor membership after acquiring the shared lock.
+    lock_workspaces_for_update(db, [project.workspace_id])
+    db.expire_all()
+    project = db.get(WorkspaceProject, project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="المشروع غير موجود",
+        )
+    membership = _get_membership(project.workspace_id, current_user, db)
+    _can_manage(project, membership, db)
+
     target_membership = (
         db.query(WorkspaceMember)
         .filter(
