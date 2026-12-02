@@ -139,11 +139,15 @@ def run(timeout: float = 5.0) -> dict[str, object]:
             stderr=subprocess.DEVNULL,
             text=True,
             close_fds=True,
+            start_new_session=True,
         )
         (child_group / "cgroup.procs").write_text(f"{helper.pid}\n")
         assert helper.stdin is not None and helper.stdout is not None
         helper.stdin.write("go\n")
         helper.stdin.flush()
+        ready, _, _ = select.select([helper.stdout], [], [], timeout)
+        if not ready:
+            raise ProbeError("descendant_start_timed_out")
         line = helper.stdout.readline().strip()
         if not line.isdigit():
             raise ProbeError("descendant_start_failed")
@@ -182,7 +186,13 @@ def run(timeout: float = 5.0) -> dict[str, object]:
                 _wait_empty(child_group / "cgroup.events", timeout)
                 helper.wait(timeout=timeout)
             except (OSError, subprocess.TimeoutExpired):
-                pass
+                # The helper has a dedicated process group; kill the entire
+                # probe group if cgroup.kill unexpectedly cannot be used.
+                try:
+                    os.killpg(helper.pid, signal.SIGKILL)
+                    helper.wait(timeout=timeout)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
         if child_group.exists():
             try:
                 if _populated(child_group / "cgroup.events") == "0":
