@@ -28,6 +28,7 @@ from app.schemas.workspaces import (
 from app.schemas.workspace_usage import WorkspaceUsageMemberOut, WorkspaceUsageOut
 from app.models.audit_log import AuditLog
 from app.services.project_file_retention import lock_user_for_update
+from app.services.workspace_rbac import has_workspace_permission
 
 router = APIRouter(prefix="/workspaces", tags=["Workspaces"])
 
@@ -143,10 +144,10 @@ def rename_workspace(
     db: Session = Depends(get_db),
 ):
     membership = _get_membership(workspace_id, current_user, db)
-    if membership.role not in {WorkspaceRole.owner, WorkspaceRole.admin}:
+    if not has_workspace_permission(db, membership, "workspace.settings"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="هذه العملية تتطلب صلاحية مدير مساحة العمل",
+            detail="تحتاج إلى صلاحية workspace.settings",
         )
 
     workspace = membership.workspace
@@ -185,10 +186,10 @@ def update_workspace_default_model(
     db: Session = Depends(get_db),
 ):
     membership = _get_membership(workspace_id, current_user, db)
-    if membership.role not in {WorkspaceRole.owner, WorkspaceRole.admin}:
+    if not has_workspace_permission(db, membership, "workspace.settings"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="هذه العملية تتطلب صلاحية مدير مساحة العمل",
+            detail="تحتاج إلى صلاحية workspace.settings",
         )
 
     if payload.model is not None and payload.model not in settings.AI_ALLOWED_MODELS:
@@ -220,10 +221,10 @@ def update_workspace_daily_limit(
     db: Session = Depends(get_db),
 ):
     membership = _get_membership(workspace_id, current_user, db)
-    if membership.role not in {WorkspaceRole.owner, WorkspaceRole.admin}:
+    if not has_workspace_permission(db, membership, "workspace.settings"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="هذه العملية تتطلب صلاحية مدير مساحة العمل",
+            detail="تحتاج إلى صلاحية workspace.settings",
         )
 
     workspace = membership.workspace
@@ -249,10 +250,10 @@ def update_workspace_monthly_budget(
     db: Session = Depends(get_db),
 ):
     membership = _get_membership(workspace_id, current_user, db)
-    if membership.role not in {WorkspaceRole.owner, WorkspaceRole.admin}:
+    if not has_workspace_permission(db, membership, "workspace.settings"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="هذه العملية تتطلب صلاحية مدير مساحة العمل",
+            detail="تحتاج إلى صلاحية workspace.settings",
         )
 
     workspace = membership.workspace
@@ -290,10 +291,10 @@ def get_workspace_usage(
     db: Session = Depends(get_db),
 ):
     membership = _get_membership(workspace_id, current_user, db)
-    if membership.role not in {WorkspaceRole.owner, WorkspaceRole.admin}:
+    if not has_workspace_permission(db, membership, "billing.manage"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="هذه العملية تتطلب صلاحية مدير مساحة العمل",
+            detail="تحتاج إلى صلاحية billing.manage",
         )
 
     workspace = membership.workspace
@@ -425,10 +426,10 @@ def export_workspace_usage_csv(
     db: Session = Depends(get_db),
 ):
     membership = _get_membership(workspace_id, current_user, db)
-    if membership.role not in {WorkspaceRole.owner, WorkspaceRole.admin}:
+    if not has_workspace_permission(db, membership, "billing.manage"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="هذه العملية تتطلب صلاحية مدير مساحة العمل",
+            detail="تحتاج إلى صلاحية billing.manage",
         )
 
     window_hours = max(1, min(window_hours, 168))
