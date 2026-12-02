@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from pathlib import Path
 
+from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -39,7 +40,10 @@ def _reload_available_attachment(db: Session, file_id: int) -> FileAttachment:
         .first()
     )
     if attachment is None or attachment.deletion_status != "available":
-        raise FileUnavailableError("File is no longer available for indexing")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="File is no longer available for indexing",
+        )
     return attachment
 
 
@@ -61,8 +65,9 @@ async def index_image_file(
         with leased_materialize_file(file, db, fallback_path) as path:
             raw = path.read_bytes()
     except (FileNotFoundError, FileUnavailableError) as exc:
-        raise FileUnavailableError(
-            "ملف الصورة غير موجود أو غير متاح في التخزين"
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="ملف الصورة غير موجود أو غير متاح في التخزين",
         ) from exc
 
     image_data_url = (
