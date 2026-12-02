@@ -183,7 +183,7 @@ def run(timeout: float = 5.0) -> dict[str, object]:
             try:
                 events = child_group / "cgroup.events"
                 if child_group.exists() and _populated(events) != "0":
-                    (child_group / "cgroup.kill").write_text("1\\n")
+                    (child_group / "cgroup.kill").write_text("1\n")
                     _wait_empty(events, timeout)
             except (OSError, ProbeError):
                 # The helper has a dedicated process group; kill the entire
