@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import base64
 import math
 import os
 import platform
+import resource
 import signal
 import statistics
 import subprocess
@@ -18,9 +20,9 @@ import sys
 import textwrap
 
 MAX_CODE_LENGTH = 8_000
+MAX_AST_NODES = 2_500
+MAX_AST_DEPTH = 50
 MAX_OUTPUT_CHARS = 12_000
-MAX_AST_NODES = 2_048
-MAX_AST_DEPTH = 64
 MAX_EXECUTION_SECONDS = 2.0
 MAX_MEMORY_BYTES = 256 * 1024 * 1024
 MAX_FILE_BYTES = 1 * 1024 * 1024
@@ -179,16 +181,21 @@ def extract_code_request(message: str) -> str | None:
 
 
 def _validate_tree(tree: ast.AST) -> None:
-    # Bound parent-process AST work before the child-process resource limits apply.
-    pending = [(tree, 1)]
+    """Validate the AST with explicit node-count and depth budgets.
+
+    This runs in the API process before any child is created. It must be
+    iterative: a recursive walk would itself be vulnerable to deeply nested
+    user input before the child resource limits can apply.
+    """
+    stack: list[tuple[ast.AST, int]] = [(tree, 1)]
     visited = 0
-    while pending:
-        node, depth = pending.pop()
+    while stack:
+        node, depth = stack.pop()
         visited += 1
         if visited > MAX_AST_NODES:
-            raise CodeExecutionError("تجاوز الكود الحد المسموح لتعقيد البنية البرمجية.")
+            raise CodeExecutionError("الكود تجاوز الحد الآمن لعدد العقد البرمجية.")
         if depth > MAX_AST_DEPTH:
-            raise CodeExecutionError("تجاوز الكود الحد المسموح لتداخل البنية البرمجية.")
+            raise CodeExecutionError("الكود تجاوز الحد الآمن لعمق العقد البرمجية.")
 
         node_type = type(node)
         if node_type in _BLOCKED_NODE_NAMES or node_type.__name__ in _BLOCKED_NODE_NAMES:
@@ -217,44 +224,13 @@ def _validate_tree(tree: ast.AST) -> None:
             if isinstance(node.value, (bytes, bytearray)):
                 raise CodeExecutionError("البيانات الثنائية غير مسموحة.")
 
-        pending.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, depth + 1))
 
 
 def _build_worker_script(code_b64: str) -> str:
     return textwrap.dedent(
         f"""
-        import sys
-
-        # Apply limits from the fresh child process before running untrusted code.
-        # Avoid subprocess preexec_fn in the threaded API process: it can deadlock
-        # when forked from a multi-threaded application.
-        if sys.platform.startswith("linux"):
-            import resource
-
-            resource.setrlimit(
-                resource.RLIMIT_CPU,
-                ({int(MAX_EXECUTION_SECONDS) + 2}, {int(MAX_EXECUTION_SECONDS) + 3}),
-            )
-            resource.setrlimit(
-                resource.RLIMIT_AS,
-                ({MAX_MEMORY_BYTES}, {MAX_MEMORY_BYTES}),
-            )
-            resource.setrlimit(
-                resource.RLIMIT_FSIZE,
-                ({MAX_FILE_BYTES}, {MAX_FILE_BYTES}),
-            )
-            resource.setrlimit(
-                resource.RLIMIT_NOFILE,
-                ({MAX_OPEN_FILES}, {MAX_OPEN_FILES}),
-            )
-            if hasattr(resource, "RLIMIT_NPROC"):
-                try:
-                    resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
-                except (OSError, ValueError):
-                    pass
-            if hasattr(resource, "RLIMIT_CORE"):
-                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-
         import base64
         import contextlib
         import io
@@ -328,8 +304,29 @@ def _build_worker_script(code_b64: str) -> str:
     )
 
 
-def execute_python_code(code: str) -> str:
-    """ينفذ كودًا محدودًا في عملية منفصلة ويعيد stdout/الأخطاء الآمنة."""
+def _limit_resources() -> None:
+    if platform.system() != "Linux":
+        return
+    # اجعل مهلة subprocess هي الحاجز الأول؛ حد CPU أعلى قليلًا يمنع الإنهاء
+    # بإشارة CPU قبل أن نعيد خطأ مهلة واضحًا للمستخدم.
+    resource.setrlimit(
+        resource.RLIMIT_CPU,
+        (int(MAX_EXECUTION_SECONDS) + 2, int(MAX_EXECUTION_SECONDS) + 3),
+    )
+    resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_FILE_BYTES, MAX_FILE_BYTES))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (MAX_OPEN_FILES, MAX_OPEN_FILES))
+    if hasattr(resource, "RLIMIT_NPROC"):
+        try:
+            resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
+        except (OSError, ValueError):
+            pass
+    if hasattr(resource, "RLIMIT_CORE"):
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+def _prepare_python_execution(code: str) -> str:
+    """Normalize and preflight user code, returning the child worker script."""
     code = code.strip()
     if not code:
         raise CodeExecutionError(
@@ -340,49 +337,110 @@ def execute_python_code(code: str) -> str:
 
     try:
         tree = ast.parse(code, mode="exec")
-    except SyntaxError as exc:
-        raise CodeExecutionError(f"خطأ نحوي في الكود: {exc.msg}.") from exc
-    except RecursionError as exc:
-        raise CodeExecutionError("تجاوز الكود الحد الآمن لتعقيد التحليل.") from exc
-
-    _validate_tree(tree)
+        _validate_tree(tree)
+    except CodeExecutionError:
+        raise
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+        # Parser/preflight failures are bounded and must not leak internal
+        # parser paths or arbitrary exception text to callers.
+        raise CodeExecutionError("تعذر تحليل الكود بأمان.") from exc
 
     code_b64 = base64.b64encode(code.encode("utf-8")).decode("ascii")
-    worker = _build_worker_script(code_b64)
+    return _build_worker_script(code_b64)
 
-    try:
-        process = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-S", "-c", worker],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            cwd=os.getenv("TMPDIR", "/tmp"),
-            env={"PYTHONIOENCODING": "utf-8"},
-            start_new_session=True,
-        )
+
+def _worker_command(worker: str) -> list[str]:
+    return [sys.executable, "-I", "-B", "-S", "-c", worker]
+
+
+def _worker_kwargs() -> dict:
+    return {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "cwd": os.getenv("TMPDIR", "/tmp"),
+        "env": {"PYTHONIOENCODING": "utf-8"},
+        "start_new_session": True,
+        "preexec_fn": _limit_resources if platform.system() == "Linux" else None,
+    }
+
+
+def _kill_worker(process: subprocess.Popen | asyncio.subprocess.Process) -> None:
+    if platform.system() == "Linux":
         try:
-            stdout, _ = process.communicate(timeout=MAX_EXECUTION_SECONDS)
-        except subprocess.TimeoutExpired as exc:
-            if platform.system() == "Linux":
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            else:
-                process.kill()
-            stdout, _ = process.communicate()
-            raise CodeExecutionError(
-                f"توقف التنفيذ بعد {MAX_EXECUTION_SECONDS:.0f} ثوانٍ بسبب تجاوز المهلة."
-            ) from exc
-    except OSError as exc:
-        raise CodeExecutionError("تعذر تشغيل المفسّر الآمن حاليًا.") from exc
+            os.killpg(process.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+    process.kill()
 
-    result_returncode = process.returncode
+
+def _format_worker_output(returncode: int | None, stdout: bytes) -> str:
     output = stdout.decode("utf-8", errors="replace").strip()
     if len(output) > MAX_OUTPUT_CHARS:
         output = output[:MAX_OUTPUT_CHARS] + "\n… تم اقتطاع الناتج."
-
-    if result_returncode != 0 and not output:
+    if returncode not in (0, None) and not output:
         raise CodeExecutionError("فشل تشغيل المفسّر الآمن.")
-
     return output or "اكتمل التنفيذ بدون ناتج."
+
+
+def execute_python_code(code: str) -> str:
+    """ينفذ كودًا محدودًا في عملية منفصلة ويعيد stdout/الأخطاء الآمنة."""
+    worker = _prepare_python_execution(code)
+
+    try:
+        process = subprocess.Popen(
+            _worker_command(worker),
+            **_worker_kwargs(),
+        )
+    except OSError as exc:
+        raise CodeExecutionError("تعذر تشغيل المفسّر الآمن حاليًا.") from exc
+
+    try:
+        stdout, _ = process.communicate(timeout=MAX_EXECUTION_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        _kill_worker(process)
+        process.communicate()
+        raise CodeExecutionError(
+            f"توقف التنفيذ بعد {MAX_EXECUTION_SECONDS:.0f} ثوانٍ بسبب تجاوز المهلة."
+        ) from exc
+
+    return _format_worker_output(process.returncode, stdout)
+
+
+async def execute_python_code_async(code: str) -> str:
+    """Async subprocess supervision that never blocks the event loop.
+
+    Cancellation and timeout both terminate the whole process group before
+    the coroutine returns. This is the execution path used by async tool
+    handlers; no `communicate()` call runs on the event-loop thread.
+    """
+    worker = _prepare_python_execution(code)
+
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *_worker_command(worker),
+            **_worker_kwargs(),
+        )
+    except OSError as exc:
+        raise CodeExecutionError("تعذر تشغيل المفسّر الآمن حاليًا.") from exc
+
+    try:
+        stdout, _ = await asyncio.wait_for(
+            process.communicate(),
+            timeout=MAX_EXECUTION_SECONDS,
+        )
+    except asyncio.TimeoutError as exc:
+        _kill_worker(process)
+        await process.wait()
+        raise CodeExecutionError(
+            f"توقف التنفيذ بعد {MAX_EXECUTION_SECONDS:.0f} ثوانٍ بسبب تجاوز المهلة."
+        ) from exc
+    except asyncio.CancelledError:
+        _kill_worker(process)
+        await process.wait()
+        raise
+
+    return _format_worker_output(process.returncode, stdout)
