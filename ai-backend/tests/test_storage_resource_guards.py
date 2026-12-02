@@ -1,4 +1,5 @@
 """Database invariants for durable parser holds and hierarchical storage guards."""
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import delete
@@ -111,9 +112,7 @@ def test_caller_supplied_release_label_cannot_release_parser_hold(db_session):
                 generation=1,
                 state="released_verified",
                 release_evidence_code="cgroup_empty_verified",
-                release_verified_at=__import__("datetime").datetime.now(
-                    __import__("datetime").timezone.utc
-                ),
+                release_verified_at=datetime.now(timezone.utc),
             ))
             db_session.flush()
 
