@@ -9,7 +9,7 @@ os.environ.setdefault("AI_API_KEY", "test-key-not-real")
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base, get_db
@@ -63,17 +63,16 @@ def setup_test_db():
 def db_session():
     connection = engine.connect()
     outer_transaction = connection.begin()
-    session = TestingSessionLocal(bind=connection)
-    session.begin_nested()
-
-    @event.listens_for(session, "after_transaction_end")
-    def _restart_savepoint(sess, transaction):
-        if transaction.nested and not transaction._parent.nested:
-            sess.begin_nested()
+    # Use SQLAlchemy 2.x's explicit external-transaction integration. Each
+    # Session transaction is isolated in a SAVEPOINT, while commit()/rollback()
+    # inside application code cannot commit or discard the test's outer tx.
+    session = TestingSessionLocal(
+        bind=connection,
+        join_transaction_mode="create_savepoint",
+    )
 
     yield session
 
-    event.remove(session, "after_transaction_end", _restart_savepoint)
     session.close()
     if outer_transaction.is_active:
         outer_transaction.rollback()
