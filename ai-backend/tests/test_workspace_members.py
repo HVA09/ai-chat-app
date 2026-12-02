@@ -249,3 +249,116 @@ def test_enterprise_rbac_custom_role_controls_member_operations(client, monkeypa
         headers=member_headers,
     )
     assert cannot_remove.status_code == 403
+
+
+
+def test_removed_workspace_member_project_grants_do_not_return_after_reinvite(
+    client, db_session, monkeypatch
+):
+    from app.models.project_member import ProjectMember, ProjectMemberRole
+    from app.models.user import User
+
+    token_value = {"value": "D" * 40}
+    monkeypatch.setattr(
+        "app.routers.workspace_members.send_workspace_invitation_email",
+        lambda **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "app.routers.workspace_members.secrets.token_urlsafe",
+        lambda n: token_value["value"],
+    )
+
+    owner_token = _register_and_login(client, "project-grant-revoke-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    workspace = client.post(
+        "/workspaces",
+        json={"name": "Project Grant Revocation"},
+        headers=owner_headers,
+    ).json()
+
+    member_token = _register_and_login(client, "project-grant-revoke-member@example.com")
+    member_headers = {"Authorization": f"Bearer {member_token}"}
+    member = db_session.query(User).filter_by(
+        email="project-grant-revoke-member@example.com"
+    ).one()
+
+    first_invite = client.post(
+        f"/workspaces/{workspace['id']}/invitations",
+        json={"email": "project-grant-revoke-member@example.com", "role": "member"},
+        headers=owner_headers,
+    )
+    assert first_invite.status_code == 201
+    accepted = client.post(
+        "/workspace-invitations/accept",
+        json={"token": token_value["value"]},
+        headers=member_headers,
+    )
+    assert accepted.status_code == 200
+
+    project = client.post(
+        "/projects",
+        json={"workspace_id": workspace["id"], "name": "Restricted Project"},
+        headers=owner_headers,
+    )
+    assert project.status_code == 201
+    project_id = project.json()["id"]
+    grant = client.post(
+        f"/projects/{project_id}/members",
+        json={"user_id": member.id, "role": "editor"},
+        headers=owner_headers,
+    )
+    assert grant.status_code == 201
+
+    members = client.get(
+        f"/workspaces/{workspace['id']}/members",
+        headers=owner_headers,
+    )
+    member_row = next(
+        item for item in members.json()
+        if item["email"] == "project-grant-revoke-member@example.com"
+    )
+    removed = client.delete(
+        f"/workspaces/{workspace['id']}/members/{member_row['id']}",
+        headers=owner_headers,
+    )
+    assert removed.status_code == 204
+    assert db_session.query(ProjectMember).filter_by(
+        project_id=project_id,
+        user_id=member.id,
+    ).count() == 0
+
+    # Simulate a legacy grant left behind by the pre-fix removal behavior.
+    db_session.add(
+        ProjectMember(
+            project_id=project_id,
+            user_id=member.id,
+            role=ProjectMemberRole.viewer,
+        )
+    )
+    db_session.commit()
+
+    token_value["value"] = "E" * 40
+    second_invite = client.post(
+        f"/workspaces/{workspace['id']}/invitations",
+        json={"email": "project-grant-revoke-member@example.com", "role": "member"},
+        headers=owner_headers,
+    )
+    assert second_invite.status_code == 201
+    reaccepted = client.post(
+        "/workspace-invitations/accept",
+        json={"token": token_value["value"]},
+        headers=member_headers,
+    )
+    assert reaccepted.status_code == 200
+
+    assert db_session.query(ProjectMember).filter_by(
+        project_id=project_id,
+        user_id=member.id,
+    ).count() == 0
+    visible_projects = client.get(
+        "/projects",
+        params={"workspace_id": workspace["id"]},
+        headers=member_headers,
+    )
+    assert visible_projects.status_code == 200
+    assert visible_projects.json() == []
