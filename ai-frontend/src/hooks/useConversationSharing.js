@@ -12,9 +12,9 @@ export default function useConversationSharing({
   const handleShareConversation = useCallback(async () => {
     if (!conversationId) return;
     try {
-      const disclose = window.confirm(t("sharing.disclosureConfirm"));
-      if (!disclose) return;
-
+      // Creating a link publishes message text and any citation excerpts that
+      // are already present in the transcript. Ask for explicit consent first.
+      if (!window.confirm(t("sharing.disclosureConfirm"))) return;
       const protect = window.confirm(t("sharing.protectConfirm"));
       let password = null;
 
