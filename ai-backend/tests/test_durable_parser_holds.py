@@ -541,3 +541,164 @@ def test_preserve_materialized_file_releases_read_lease_but_keeps_durable_hold(
             object_key=lease.object_key,
         )
     db_session.rollback()
+
+def test_concurrent_parser_admission_and_cleanup_are_mutually_exclusive(db_session):
+    """Independent PostgreSQL sessions must serialize admission against cleanup."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from uuid import uuid4
+
+    from sqlalchemy.orm import sessionmaker
+
+    from app.services.storage_resource_cleanup import (
+        ActiveDurableParserHoldError,
+        begin_storage_cleanup,
+    )
+
+    engine = db_session.get_bind().engine
+    profile_id = f"admission-cleanup-race-{uuid4().hex}"
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    setup = factory()
+    try:
+        setup.add(
+            StorageProfile(
+                id=profile_id,
+                provider="s3",
+                bucket="admission-cleanup-race",
+                endpoint_url="https://storage.invalid",
+                region="test-region",
+                root_path=None,
+                credential_ref="test-credential-reference",
+            )
+        )
+        user = User(
+            email=f"admission-cleanup-race-{uuid4().hex}@example.test",
+            hashed_password="test-only",
+        )
+        setup.add(user)
+        setup.flush()
+
+        object_key = f"users/{user.id}/race.bin"
+        namespace_key = f"users/{user.id}/"
+        lease, upload_token = create_upload_lease(
+            setup, user_id=user.id, object_key=object_key
+        )
+        assert queue_upload_lease(
+            setup, lease_id=lease.id, generation=1, owner_token=upload_token
+        )
+        upload_claim = claim_upload_lease(
+            setup, lease_id=lease.id, lease_seconds=300
+        )
+        assert upload_claim is not None
+        upload_generation, upload_owner_token = upload_claim
+
+        attachment = FileAttachment(
+            user_id=user.id,
+            original_filename="race.bin",
+            stored_filename=f"{uuid4().hex}.bin",
+            object_key=object_key,
+            storage_profile_id=profile_id,
+            content_type="application/octet-stream",
+            size_bytes=1,
+        )
+        setup.add(attachment)
+        setup.flush()
+        assert finalize_upload_lease(
+            setup,
+            lease_id=lease.id,
+            generation=upload_generation,
+            owner_token=upload_owner_token,
+            attachment_id=attachment.id,
+        )
+        job, created = create_upload_processing_job(
+            setup, lease_id=lease.id, stage="extract", stage_revision=1
+        )
+        assert created
+        job_claim = claim_upload_processing_job(setup, job_id=job.id)
+        assert job_claim is not None
+        setup.commit()
+    finally:
+        setup.close()
+
+    barrier = Barrier(2)
+
+    def admit_parser():
+        session = factory()
+        try:
+            barrier.wait(timeout=5)
+            hold = acquire_durable_parser_hold(
+                session,
+                storage_profile_id=profile_id,
+                namespace_key=namespace_key,
+                object_key=object_key,
+                processing_job_id=job.id,
+                processing_job_generation=job_claim[0],
+                processing_job_owner_token=job_claim[1],
+            )
+            session.commit()
+            return ("admitted", hold.id)
+        except ParserAdmissionBlockedError:
+            session.rollback()
+            return ("blocked", None)
+        finally:
+            session.close()
+
+    def start_cleanup():
+        session = factory()
+        try:
+            barrier.wait(timeout=5)
+            fence = begin_storage_cleanup(
+                session,
+                storage_profile_id=profile_id,
+                namespace_key=namespace_key,
+                object_key=object_key,
+            )
+            session.commit()
+            return ("cleanup_fenced", fence.guard_id)
+        except ActiveDurableParserHoldError:
+            session.rollback()
+            return ("blocked", None)
+        finally:
+            session.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        admission_future = pool.submit(admit_parser)
+        cleanup_future = pool.submit(start_cleanup)
+        admission_result = admission_future.result(timeout=20)
+        cleanup_result = cleanup_future.result(timeout=20)
+
+    # Exactly one operation may cross the namespace/object lock boundary.
+    assert {admission_result[0], cleanup_result[0]} in (
+        {"admitted", "blocked"},
+        {"cleanup_fenced", "blocked"},
+    )
+    assert admission_result[0] != cleanup_result[0]
+
+    verify = factory()
+    try:
+        if admission_result[0] == "admitted":
+            persisted_hold = verify.get(DurableParserHold, admission_result[1])
+            assert persisted_hold is not None
+            assert persisted_hold.state == "preparing"
+            object_guard = verify.query(StorageResourceGuard).filter_by(
+                storage_profile_id=profile_id,
+                scope="object",
+                object_key=object_key,
+            ).one()
+            assert object_guard.state == "active"
+        else:
+            object_guard = verify.query(StorageResourceGuard).filter_by(
+                storage_profile_id=profile_id,
+                scope="object",
+                object_key=object_key,
+            ).one()
+            assert object_guard.state == "deleting"
+            assert (
+                verify.query(DurableParserHold)
+                .filter_by(storage_resource_guard_id=object_guard.id)
+                .count()
+                == 0
+            )
+    finally:
+        verify.close()
+
