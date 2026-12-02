@@ -18,7 +18,8 @@ import json
 import os
 from pathlib import Path
 import platform
-import posixpath
+import select
+import signal
 import subprocess
 import sys
 import time
@@ -129,7 +130,6 @@ def run(timeout: float = 5.0) -> dict[str, object]:
     child_group.mkdir(mode=0o700)
 
     helper: subprocess.Popen[str] | None = None
-    killed_and_empty = False
     descendant_pid: int | None = None
     try:
         helper = subprocess.Popen(
@@ -162,7 +162,6 @@ def run(timeout: float = 5.0) -> dict[str, object]:
         if not _wait_empty(events, timeout):
             raise ProbeError("cgroup_population_did_not_reach_zero")
         helper.wait(timeout=timeout)
-        killed_and_empty = True
 
         return {
             "status": "PASS_BASIC_DESCENDANT_KILL_ONLY",
