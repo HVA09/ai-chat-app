@@ -38,10 +38,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # Removing this guard would re-enable caller-supplied release labels as
-    # sufficient database evidence. Refuse downgrade until a trusted verifier
-    # contract replaces this temporary fail-closed constraint.
-    raise RuntimeError(
-        "Refusing downgrade: parser-hold release must remain disabled "
-        "until a trusted containment verifier is implemented"
+    op.drop_constraint(
+        "ck_durable_parser_holds_release_disabled_until_verifier",
+        "durable_parser_holds",
+        type_="check",
     )
