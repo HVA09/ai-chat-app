@@ -1181,46 +1181,144 @@ def _perform_storage_cleanup(
     operation: str, user_id, object_key, fallback_path,
     storage_profile_id: str | None = None,
     file_attachment_id: int | None = None,
+    cleanup_outbox_id: int | None = None,
 ) -> None:
     from app.services.storage import delete_file, delete_user_objects
 
     if operation == "delete_user_prefix":
         if user_id is None or int(user_id) < 1:
             raise RuntimeError("Invalid user id in storage cleanup outbox")
-        from app.services.file_read_leases import (
-            ActiveFileReadLeaseError,
-            has_active_user_read_leases,
-        )
-        if has_active_user_read_leases(int(user_id)):
-            raise ActiveFileReadLeaseError(
-                "User-prefix cleanup deferred while an active reader lease exists"
+        if not storage_profile_id:
+            raise RuntimeError(
+                "Refusing prefix cleanup because the storage profile identity is unknown"
             )
-        delete_user_objects(int(user_id))
-        user_dir = (Path(settings.UPLOAD_DIR).resolve() / str(int(user_id))).resolve()
-        root = Path(settings.UPLOAD_DIR).resolve()
-        if not user_dir.is_relative_to(root):
-            raise RuntimeError("User cleanup path escaped UPLOAD_DIR")
-        if user_dir.exists():
-            shutil.rmtree(user_dir)
+        if cleanup_outbox_id is None:
+            raise RuntimeError("Refusing prefix cleanup without a durable outbox identity")
+        from app.services.storage_profiles import active_storage_profile_identity
+        active_profile_id, _identity = active_storage_profile_identity()
+        if active_profile_id != storage_profile_id:
+            raise RuntimeError(
+                "Refusing prefix cleanup because the active storage configuration "
+                "does not match the persisted storage profile"
+            )
+
+        fence_db = SessionLocal()
+        try:
+            from app.services.storage_resource_cleanup import begin_storage_cleanup
+            fence = begin_storage_cleanup(
+                fence_db,
+                storage_profile_id=storage_profile_id,
+                namespace_key=f"users/{int(user_id)}/",
+                cleanup_outbox_id=cleanup_outbox_id,
+            )
+            fence_db.commit()
+        except Exception:
+            fence_db.rollback()
+            raise
+        finally:
+            fence_db.close()
+
+        if not fence.already_deleted:
+            from app.services.file_read_leases import (
+                ActiveFileReadLeaseError,
+                has_active_user_read_leases,
+            )
+            if has_active_user_read_leases(int(user_id)):
+                raise ActiveFileReadLeaseError(
+                    "User-prefix cleanup deferred while an active reader lease exists"
+                )
+            delete_user_objects(int(user_id))
+            user_dir = (Path(settings.UPLOAD_DIR).resolve() / str(int(user_id))).resolve()
+            root = Path(settings.UPLOAD_DIR).resolve()
+            if not user_dir.is_relative_to(root):
+                raise RuntimeError("User cleanup path escaped UPLOAD_DIR")
+            if user_dir.exists():
+                shutil.rmtree(user_dir)
+
+            complete_db = SessionLocal()
+            try:
+                from app.services.storage_resource_cleanup import mark_storage_cleanup_complete
+                mark_storage_cleanup_complete(complete_db, fence)
+                complete_db.commit()
+            except Exception:
+                complete_db.rollback()
+                raise
+            finally:
+                complete_db.close()
         return
 
     if operation == "delete_file":
-        if file_attachment_id is not None:
-            from app.services.file_read_leases import has_active_file_read_leases, ActiveFileReadLeaseError
-            if has_active_file_read_leases(file_attachment_id):
-                raise ActiveFileReadLeaseError("File cleanup deferred while an active reader lease exists")
         if not object_key or not fallback_path:
             raise RuntimeError("Incomplete file cleanup outbox payload")
-        if storage_profile_id is not None:
-            from app.services.storage_profiles import active_storage_profile_identity
+        if not storage_profile_id:
+            raise RuntimeError(
+                "Refusing destructive cleanup because the storage profile identity is unknown"
+            )
+        if cleanup_outbox_id is None:
+            raise RuntimeError("Refusing destructive cleanup without a durable outbox identity")
 
-            active_profile_id, _identity = active_storage_profile_identity()
-            if active_profile_id != storage_profile_id:
-                raise RuntimeError(
-                    "Refusing cleanup because the active storage configuration "
-                    "does not match the attachment's persisted storage profile"
+        from app.services.storage_profiles import active_storage_profile_identity
+        active_profile_id, _identity = active_storage_profile_identity()
+        if active_profile_id != storage_profile_id:
+            raise RuntimeError(
+                "Refusing cleanup because the active storage configuration "
+                "does not match the attachment's persisted storage profile"
+            )
+
+        # Persist the fence before checking readers or performing physical I/O.
+        # A retry of this same outbox row reuses the fence; a different cleanup
+        # cannot take over an in-progress object deletion.
+        fence_db = SessionLocal()
+        try:
+            from app.services.storage_resource_cleanup import begin_storage_cleanup
+            object_parts = object_key.split("/")
+            if (
+                len(object_parts) != 3
+                or object_parts[0] != "users"
+                or not object_parts[1].isdigit()
+                or not object_parts[2]
+                or object_parts[2] in {".", ".."}
+            ):
+                raise RuntimeError("Refusing cleanup for an unrecognized user object key")
+            namespace_key = f"users/{int(object_parts[1])}/"
+            fence = begin_storage_cleanup(
+                fence_db,
+                storage_profile_id=storage_profile_id,
+                namespace_key=namespace_key,
+                object_key=object_key,
+                cleanup_outbox_id=cleanup_outbox_id,
+            )
+            fence_db.commit()
+        except Exception:
+            fence_db.rollback()
+            raise
+        finally:
+            fence_db.close()
+
+        if not fence.already_deleted:
+            if file_attachment_id is not None:
+                from app.services.file_read_leases import (
+                    ActiveFileReadLeaseError,
+                    has_active_file_read_leases,
                 )
-        delete_file(object_key, _storage_cleanup_fallback_path(fallback_path))
+                if has_active_file_read_leases(file_attachment_id):
+                    # Leave the persistent guard deleting. New readers are now
+                    # fenced out; retry only after existing leases have ended.
+                    raise ActiveFileReadLeaseError(
+                        "File cleanup deferred while an active reader lease exists"
+                    )
+            delete_file(object_key, _storage_cleanup_fallback_path(fallback_path))
+
+            complete_db = SessionLocal()
+            try:
+                from app.services.storage_resource_cleanup import mark_storage_cleanup_complete
+                mark_storage_cleanup_complete(complete_db, fence)
+                complete_db.commit()
+            except Exception:
+                complete_db.rollback()
+                raise
+            finally:
+                complete_db.close()
         return
 
     raise RuntimeError(f"Unsupported storage cleanup operation: {operation}")
@@ -1289,7 +1387,7 @@ def _run_storage_cleanup_outbox_batch(batch_size: int = 50) -> int:
         try:
             _perform_storage_cleanup(
                 operation, user_id, object_key, fallback_path, storage_profile_id,
-                file_attachment_id,
+                file_attachment_id, row_id,
             )
         except Exception as exc:
             retry_db = SessionLocal()
@@ -1300,8 +1398,20 @@ def _run_storage_cleanup_outbox_batch(batch_size: int = 50) -> int:
                     "last_error": str(exc)[:1000],
                 }
                 from app.services.file_read_leases import ActiveFileReadLeaseError
-                if isinstance(exc, ActiveFileReadLeaseError):
-                    # A live reader is a deferral, not a failed cleanup attempt.
+                from app.services.storage_resource_cleanup import (
+                    ActiveDurableParserHoldError,
+                    ResourceCleanupInProgressError,
+                )
+                if isinstance(
+                    exc,
+                    (
+                        ActiveFileReadLeaseError,
+                        ActiveDurableParserHoldError,
+                        ResourceCleanupInProgressError,
+                    ),
+                ):
+                    # Live readers, parser holds, and competing cleanup fences
+                    # are deferrals, not failed attempts; preserve retry budget.
                     values["status"] = "pending"
                     values["attempt_count"] = max(0, attempt_count - 1)
                     values["available_at"] = datetime.now(timezone.utc) + timedelta(seconds=30)
