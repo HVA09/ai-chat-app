@@ -232,3 +232,97 @@ def test_custom_workspace_settings_permission_controls_limits_and_budget(client,
         )
         assert allowed.status_code == 200
         assert allowed.json()[field] == expected
+
+
+def test_legacy_admin_without_custom_role_keeps_settings_and_billing_access(client, db_session):
+    owner_token = _register_and_login(client, "legacy-admin-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    workspace = client.post(
+        "/workspaces", json={"name": "Legacy Admin RBAC"}, headers=owner_headers
+    ).json()
+
+    admin_token = _register_and_login(client, "legacy-admin-member@example.com")
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    admin = db_session.query(User).filter_by(
+        email="legacy-admin-member@example.com"
+    ).one()
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+
+    db_session.add(
+        WorkspaceMember(
+            workspace_id=workspace["id"],
+            user_id=admin.id,
+            role=WorkspaceRole.admin,
+        )
+    )
+    db_session.commit()
+
+    settings_allowed = client.patch(
+        f"/workspaces/{workspace['id']}/model",
+        json={"model": None},
+        headers=admin_headers,
+    )
+    billing_allowed = client.get(
+        f"/workspaces/{workspace['id']}/usage",
+        headers=admin_headers,
+    )
+
+    assert settings_allowed.status_code == 200
+    assert billing_allowed.status_code == 200
+
+
+def test_custom_role_restricts_legacy_admin_settings_and_billing_permissions(client, db_session):
+    owner_token = _register_and_login(client, "restricted-admin-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    workspace = client.post(
+        "/workspaces", json={"name": "Restricted Admin RBAC"}, headers=owner_headers
+    ).json()
+
+    admin_token = _register_and_login(client, "restricted-admin-member@example.com")
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    admin = db_session.query(User).filter_by(
+        email="restricted-admin-member@example.com"
+    ).one()
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+
+    db_session.add(
+        WorkspaceMember(
+            workspace_id=workspace["id"],
+            user_id=admin.id,
+            role=WorkspaceRole.admin,
+        )
+    )
+    db_session.commit()
+
+    role = client.post(
+        f"/workspaces/{workspace['id']}/rbac/roles",
+        json={"name": "Restricted Admin", "permissions": ["members.read"]},
+        headers=owner_headers,
+    )
+    assert role.status_code == 201
+
+    members = client.get(
+        f"/workspaces/{workspace['id']}/members", headers=owner_headers
+    ).json()
+    target = next(
+        item for item in members if item["email"] == "restricted-admin-member@example.com"
+    )
+    assigned = client.patch(
+        f"/workspaces/{workspace['id']}/members/{target['id']}/rbac-role",
+        json={"rbac_role_id": role.json()["id"]},
+        headers=owner_headers,
+    )
+    assert assigned.status_code == 200
+
+    settings_denied = client.patch(
+        f"/workspaces/{workspace['id']}/model",
+        json={"model": None},
+        headers=admin_headers,
+    )
+    billing_denied = client.get(
+        f"/workspaces/{workspace['id']}/usage",
+        headers=admin_headers,
+    )
+
+    assert settings_denied.status_code == 403
+    assert billing_denied.status_code == 403
