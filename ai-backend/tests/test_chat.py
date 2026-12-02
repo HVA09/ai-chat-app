@@ -2444,9 +2444,9 @@ def test_requested_file_attachment_enforces_project_scope(client, db_session):
     pending_file = FileAttachment(
         user_id=user.id,
         workspace_id=workspace.id,
-        original_filename="pending.txt",
-        stored_filename="pending.txt",
-        content_type="text/plain",
+        original_filename="pending.png",
+        stored_filename="pending.png",
+        content_type="image/png",
         size_bytes=7,
         extracted_text="must not be linked",
         deletion_status="deletion_pending",
@@ -2494,6 +2494,21 @@ def test_requested_file_attachment_enforces_project_scope(client, db_session):
         ConversationFileLink.conversation_id == conversation_a.id,
         ConversationFileLink.file_id == pending_file.id,
     ).count() == 0
+
+    # Legacy links must also fail the post-provider vision recheck once deletion
+    # has been marked pending.
+    db_session.add(
+        ConversationFileLink(
+            conversation_id=conversation_a.id,
+            file_id=pending_file.id,
+        )
+    )
+    db_session.commit()
+    with pytest.raises(HTTPException) as pending_image_error:
+        chat_router_module._get_attached_image(
+            conversation_a.id, pending_file.id, user, db_session
+        )
+    assert pending_image_error.value.status_code == 404
 
     chat_router_module._attach_requested_files(
         [file_a.id, workspace_file.id], conversation_a, user, db_session
