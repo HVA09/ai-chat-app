@@ -10,6 +10,8 @@ from app.audit import log_event
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.models.user import User
+from app.models.project import WorkspaceProject
+from app.models.project_member import ProjectMember
 from app.models.workspace import Workspace, WorkspaceMember, WorkspaceRole
 from app.models.workspace_invitation import WorkspaceInvitation
 from app.notifications import notify
@@ -59,6 +61,21 @@ def _require_manager(
 
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _revoke_workspace_project_memberships(
+    db: Session,
+    workspace_id: int,
+    user_id: int,
+) -> None:
+    """Remove project grants tied to a workspace membership lifecycle."""
+    project_ids = db.query(WorkspaceProject.id).filter(
+        WorkspaceProject.workspace_id == workspace_id
+    )
+    db.query(ProjectMember).filter(
+        ProjectMember.user_id == user_id,
+        ProjectMember.project_id.in_(project_ids),
+    ).delete(synchronize_session=False)
 
 
 @router.get("/workspaces/{workspace_id}/members", response_model=list[WorkspaceMemberOut])
@@ -273,6 +290,7 @@ def remove_workspace_member(
     if target.role == WorkspaceRole.owner:
         raise HTTPException(status_code=403, detail="لا يمكن إزالة مالك مساحة العمل")
     target_user_id = target.user_id
+    _revoke_workspace_project_memberships(db, workspace_id, target_user_id)
     db.delete(target)
     db.commit()
     removed_user = db.get(User, target_user_id)
@@ -311,6 +329,8 @@ def accept_workspace_invitation(
     ).first():
         raise HTTPException(status_code=409, detail="أنت عضو بالفعل في مساحة العمل")
 
+    # Do not reactivate project grants left by a previous workspace membership.
+    _revoke_workspace_project_memberships(db, invitation.workspace_id, current_user.id)
     db.add(
         WorkspaceMember(
             workspace_id=invitation.workspace_id,
