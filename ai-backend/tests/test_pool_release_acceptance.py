@@ -388,7 +388,9 @@ def _async_value(value):
 def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
     monkeypatch, tmp_path
 ):
-    """The image description must be committed/released before synchronous embeddings."""
+    """The image description is prepared without holding a DB connection."""
+    from app.models.file_attachment import extracted_text_fingerprint
+
     database_url = _local_ci_database_url()
     pool_engine = create_engine(
         database_url,
@@ -410,7 +412,7 @@ def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
     try:
         scenario = _create_scenario(PoolSession)
         image_path = tmp_path / f"{scenario['file_id']}.png"
-        image_path.write_bytes(b"\x89PNG\r\n")
+        image_path.write_bytes(b"\\x89PNG\\r\\n")
 
         monkeypatch.setattr(
             storage,
@@ -429,17 +431,23 @@ def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
 
         monkeypatch.setattr(image_rag, "get_ai_vision_reply", fake_vision)
 
-        def blocked_index_file_chunks(db, file):
-            assert file.extracted_text == (
+        def blocked_prepare_file_index(indexed_text):
+            assert indexed_text == (
                 "[IMAGE DESCRIPTION] A test-only image description."
             )
-            assert db.expire_on_commit is True
             embedding_started.set()
             if not resume_embedding.wait(timeout=5):
                 raise TimeoutError("test did not resume the mocked embeddings operation")
-            return 1
+            return rag.PreparedFileIndex(
+                text_fingerprint=extracted_text_fingerprint(indexed_text),
+                chunks=(indexed_text,),
+                embeddings=((0.0,) * 768,),
+                provider="test",
+                model="test",
+                embedding_fingerprint="test",
+            )
 
-        monkeypatch.setattr(image_rag, "index_file_chunks", blocked_index_file_chunks)
+        monkeypatch.setattr(image_rag, "prepare_file_index", blocked_prepare_file_index)
 
         def run_image_indexing():
             db = PoolSession()
@@ -447,19 +455,20 @@ def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
                 attachment = db.get(FileAttachment, scenario["file_id"])
                 assert attachment is not None
                 assert db.expire_on_commit is True
-                return asyncio.run(
+                result = asyncio.run(
                     image_rag.index_image_file(
                         attachment,
                         db,
                         "pool-acceptance-model",
                     )
                 )
+                # The HTTP route commits only after its final access recheck.
+                db.commit()
+                return result
             finally:
                 db.close()
 
-        with ThreadPoolExecutor(
-            max_workers=1
-        ) as executor:
+        with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(run_image_indexing)
             try:
                 assert embedding_started.wait(timeout=5)
@@ -488,6 +497,9 @@ def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
             assert attachment.extracted_text == (
                 "[IMAGE DESCRIPTION] A test-only image description."
             )
+            assert verify.query(FileChunk).filter(
+                FileChunk.file_id == scenario["file_id"]
+            ).count() == 1
         finally:
             verify.close()
     finally:
@@ -495,4 +507,3 @@ def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
         if scenario is not None:
             _delete_scenario(PoolSession, scenario)
         pool_engine.dispose()
-
