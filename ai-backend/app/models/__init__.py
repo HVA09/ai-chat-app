@@ -30,6 +30,7 @@ from app.models.agent_workflow_step import AgentWorkflowStep
 from app.models.file_attachment import FileAttachment
 from app.models.upload_cleanup_intent import UploadCleanupIntent
 from app.models.upload_lease import UploadLease
+from app.models.upload_processing_job import UploadProcessingJob
 from app.models.file_chunk import FileChunk
 from app.models.conversation_file_link import ConversationFileLink
 from app.models.audit_log import AuditLog
@@ -42,6 +43,7 @@ from app.models.webhook_delivery import WebhookDelivery
 from app.models.storage_cleanup_outbox import StorageCleanupOutbox
 from app.models.storage_profile import StorageProfile
 from app.models.file_attachment_read_lease import FileAttachmentReadLease
+from app.models.storage_resource_guard import StorageResourceGuard, DurableParserHold
 
 __all__ = [
     "User",
@@ -83,6 +85,7 @@ __all__ = [
     "FileAttachment",
     "UploadCleanupIntent",
     "UploadLease",
+    "UploadProcessingJob",
     "FileChunk",
     "ConversationFileLink",
     "AuditLog",
@@ -96,6 +99,8 @@ __all__ = [
     "StorageCleanupOutbox",
     "StorageProfile",
     "FileAttachmentReadLease",
+    "StorageResourceGuard",
+    "DurableParserHold",
     "WorkspaceRBACRole",
     "WorkspaceRBACPermission",
 ]
