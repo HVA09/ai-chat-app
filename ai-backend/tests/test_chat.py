@@ -2385,6 +2385,7 @@ def test_vision_discards_provider_result_if_image_enters_deletion_pending(
     client, db_session, monkeypatch, tmp_path
 ):
     from contextlib import nullcontext
+    from fastapi import HTTPException
     from types import SimpleNamespace
 
     monkeypatch.setattr(
