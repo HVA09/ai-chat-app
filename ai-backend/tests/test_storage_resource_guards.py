@@ -1,5 +1,4 @@
 """Database invariants for durable parser holds and hierarchical storage guards."""
-from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import delete
@@ -88,7 +87,7 @@ def test_released_parser_hold_requires_verifiable_evidence(db_session):
             db_session.flush()
 
 
-def test_verified_release_requires_both_evidence_fields(db_session):
+def test_caller_supplied_release_label_cannot_release_parser_hold(db_session):
     _storage_profile(db_session)
     namespace = _namespace_guard(db_session, "guard-test-profile")
     object_guard = StorageResourceGuard(
@@ -102,16 +101,21 @@ def test_verified_release_requires_both_evidence_fields(db_session):
     )
     db_session.add(object_guard)
     db_session.flush()
-    hold = DurableParserHold(
-        storage_resource_guard_id=object_guard.id,
-        generation=1,
-        state="released_verified",
-        release_evidence_code="cgroup_empty_verified",
-        release_verified_at=datetime.now(timezone.utc),
-    )
-    db_session.add(hold)
-    db_session.flush()
-    assert hold.release_verified_at is not None
+
+    # Even populated evidence fields are untrusted caller input. Until a
+    # verifier-issued proof API exists, the database rejects every release.
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.add(DurableParserHold(
+                storage_resource_guard_id=object_guard.id,
+                generation=1,
+                state="released_verified",
+                release_evidence_code="cgroup_empty_verified",
+                release_verified_at=__import__("datetime").datetime.now(
+                    __import__("datetime").timezone.utc
+                ),
+            ))
+            db_session.flush()
 
 
 def test_hold_and_guard_survive_user_and_attachment_cascades(db_session):
