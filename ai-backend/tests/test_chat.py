@@ -2584,6 +2584,12 @@ def test_requested_file_attachment_enforces_project_scope(client, db_session):
             conversation_a.id, pending_file.id, user, db_session
         )
     assert pending_image_error.value.status_code == 404
+    # Keep the legacy-link regression isolated from the final attachment set.
+    db_session.query(ConversationFileLink).filter(
+        ConversationFileLink.conversation_id == conversation_a.id,
+        ConversationFileLink.file_id == pending_file.id,
+    ).delete(synchronize_session=False)
+    db_session.commit()
 
     chat_router_module._attach_requested_files(
         [file_a.id, workspace_file.id], conversation_a, user, db_session
