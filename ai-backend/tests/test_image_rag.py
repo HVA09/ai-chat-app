@@ -5,6 +5,8 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from app.models.file_attachment import FileAttachment
 from app.models.file_chunk import FileChunk
 from app.services.ai_providers.base import AIReply
@@ -77,9 +79,15 @@ def test_index_image_for_rag_is_explicit_and_persists_usage(client, monkeypatch,
         AsyncMock(side_effect=fake_vision_reply),
     )
 
-    def fake_index_file_chunks(db, file):
+    def fake_prepare_file_index(text):
         events.append("embeddings")
-        db.query(FileChunk).filter(FileChunk.file_id == file.id).delete(synchronize_session=False)
+        return text
+
+    def fake_persist_file_index(db, file, prepared):
+        events.append("persist")
+        db.query(FileChunk).filter(
+            FileChunk.file_id == file.id
+        ).delete(synchronize_session=False)
         db.add(
             FileChunk(
                 file_id=file.id,
@@ -91,7 +99,8 @@ def test_index_image_for_rag_is_explicit_and_persists_usage(client, monkeypatch,
         db.flush()
         return 1
 
-    monkeypatch.setattr(image_rag, "index_file_chunks", fake_index_file_chunks)
+    monkeypatch.setattr(image_rag, "prepare_file_index", fake_prepare_file_index)
+    monkeypatch.setattr(image_rag, "persist_file_index", fake_persist_file_index)
 
     response = client.post(
         f"/files/{file_id}/index-image",
@@ -99,7 +108,14 @@ def test_index_image_for_rag_is_explicit_and_persists_usage(client, monkeypatch,
     )
     assert response.status_code == 200
     assert response.json()["is_ai_indexed"] is True
-    assert events == ["file-release", "file-release", "vision", "embedding-release", "embeddings"]
+    assert events == [
+        "file-release",
+        "file-release",
+        "vision",
+        "embedding-release",
+        "embeddings",
+        "persist",
+    ]
 
     attachment = db_session.get(FileAttachment, file_id)
     assert "[IMAGE DESCRIPTION]" in attachment.extracted_text
@@ -115,6 +131,88 @@ def test_index_image_for_rag_is_explicit_and_persists_usage(client, monkeypatch,
     assert logs[0].provider == "gemini"
     assert logs[0].input_tokens == 10
     assert logs[0].output_tokens == 20
+
+
+
+
+@pytest.mark.parametrize("pending_stage", ["vision", "embeddings"])
+def test_image_indexing_does_not_persist_when_attachment_becomes_pending(
+    client, monkeypatch, db_session, tmp_path, pending_stage
+):
+    token = _register_and_login(
+        client, f"image-index-pending-{pending_stage}@example.com"
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    upload_root = tmp_path / "uploads"
+    monkeypatch.setattr(files_router.settings, "UPLOAD_DIR", str(upload_root))
+
+    uploaded = client.post(
+        "/files/upload",
+        files={"file": ("pending.png", PNG_HEADER, "image/png")},
+        headers=headers,
+    )
+    assert uploaded.status_code == 201
+    file_id = uploaded.json()["id"]
+
+    def mark_pending():
+        db_session.query(FileAttachment).filter(
+            FileAttachment.id == file_id
+        ).update(
+            {"deletion_status": "deletion_pending"},
+            synchronize_session=False,
+        )
+        db_session.commit()
+
+    async def fake_vision_reply(*_args, **_kwargs):
+        if pending_stage == "vision":
+            mark_pending()
+        return AIReply(
+            text="Description must not be persisted",
+            input_tokens=5,
+            output_tokens=7,
+            provider="test",
+            latency_ms=1,
+        )
+
+    def fake_prepare_file_index(_text):
+        if pending_stage == "embeddings":
+            mark_pending()
+        return SimpleNamespace(text_fingerprint="prepared")
+
+    persisted = []
+    monkeypatch.setattr(
+        image_rag, "get_ai_vision_reply", AsyncMock(side_effect=fake_vision_reply)
+    )
+    monkeypatch.setattr(
+        image_rag, "prepare_file_index", fake_prepare_file_index
+    )
+    monkeypatch.setattr(
+        image_rag,
+        "persist_file_index",
+        lambda *_args: persisted.append(True) or 1,
+    )
+
+    response = client.post(
+        f"/files/{file_id}/index-image",
+        headers=headers,
+    )
+    assert response.status_code == 404
+    assert persisted == []
+
+    db_session.expire_all()
+    attachment = db_session.get(FileAttachment, file_id)
+    assert attachment.deletion_status == "deletion_pending"
+    assert attachment.extracted_text is None
+    assert db_session.query(FileChunk).filter(
+        FileChunk.file_id == file_id
+    ).count() == 0
+
+    from app.models.usage_log import UsageLog
+
+    assert db_session.query(UsageLog).filter(
+        UsageLog.user_id == attachment.user_id,
+        UsageLog.endpoint == "/files/index-image",
+    ).count() == 0
 
 def test_index_image_for_rag_rejects_non_image(client, monkeypatch):
     token = _register_and_login(client, "not-image@example.com")
@@ -142,6 +240,8 @@ def test_index_image_for_rag_materializes_remote_object(monkeypatch, tmp_path):
         object_key="users/73/chart.png",
         content_type="image/png",
         extracted_text=None,
+        id=7,
+        deletion_status="available",
     )
     remote_path = tmp_path / "materialized-remote.png"
     remote_path.write_bytes(PNG_HEADER)
@@ -162,7 +262,15 @@ def test_index_image_for_rag_materializes_remote_object(monkeypatch, tmp_path):
         ),
     )
     monkeypatch.setattr(image_rag, "get_ai_vision_reply", get_vision_reply)
-    monkeypatch.setattr(image_rag, "index_file_chunks", lambda db, attachment: 2)
+    monkeypatch.setattr(
+        image_rag, "_reload_available_attachment", lambda _db, _file_id: file
+    )
+    monkeypatch.setattr(image_rag, "prepare_file_index", lambda text: text)
+    monkeypatch.setattr(
+        image_rag,
+        "persist_file_index",
+        lambda _db, _file, _prepared: 2,
+    )
 
     class FakeDB:
         def __init__(self):
@@ -173,6 +281,9 @@ def test_index_image_for_rag_materializes_remote_object(monkeypatch, tmp_path):
             self.commit_count += 1
 
         def flush(self):
+            pass
+
+        def expire_all(self):
             pass
 
     db = FakeDB()
