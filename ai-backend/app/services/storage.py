@@ -4,7 +4,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 from pathlib import Path
-from shutil import copyfileobj
 from tempfile import NamedTemporaryFile
 from typing import BinaryIO, Iterator
 
@@ -19,8 +18,61 @@ class StorageError(RuntimeError):
     pass
 
 
+MAX_MATERIALIZED_BYTES = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+MAX_OBJECT_KEY_BYTES = 512
+MAX_OBJECT_KEY_SEGMENTS = 128
+
+
+def _validate_object_key(object_key: str) -> None:
+    """Apply one canonical key contract to every storage operation.
+
+    The same contract covers S3 object keys and local fallback names. Reject
+    absolute paths, traversal, empty/dot segments, separators, control bytes,
+    and overlong keys before any filesystem or network operation.
+    """
+    if not isinstance(object_key, str):
+        raise StorageError("مسار التخزين غير صالح")
+    if not object_key or len(object_key) > MAX_OBJECT_KEY_BYTES:
+        raise StorageError("مسار التخزين غير صالح")
+    if object_key.startswith("/") or object_key.endswith("/"):
+        raise StorageError("مسار التخزين غير صالح")
+    if chr(92) in object_key or chr(0) in object_key:
+        raise StorageError("مسار التخزين غير صالح")
+    if any(ord(character) < 32 or ord(character) == 127 for character in object_key):
+        raise StorageError("مسار التخزين غير صالح")
+    # Reject Windows drive-qualified and UNC-like forms even on Linux. These
+    # keys must never become a local path on another platform.
+    if len(object_key) >= 2 and object_key[1] == ":":
+        raise StorageError("مسار التخزين غير صالح")
+    parts = object_key.split("/")
+    if len(parts) > MAX_OBJECT_KEY_SEGMENTS:
+        raise StorageError("مسار التخزين غير صالح")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise StorageError("مسار التخزين غير صالح")
+
+
+def validate_object_key(object_key: str) -> None:
+    """Public canonical key validation shared by storage and cleanup services."""
+    _validate_object_key(object_key)
+
+
+class PreserveMaterializedFile(RuntimeError):
+    """Signal that ownership of a materialized temporary file must be retained.
+
+    A parser supervisor may raise this only after it cannot prove that its
+    child process has stopped. The caller receives the path and becomes
+    responsible for a separately controlled, non-destructive recovery path.
+    This signal never authorizes deletion or lease reclamation.
+    """
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        super().__init__("materialized source ownership retained")
+
+
 def _local_bytes_path(object_key: str) -> Path:
     """Map an object key to an opaque, filesystem-safe local filename."""
+    _validate_object_key(object_key)
     upload_root = Path(settings.UPLOAD_DIR).resolve()
     generated_root = upload_root / ".generated-objects"
     try:
@@ -74,6 +126,7 @@ def check_connection() -> None:
 
 
 def put_file(path: Path, object_key: str, content_type: str) -> None:
+    _validate_object_key(object_key)
     if not _s3_enabled():
         return
     try:
@@ -90,8 +143,7 @@ def put_file(path: Path, object_key: str, content_type: str) -> None:
 
 def put_bytes(content: bytes, object_key: str, content_type: str) -> None:
     """Store small generated artifacts in object storage, with local fallback."""
-    if not object_key or object_key.startswith("/") or ".." in Path(object_key).parts:
-        raise StorageError("مسار التخزين غير صالح")
+    _validate_object_key(object_key)
     if not _s3_enabled():
         target = _local_bytes_path(object_key)
         try:
@@ -112,8 +164,7 @@ def put_bytes(content: bytes, object_key: str, content_type: str) -> None:
 
 def get_bytes(object_key: str, max_bytes: int | None = None) -> bytes:
     """Read bytes, optionally enforcing a hard size bound for generated artifacts."""
-    if not object_key or object_key.startswith("/") or ".." in Path(object_key).parts:
-        raise StorageError("مسار التخزين غير صالح")
+    _validate_object_key(object_key)
     if max_bytes is not None and max_bytes < 0:
         raise StorageError("حد القراءة غير صالح")
     if not _s3_enabled():
@@ -155,6 +206,7 @@ def get_bytes(object_key: str, max_bytes: int | None = None) -> bytes:
 
 
 def open_file(object_key: str, fallback_path: Path) -> BinaryIO:
+    _validate_object_key(object_key)
     if not _s3_enabled():
         return fallback_path.open("rb")
     try:
@@ -180,7 +232,15 @@ def open_file(object_key: str, fallback_path: Path) -> BinaryIO:
 
 @contextmanager
 def materialize_file(object_key: str | None, fallback_path: Path) -> Iterator[Path]:
-    """Provide a temporary local path for APIs that cannot consume a stream."""
+    """Provide a temporary local path for APIs that cannot consume a stream.
+
+    Remote bodies are always closed. Materialization streams through a bounded
+    temporary file and removes it on every failure path; only a supervisor that
+    cannot prove child termination may retain the exact temporary file.
+    """
+    if object_key is not None:
+        _validate_object_key(object_key)
+
     if not _s3_enabled():
         if not fallback_path.exists():
             raise FileNotFoundError(str(fallback_path))
@@ -195,6 +255,7 @@ def materialize_file(object_key: str | None, fallback_path: Path) -> Iterator[Pa
         raise FileNotFoundError(str(fallback_path))
 
     temp_path: Path | None = None
+    preserve_temp = False
     try:
         with NamedTemporaryFile(
             prefix="ai-chat-storage-",
@@ -202,11 +263,26 @@ def materialize_file(object_key: str | None, fallback_path: Path) -> Iterator[Pa
             delete=False,
         ) as temporary:
             temp_path = Path(temporary.name)
-            copyfileobj(source, temporary)
-        yield temp_path
+            total = 0
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_MATERIALIZED_BYTES:
+                    raise StorageError("حجم الملف يتجاوز حد materialization")
+                temporary.write(chunk)
+        try:
+            yield temp_path
+        except PreserveMaterializedFile as exc:
+            # Retain only the exact temporary file created by this context.
+            # A mismatched path must not turn this context into a leak primitive.
+            if temp_path is not None and exc.path == temp_path:
+                preserve_temp = True
+            raise
     finally:
         source.close()
-        if temp_path is not None:
+        if temp_path is not None and not preserve_temp:
             temp_path.unlink(missing_ok=True)
 
 
@@ -241,6 +317,7 @@ def delete_user_objects(user_id: int) -> None:
 
 
 def delete_file(object_key: str, fallback_path: Path) -> None:
+    _validate_object_key(object_key)
     if _s3_enabled():
         try:
             _client().delete_object(Bucket=settings.S3_BUCKET, Key=object_key)
