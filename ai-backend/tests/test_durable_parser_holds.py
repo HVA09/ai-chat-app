@@ -5,7 +5,6 @@ from hashlib import sha256
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from app.models.durable_parser_hold import DurableParserHold
 from app.services.durable_parser_holds import (
     HoldReleaseDisabled,
     HoldTransitionRejected,
@@ -37,6 +36,14 @@ def make_hold(db_session, **overrides):
     return create_durable_parser_hold(db_session, **values)
 
 
+def source_identity_kwargs(hold):
+    return {
+        "expected_file_attachment_id": hold.file_attachment_id,
+        "expected_owner_id": hold.owner_id,
+        "expected_object_key_sha256": hold.object_key_sha256,
+    }
+
+
 def test_create_persists_preparing_hold_and_only_hashes_sensitive_identifiers(db_session):
     hold = make_hold(db_session)
     assert hold.state == "preparing"
@@ -58,10 +65,13 @@ def test_activation_fails_closed_without_independent_verifier(db_session):
     assert hold.source_retained is True
 
 
-def test_activation_rejects_mismatched_host_boot_cgroup_or_nonce(db_session):
+def test_activation_rejects_mismatched_source_and_placement_identity(db_session):
     hold = make_hold(db_session)
     identity = hold_identity(hold)
     mismatches = (
+        {"file_attachment_id": identity.file_attachment_id + 1},
+        {"owner_id": identity.owner_id + 1},
+        {"object_key_sha256": "f" * 64},
         {"job_id": "other-job"},
         {"claim_token_hash": "f" * 64},
         {"generation": identity.generation + 1},
@@ -76,14 +86,22 @@ def test_activation_rejects_mismatched_host_boot_cgroup_or_nonce(db_session):
                 db_session,
                 hold_id=hold.id,
                 expected_version=0,
-                evidence=PlacementEvidence(replace(identity, **changed_fields), "signed-placement-proof"),
+                evidence=PlacementEvidence(
+                    replace(identity, **changed_fields), "signed-placement-proof"
+                ),
             )
     assert hold.state == "preparing"
 
-def test_source_access_is_allowed_only_after_verified_activation(db_session, monkeypatch):
+
+def test_source_access_is_allowed_only_for_exact_source_after_verified_activation(
+    db_session, monkeypatch
+):
     hold = make_hold(db_session)
+    source_kwargs = source_identity_kwargs(hold)
     with pytest.raises(HoldTransitionRejected):
-        authorize_parser_source_access(db_session, hold_id=hold.id)
+        authorize_parser_source_access(
+            db_session, hold_id=hold.id, **source_kwargs
+        )
 
     from app.services import durable_parser_holds
 
@@ -98,11 +116,25 @@ def test_source_access_is_allowed_only_after_verified_activation(db_session, mon
         expected_version=0,
         evidence=PlacementEvidence(hold_identity(hold), "signed-placement-proof"),
     )
-    assert authorize_parser_source_access(db_session, hold_id=hold.id) is True
+    assert authorize_parser_source_access(
+        db_session, hold_id=hold.id, **source_kwargs
+    ) is True
+
+    for mismatched_source in (
+        {**source_kwargs, "expected_file_attachment_id": hold.file_attachment_id + 1},
+        {**source_kwargs, "expected_owner_id": hold.owner_id + 1},
+        {**source_kwargs, "expected_object_key_sha256": "0" * 64},
+    ):
+        with pytest.raises(HoldTransitionRejected):
+            authorize_parser_source_access(
+                db_session, hold_id=hold.id, **mismatched_source
+            )
 
     mark_durable_parser_hold_unresolved(db_session, hold_id=hold.id, expected_version=1)
     with pytest.raises(HoldTransitionRejected):
-        authorize_parser_source_access(db_session, hold_id=hold.id)
+        authorize_parser_source_access(
+            db_session, hold_id=hold.id, **source_kwargs
+        )
 
 
 def test_unresolved_transition_retains_source_and_is_fail_closed(db_session):
@@ -143,6 +175,8 @@ def test_release_is_explicitly_disabled_even_with_caller_supplied_arguments():
 
 
 def test_database_constraint_rejects_unverified_release_state(db_session):
+    from app.models.durable_parser_hold import DurableParserHold
+
     hold = make_hold(db_session)
     hold.state = "released_verified"
     with pytest.raises(IntegrityError):
