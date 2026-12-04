@@ -125,6 +125,8 @@ def _activate_with_test_verifier(db_session, monkeypatch, hold):
 
 def test_finalization_binds_once_and_commits_same_upload_lease(db_session, monkeypatch):
     user, lease, generation, token, hold = make_hold(db_session, email="finalize-hold@example.com")
+    with pytest.raises(HoldTransitionRejected):
+        finalize_durable_parser_hold(db_session, hold_id=hold.id, owner_token=token, attachment_id=1)
     _activate_with_test_verifier(db_session, monkeypatch, hold)
     attachment = FileAttachment(
         user_id=user.id, original_filename="source.csv", stored_filename="source-final.csv",
