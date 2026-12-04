@@ -1,0 +1,71 @@
+"""Durable parser holds; deliberately disconnected from upload/runtime workers."""
+from datetime import datetime
+
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.sql import func
+
+from app.database import Base
+
+
+class DurableParserHold(Base):
+    __tablename__ = "durable_parser_holds"
+    __table_args__ = (
+        UniqueConstraint(
+            "job_id",
+            "claim_token_hash",
+            "generation",
+            name="uq_durable_parser_holds_job_claim_generation",
+        ),
+        Index(
+            "ix_durable_parser_holds_attachment_state",
+            "file_attachment_id",
+            "state",
+        ),
+        Index(
+            "ix_durable_parser_holds_owner_state",
+            "owner_id",
+            "state",
+        ),
+        CheckConstraint(
+            "state IN ('preparing', 'active', 'unresolved')",
+            name="ck_durable_parser_holds_state_release_disabled",
+        ),
+        CheckConstraint("generation > 0", name="ck_durable_parser_holds_generation_positive"),
+        CheckConstraint("version >= 0", name="ck_durable_parser_holds_version_nonnegative"),
+        CheckConstraint(
+            "source_retained = TRUE",
+            name="ck_durable_parser_holds_source_retained_until_verified_release",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    # Intentionally no cascading FKs: a hold must outlive attachment/account
+    # metadata deletion until a separately verified release protocol exists.
+    file_attachment_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    object_key_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    job_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    claim_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    host_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    boot_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    cgroup_id: Mapped[str] = mapped_column(String(512), nullable=False)
+    nonce: Mapped[str] = mapped_column(String(128), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="preparing")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    source_retained: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
