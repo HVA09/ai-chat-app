@@ -121,7 +121,13 @@ def activate_durable_parser_hold(
     evidence: PlacementEvidence,
 ) -> int:
     """Activate only after the service's trusted verifier authenticates placement evidence."""
-    hold = db.get(DurableParserHold, hold_id)
+    hold = (
+        db.query(DurableParserHold)
+        .filter(DurableParserHold.id == hold_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
     if hold is None or evidence.identity != hold_identity(hold):
         raise HoldTransitionRejected("placement evidence does not match the hold identity")
     if not evidence.evidence_id or not _verify_placement_evidence(evidence):
