@@ -145,7 +145,6 @@ def activate_durable_parser_hold(
             DurableParserHold.source_retained.is_(True),
         )
         .values(state="active", version=DurableParserHold.version + 1)
-        .execution_options(synchronize_session=False)
     )
     if result.rowcount != 1:
         raise HoldTransitionRejected("activation compare-and-swap rejected")
