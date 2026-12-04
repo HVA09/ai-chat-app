@@ -21,23 +21,27 @@ from app.services.durable_parser_holds import (
 from app.services.upload_leases import claim_upload_lease, create_upload_lease, queue_upload_lease
 
 
-def make_claim(client, db_session, email="parser-hold@example.com", object_key=None):
-    response = client.post("/auth/register", json={"email": email, "password": "StrongPass123"})
-    assert response.status_code in (200, 201), response.text
-    user = db_session.query(User).filter(User.email == email).one()
+def make_claim(db_session, email="parser-hold@example.com", object_key=None):
+    # Keep these service-level tests independent of FastAPI's HTTP telemetry
+    # middleware; authentication/route behavior is covered by the API suite.
+    user = User(email=email, hashed_password="test-only-not-a-login-credential")
+    db_session.add(user)
+    db_session.flush()
     lease, ingress_token = create_upload_lease(
         db_session, user_id=user.id,
         object_key=object_key or f"users/{user.id}/parser-source.bin",
     )
     assert queue_upload_lease(db_session, lease_id=lease.id, generation=1, owner_token=ingress_token)
-    generation, worker_token = claim_upload_lease(db_session, lease_id=lease.id, lease_seconds=90)
+    claim = claim_upload_lease(db_session, lease_id=lease.id, lease_seconds=90)
+    assert claim is not None
+    generation, worker_token = claim
     db_session.flush()
     return user, lease, generation, worker_token
 
 
-def make_hold(client, db_session, **kwargs):
+def make_hold(db_session, **kwargs):
     user, lease, generation, token = make_claim(
-        client, db_session, email=kwargs.pop("email", "parser-hold@example.com")
+        db_session, email=kwargs.pop("email", "parser-hold@example.com")
     )
     hold = create_durable_parser_hold(
         db_session, upload_lease_id=lease.id, upload_lease_generation=generation,
@@ -49,8 +53,8 @@ def make_hold(client, db_session, **kwargs):
     return user, lease, generation, token, hold
 
 
-def test_admission_binds_real_processing_lease_and_leaves_attachment_unbound(client, db_session):
-    user, lease, generation, token, hold = make_hold(client, db_session)
+def test_admission_binds_real_processing_lease_and_leaves_attachment_unbound(db_session):
+    user, lease, generation, token, hold = make_hold(db_session)
     assert hold.file_attachment_id is None
     assert hold.owner_id == user.id
     assert hold.upload_lease_id == lease.id
@@ -61,8 +65,8 @@ def test_admission_binds_real_processing_lease_and_leaves_attachment_unbound(cli
 
 
 @pytest.mark.parametrize("wrong_token", ["wrong-token", ""])
-def test_admission_rejects_wrong_or_missing_live_claim(client, db_session, wrong_token):
-    user, lease, generation, token = make_claim(client, db_session, email="wrong-claim@example.com")
+def test_admission_rejects_wrong_or_missing_live_claim(db_session, wrong_token):
+    user, lease, generation, token = make_claim(db_session, email="wrong-claim@example.com")
     with pytest.raises((HoldTransitionRejected, ValueError)):
         create_durable_parser_hold(
             db_session, upload_lease_id=lease.id, upload_lease_generation=generation,
@@ -71,8 +75,8 @@ def test_admission_rejects_wrong_or_missing_live_claim(client, db_session, wrong
         )
 
 
-def test_admission_rejects_stale_generation_and_non_processing_lease(client, db_session):
-    user, lease, generation, token = make_claim(client, db_session, email="stale-claim@example.com")
+def test_admission_rejects_stale_generation_and_non_processing_lease(db_session):
+    user, lease, generation, token = make_claim(db_session, email="stale-claim@example.com")
     with pytest.raises(HoldTransitionRejected):
         create_durable_parser_hold(
             db_session, upload_lease_id=lease.id, upload_lease_generation=generation - 1,
@@ -89,8 +93,8 @@ def test_admission_rejects_stale_generation_and_non_processing_lease(client, db_
         )
 
 
-def test_duplicate_lease_generation_and_parser_invocation_are_rejected(client, db_session):
-    _, lease, generation, token, hold = make_hold(client, db_session, email="duplicate-hold@example.com")
+def test_duplicate_lease_generation_and_parser_invocation_are_rejected(db_session):
+    _, lease, generation, token, hold = make_hold(db_session, email="duplicate-hold@example.com")
     with pytest.raises(IntegrityError):
         create_durable_parser_hold(
             db_session, upload_lease_id=lease.id, upload_lease_generation=generation,
@@ -100,8 +104,8 @@ def test_duplicate_lease_generation_and_parser_invocation_are_rejected(client, d
     db_session.rollback()
 
 
-def test_activation_fails_closed_without_trusted_placement_verifier(client, db_session):
-    _, _, _, _, hold = make_hold(client, db_session, email="activation-failclosed@example.com")
+def test_activation_fails_closed_without_trusted_placement_verifier(db_session):
+    _, _, _, _, hold = make_hold(db_session, email="activation-failclosed@example.com")
     with pytest.raises(HoldVerificationUnavailable):
         activate_durable_parser_hold(
             db_session, hold_id=hold.id, expected_version=0,
@@ -110,8 +114,8 @@ def test_activation_fails_closed_without_trusted_placement_verifier(client, db_s
     assert hold.state == "preparing" and hold.source_retained is True
 
 
-def test_finalization_binds_once_and_commits_same_upload_lease(client, db_session):
-    user, lease, generation, token, hold = make_hold(client, db_session, email="finalize-hold@example.com")
+def test_finalization_binds_once_and_commits_same_upload_lease(db_session):
+    user, lease, generation, token, hold = make_hold(db_session, email="finalize-hold@example.com")
     attachment = FileAttachment(
         user_id=user.id, original_filename="source.csv", stored_filename="source-final.csv",
         object_key=lease.object_key, content_type="text/csv", size_bytes=10,
@@ -128,8 +132,8 @@ def test_finalization_binds_once_and_commits_same_upload_lease(client, db_sessio
         finalize_durable_parser_hold(db_session, hold_id=hold.id, owner_token=token, attachment_id=attachment.id)
 
 
-def test_finalization_rejects_wrong_owner_or_object(client, db_session):
-    user, lease, generation, token, hold = make_hold(client, db_session, email="wrong-finalize@example.com")
+def test_finalization_rejects_wrong_owner_or_object(db_session):
+    user, lease, generation, token, hold = make_hold(db_session, email="wrong-finalize@example.com")
     attachment = FileAttachment(
         user_id=user.id + 1000, original_filename="wrong.csv", stored_filename="wrong-final.csv",
         object_key="other/object.csv", content_type="text/csv", size_bytes=10,
@@ -141,8 +145,8 @@ def test_finalization_rejects_wrong_owner_or_object(client, db_session):
     assert hold.file_attachment_id is None and lease.status == "processing"
 
 
-def test_source_access_rechecks_live_claim_and_active_hold(client, db_session, monkeypatch):
-    _, lease, generation, token, hold = make_hold(client, db_session, email="source-access@example.com")
+def test_source_access_rechecks_live_claim_and_active_hold(db_session, monkeypatch):
+    _, lease, generation, token, hold = make_hold(db_session, email="source-access@example.com")
     from app.services import durable_parser_holds
     monkeypatch.setattr(durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True)
     activate_durable_parser_hold(
@@ -165,16 +169,16 @@ def test_source_access_rechecks_live_claim_and_active_hold(client, db_session, m
         )
 
 
-def test_unresolved_transition_retains_source_and_release_remains_disabled(client, db_session):
-    _, _, _, _, hold = make_hold(client, db_session, email="unresolved-hold@example.com")
+def test_unresolved_transition_retains_source_and_release_remains_disabled(db_session):
+    _, _, _, _, hold = make_hold(db_session, email="unresolved-hold@example.com")
     assert mark_durable_parser_hold_unresolved(db_session, hold_id=hold.id, expected_version=0) == 1
     assert hold.state == "unresolved" and hold.source_retained is True
     with pytest.raises(HoldReleaseDisabled):
         release_durable_parser_hold(verifier_id="guardian", evidence_id="claimed-proof")
 
 
-def test_database_rejects_unverified_release_state(client, db_session):
-    _, _, _, _, hold = make_hold(client, db_session, email="release-state@example.com")
+def test_database_rejects_unverified_release_state(db_session):
+    _, _, _, _, hold = make_hold(db_session, email="release-state@example.com")
     hold.state = "released_verified"
     with pytest.raises(IntegrityError):
         db_session.flush()
