@@ -114,8 +114,18 @@ def test_activation_fails_closed_without_trusted_placement_verifier(db_session):
     assert hold.state == "preparing" and hold.source_retained is True
 
 
-def test_finalization_binds_once_and_commits_same_upload_lease(db_session):
+def _activate_with_test_verifier(db_session, monkeypatch, hold):
+    from app.services import durable_parser_holds
+    monkeypatch.setattr(durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True)
+    activate_durable_parser_hold(
+        db_session, hold_id=hold.id, expected_version=0,
+        evidence=PlacementEvidence(hold_identity(hold), "test-only-verifier"),
+    )
+
+
+def test_finalization_binds_once_and_commits_same_upload_lease(db_session, monkeypatch):
     user, lease, generation, token, hold = make_hold(db_session, email="finalize-hold@example.com")
+    _activate_with_test_verifier(db_session, monkeypatch, hold)
     attachment = FileAttachment(
         user_id=user.id, original_filename="source.csv", stored_filename="source-final.csv",
         object_key=lease.object_key, content_type="text/csv", size_bytes=10,
@@ -132,8 +142,9 @@ def test_finalization_binds_once_and_commits_same_upload_lease(db_session):
         finalize_durable_parser_hold(db_session, hold_id=hold.id, owner_token=token, attachment_id=attachment.id)
 
 
-def test_finalization_rejects_wrong_owner_or_object(db_session):
+def test_finalization_rejects_wrong_owner_or_object(db_session, monkeypatch):
     user, lease, generation, token, hold = make_hold(db_session, email="wrong-finalize@example.com")
+    _activate_with_test_verifier(db_session, monkeypatch, hold)
     attachment = FileAttachment(
         user_id=user.id + 1000, original_filename="wrong.csv", stored_filename="wrong-final.csv",
         object_key="other/object.csv", content_type="text/csv", size_bytes=10,
