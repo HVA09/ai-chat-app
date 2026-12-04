@@ -173,8 +173,14 @@ def mark_durable_parser_hold_unresolved(
 
 
 def authorize_parser_source_access(db: Session, *, hold_id: str) -> bool:
-    """Fail closed unless the hold is active and source retention is still asserted."""
-    hold = db.get(DurableParserHold, hold_id)
+    """Lock the hold through source-open; caller must keep this transaction open until open completes."""
+    hold = (
+        db.query(DurableParserHold)
+        .filter(DurableParserHold.id == hold_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
     if hold is None or hold.state != "active" or not hold.source_retained:
         raise HoldTransitionRejected("source access is permitted only for an active hold")
     return True
