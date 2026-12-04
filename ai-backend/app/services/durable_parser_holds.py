@@ -171,7 +171,7 @@ def mark_durable_parser_hold_unresolved(
             version=DurableParserHold.version + 1,
             source_retained=True,
         )
-        .execution_options(synchronize_session=False)
+        .execution_options(synchronize_session="fetch")
     )
     if result.rowcount != 1:
         raise HoldTransitionRejected("unresolved compare-and-swap rejected")
