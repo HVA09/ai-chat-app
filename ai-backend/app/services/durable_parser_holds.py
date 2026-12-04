@@ -56,6 +56,11 @@ class PlacementEvidenceVerifier(Protocol):
     def verify_placement(self, evidence: PlacementEvidence) -> bool: ...
 
 
+def _verify_placement_evidence(_evidence: PlacementEvidence) -> bool:
+    """No trusted guardian verifier is implemented; activation stays disabled."""
+    raise HoldVerificationUnavailable("trusted guardian evidence verifier is not implemented")
+
+
 def _required(value: str, field: str, maximum: int) -> str:
     if not isinstance(value, str) or not value or len(value) > maximum:
         raise ValueError(f"{field} must be a non-empty string of at most {maximum} characters")
@@ -119,15 +124,12 @@ def activate_durable_parser_hold(
     hold_id: str,
     expected_version: int,
     evidence: PlacementEvidence,
-    verifier: PlacementEvidenceVerifier | None = None,
 ) -> int:
-    """Activate only after an independently supplied verifier authenticates placement evidence."""
-    if verifier is None:
-        raise HoldVerificationUnavailable("independent placement verifier is not configured")
+    """Activate only after the service's trusted verifier authenticates placement evidence."""
     hold = db.get(DurableParserHold, hold_id)
     if hold is None or evidence.identity != hold_identity(hold):
         raise HoldTransitionRejected("placement evidence does not match the hold identity")
-    if not evidence.evidence_id or not verifier.verify_placement(evidence):
+    if not evidence.evidence_id or not _verify_placement_evidence(evidence):
         raise HoldTransitionRejected("placement evidence verification failed")
     result = db.execute(
         update(DurableParserHold)
