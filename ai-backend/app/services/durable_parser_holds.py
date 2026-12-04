@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Protocol
 from uuid import uuid4
 
 from sqlalchemy import update
@@ -50,10 +49,6 @@ class PlacementEvidence:
 
     identity: HoldIdentity
     evidence_id: str
-
-
-class PlacementEvidenceVerifier(Protocol):
-    def verify_placement(self, evidence: PlacementEvidence) -> bool: ...
 
 
 def _verify_placement_evidence(_evidence: PlacementEvidence) -> bool:
