@@ -60,7 +60,7 @@ class DurableParserHold(Base):
     boot_id: Mapped[str] = mapped_column(String(128), nullable=False)
     cgroup_id: Mapped[str] = mapped_column(String(512), nullable=False)
     nonce: Mapped[str] = mapped_column(String(128), nullable=False)
-    state: Mapped[str] = mapped_column(String(16), nullable=False, default="preparing")
+    state: Mapped[str] = mapped_column(String(24), nullable=False, default="preparing")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     source_retained: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(
