@@ -188,8 +188,8 @@ def finalize_durable_parser_hold(
         db.query(DurableParserHold).filter(DurableParserHold.id == hold_id)
         .with_for_update().populate_existing().first()
     )
-    if hold is None or hold.state not in ("preparing", "active") or hold.file_attachment_id is not None:
-        raise HoldTransitionRejected("attachment binding is not available or was already finalized")
+    if hold is None or hold.state != "active" or hold.file_attachment_id is not None:
+        raise HoldTransitionRejected("attachment binding requires an active verified hold and must occur only once")
     if not finalize_upload_lease(
         db, lease_id=lease.id, generation=lease.generation,
         owner_token=owner_token, attachment_id=attachment.id,
