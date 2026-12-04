@@ -34,6 +34,9 @@ class HoldReleaseDisabled(DurableParserHoldError):
 @dataclass(frozen=True)
 class HoldIdentity:
     hold_id: str
+    file_attachment_id: int
+    owner_id: int
+    object_key_sha256: str
     job_id: str
     claim_token_hash: str
     generation: int
@@ -103,6 +106,9 @@ def create_durable_parser_hold(
 def hold_identity(hold: DurableParserHold) -> HoldIdentity:
     return HoldIdentity(
         hold_id=hold.id,
+        file_attachment_id=hold.file_attachment_id,
+        owner_id=hold.owner_id,
+        object_key_sha256=hold.object_key_sha256,
         job_id=hold.job_id,
         claim_token_hash=hold.claim_token_hash,
         generation=hold.generation,
@@ -136,6 +142,9 @@ def activate_durable_parser_hold(
         update(DurableParserHold)
         .where(
             DurableParserHold.id == hold_id,
+            DurableParserHold.file_attachment_id == evidence.identity.file_attachment_id,
+            DurableParserHold.owner_id == evidence.identity.owner_id,
+            DurableParserHold.object_key_sha256 == evidence.identity.object_key_sha256,
             DurableParserHold.job_id == evidence.identity.job_id,
             DurableParserHold.claim_token_hash == evidence.identity.claim_token_hash,
             DurableParserHold.generation == evidence.identity.generation,
@@ -178,8 +187,18 @@ def mark_durable_parser_hold_unresolved(
     return expected_version + 1
 
 
-def authorize_parser_source_access(db: Session, *, hold_id: str) -> bool:
-    """Lock the hold through source-open; caller must keep this transaction open until open completes."""
+def authorize_parser_source_access(
+    db: Session,
+    *,
+    hold_id: str,
+    expected_file_attachment_id: int,
+    expected_owner_id: int,
+    expected_object_key_sha256: str,
+) -> bool:
+    """Lock and match the exact source identity through source-open.
+
+    Caller must keep this transaction open until the source-open operation completes.
+    """
     hold = (
         db.query(DurableParserHold)
         .filter(DurableParserHold.id == hold_id)
@@ -187,8 +206,15 @@ def authorize_parser_source_access(db: Session, *, hold_id: str) -> bool:
         .populate_existing()
         .first()
     )
-    if hold is None or hold.state != "active" or not hold.source_retained:
-        raise HoldTransitionRejected("source access is permitted only for an active hold")
+    if (
+        hold is None
+        or hold.state != "active"
+        or not hold.source_retained
+        or hold.file_attachment_id != expected_file_attachment_id
+        or hold.owner_id != expected_owner_id
+        or hold.object_key_sha256 != expected_object_key_sha256
+    ):
+        raise HoldTransitionRejected("source access requires an active hold for the exact source identity")
     return True
 
 
