@@ -1,4 +1,5 @@
 """Fail-closed durable parser-hold foundation tests; no worker/runtime integration."""
+from dataclasses import replace
 from hashlib import sha256
 
 import pytest
@@ -60,25 +61,24 @@ def test_activation_fails_closed_without_independent_verifier(db_session):
 def test_activation_rejects_mismatched_host_boot_cgroup_or_nonce(db_session):
     hold = make_hold(db_session)
     identity = hold_identity(hold)
-    mismatched = type(identity)(
-        hold_id=identity.hold_id,
-        job_id=identity.job_id,
-        claim_token_hash=identity.claim_token_hash,
-        generation=identity.generation,
-        host_id=identity.host_id,
-        boot_id="different-boot",
-        cgroup_id=identity.cgroup_id,
-        nonce=identity.nonce,
+    mismatches = (
+        {"job_id": "other-job"},
+        {"claim_token_hash": "f" * 64},
+        {"generation": identity.generation + 1},
+        {"host_id": "other-host"},
+        {"boot_id": "different-boot"},
+        {"cgroup_id": "/different/target"},
+        {"nonce": "different-nonce"},
     )
-    with pytest.raises(HoldTransitionRejected):
-        activate_durable_parser_hold(
-            db_session,
-            hold_id=hold.id,
-            expected_version=0,
-            evidence=PlacementEvidence(mismatched, "signed-placement-proof"),
-        )
+    for changed_fields in mismatches:
+        with pytest.raises(HoldTransitionRejected):
+            activate_durable_parser_hold(
+                db_session,
+                hold_id=hold.id,
+                expected_version=0,
+                evidence=PlacementEvidence(replace(identity, **changed_fields), "signed-placement-proof"),
+            )
     assert hold.state == "preparing"
-
 
 def test_source_access_is_allowed_only_after_verified_activation(db_session, monkeypatch):
     hold = make_hold(db_session)
@@ -147,4 +147,11 @@ def test_database_constraint_rejects_unverified_release_state(db_session):
     hold.state = "released_verified"
     with pytest.raises(IntegrityError):
         db_session.flush()
+    db_session.rollback()
+
+
+def test_same_job_claim_generation_cannot_create_duplicate_holds(db_session):
+    make_hold(db_session)
+    with pytest.raises(IntegrityError):
+        make_hold(db_session)
     db_session.rollback()
