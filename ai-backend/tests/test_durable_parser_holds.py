@@ -36,11 +36,6 @@ def make_hold(db_session, **overrides):
     return create_durable_parser_hold(db_session, **values)
 
 
-class AcceptPlacement:
-    def verify_placement(self, evidence):
-        return evidence.evidence_id == "signed-placement-proof"
-
-
 def test_create_persists_preparing_hold_and_only_hashes_sensitive_identifiers(db_session):
     hold = make_hold(db_session)
     assert hold.state == "preparing"
@@ -81,22 +76,27 @@ def test_activation_rejects_mismatched_host_boot_cgroup_or_nonce(db_session):
             hold_id=hold.id,
             expected_version=0,
             evidence=PlacementEvidence(mismatched, "signed-placement-proof"),
-            verifier=AcceptPlacement(),
         )
     assert hold.state == "preparing"
 
 
-def test_source_access_is_allowed_only_after_verified_activation(db_session):
+def test_source_access_is_allowed_only_after_verified_activation(db_session, monkeypatch):
     hold = make_hold(db_session)
     with pytest.raises(HoldTransitionRejected):
         authorize_parser_source_access(db_session, hold_id=hold.id)
 
+    from app.services import durable_parser_holds
+
+    monkeypatch.setattr(
+        durable_parser_holds,
+        "_verify_placement_evidence",
+        lambda evidence: evidence.evidence_id == "signed-placement-proof",
+    )
     activate_durable_parser_hold(
         db_session,
         hold_id=hold.id,
         expected_version=0,
         evidence=PlacementEvidence(hold_identity(hold), "signed-placement-proof"),
-        verifier=AcceptPlacement(),
     )
     assert authorize_parser_source_access(db_session, hold_id=hold.id) is True
 
@@ -114,17 +114,20 @@ def test_unresolved_transition_retains_source_and_is_fail_closed(db_session):
     assert hold.source_retained is True
 
 
-def test_compare_and_swap_rejects_stale_activation_version(db_session):
+def test_compare_and_swap_rejects_stale_activation_version(db_session, monkeypatch):
     hold = make_hold(db_session)
     evidence = PlacementEvidence(hold_identity(hold), "signed-placement-proof")
+    from app.services import durable_parser_holds
+
+    monkeypatch.setattr(
+        durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True
+    )
     activate_durable_parser_hold(
-        db_session, hold_id=hold.id, expected_version=0,
-        evidence=evidence, verifier=AcceptPlacement(),
+        db_session, hold_id=hold.id, expected_version=0, evidence=evidence,
     )
     with pytest.raises(HoldTransitionRejected):
         activate_durable_parser_hold(
-            db_session, hold_id=hold.id, expected_version=0,
-            evidence=evidence, verifier=AcceptPlacement(),
+            db_session, hold_id=hold.id, expected_version=0, evidence=evidence,
         )
     assert hold.state == "active"
     assert hold.version == 1
