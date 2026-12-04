@@ -28,7 +28,7 @@ def upgrade() -> None:
         sa.Column("boot_id", sa.String(length=128), nullable=False),
         sa.Column("cgroup_id", sa.String(length=512), nullable=False),
         sa.Column("nonce", sa.String(length=128), nullable=False),
-        sa.Column("state", sa.String(length=16), nullable=False, server_default="preparing"),
+        sa.Column("state", sa.String(length=24), nullable=False, server_default="preparing"),
         sa.Column("version", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("source_retained", sa.Boolean(), nullable=False, server_default=sa.true()),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
