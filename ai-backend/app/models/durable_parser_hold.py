@@ -26,14 +26,14 @@ class DurableParserHold(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     # NULL until the parser output is finalized atomically with its lease.
     file_attachment_id: Mapped[int | None] = mapped_column(
-        ForeignKey("file_attachments.id", ondelete="RESTRICT"), Integer, nullable=True
+        Integer, ForeignKey("file_attachments.id", ondelete="RESTRICT"), nullable=True
     )
     # Immutable historical owner ID snapshot: account deletion must not erase hold identity.
     # UploadLease.user_id already uses SET NULL so retained lease/hold records survive deletion.
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False)
     object_key_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     upload_lease_id: Mapped[str] = mapped_column(
-        ForeignKey("upload_leases.id", ondelete="RESTRICT"), String(36), nullable=False
+        String(36), ForeignKey("upload_leases.id", ondelete="RESTRICT"), nullable=False
     )
     upload_lease_generation: Mapped[int] = mapped_column(Integer, nullable=False)
     hold_generation: Mapped[int] = mapped_column(Integer, nullable=False)
