@@ -274,9 +274,13 @@ def test_source_access_rejects_hold_lease_id_drift_after_lock_reload(db_session,
     )
     original_lease_id = lease.id
     original_generation = lease.generation
+    _, other_lease, _, _, _ = make_hold(
+        db_session, email="source-access-lease-id-drift-target@example.com"
+    )
+    assert other_lease.id != lease.id
     _inject_hold_lease_identity_drift_after_lease_lock(
         db_session, monkeypatch, hold,
-        field="upload_lease_id", value="00000000-0000-0000-0000-000000000000",
+        field="upload_lease_id", value=other_lease.id,
     )
 
     with pytest.raises(HoldTransitionRejected):
