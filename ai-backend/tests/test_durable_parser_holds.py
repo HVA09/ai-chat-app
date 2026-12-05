@@ -123,6 +123,34 @@ def _activate_with_test_verifier(db_session, monkeypatch, hold):
     )
 
 
+def test_activation_rejects_lease_that_is_no_longer_processing(db_session, monkeypatch):
+    _, lease, _, _, hold = make_hold(db_session, email="activation-stale-lease@example.com")
+    from app.services import durable_parser_holds
+    monkeypatch.setattr(durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True)
+    lease.status = "queued"
+    db_session.flush()
+    with pytest.raises(HoldTransitionRejected):
+        activate_durable_parser_hold(
+            db_session, hold_id=hold.id, expected_version=0,
+            evidence=PlacementEvidence(hold_identity(hold), "test-only-verifier"),
+        )
+    assert hold.state == "preparing" and hold.source_retained is True
+
+
+def test_activation_rejects_replaced_live_claim_token(db_session, monkeypatch):
+    _, lease, _, _, hold = make_hold(db_session, email="activation-replaced-token@example.com")
+    from app.services import durable_parser_holds
+    monkeypatch.setattr(durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True)
+    lease.owner_token_hash = sha256(b"replacement-worker-token").hexdigest()
+    db_session.flush()
+    with pytest.raises(HoldTransitionRejected):
+        activate_durable_parser_hold(
+            db_session, hold_id=hold.id, expected_version=0,
+            evidence=PlacementEvidence(hold_identity(hold), "test-only-verifier"),
+        )
+    assert hold.state == "preparing" and hold.source_retained is True
+
+
 def test_finalization_binds_once_and_commits_same_upload_lease(db_session, monkeypatch):
     user, lease, generation, token, hold = make_hold(db_session, email="finalize-hold@example.com")
     with pytest.raises(HoldTransitionRejected):
