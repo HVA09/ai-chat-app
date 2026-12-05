@@ -26,17 +26,25 @@ Tracking issue: #768
 
 ## Required architecture before implementation
 
-1. Define a hold record with immutable identity binding: hold ID, upload lease ID, lease generation, attachment/object identity, host identity, boot identity, containment-group identity, parser invocation identity, and verifier evidence digest.
-2. Acquire and commit the hold in the same transaction that establishes the finalized attachment and queue ownership, before any parser/helper can materialize or read source bytes.
-3. Ensure every parser and helper descendant is placed in the delegated containment subtree before source access. If placement cannot be confirmed, fail closed before opening the source.
-4. A trusted verifier must independently confirm the exact containment group is empty after kill/reap, using kernel-observed state. Direct-child exit alone is insufficient.
-5. Release must be an atomic, generation-bound transition authorized only by verifier evidence matching the exact hold, job claim, host boot, and containment identity. Caller labels/timestamps cannot authorize release.
-6. Any controller crash, host reboot, cgroup permission/delegation loss, identity mismatch, stale token, or inconclusive verifier result leaves the hold unresolved and source retained.
-7. Recovery may reconcile metadata only after proving the old containment domain cannot continue reading. No timeout-only reclaim or cleanup.
-8. Keep all worker integration inactive until an isolated Linux PoC, independent review, migration review, and exact-head CI are complete.
+1. **Use a pre-attachment hold.** Its immutable pre-parser identity is rooted in the authoritative `UploadLease`: hold ID/generation, upload lease ID/generation, owner/tenant identity, object-key digest, the hash of the live worker claim token, exactly one parser invocation ID, and host/boot/containment identity plus a unique nonce. `attachment_id` is nullable and absent before parser completion; it is not part of the pre-parser identity.
+2. **Establish the parser claim and hold atomically before source access.** In one database transaction, lock/revalidate the actual owner and `UploadLease` under the repository's established account-deletion lock order. Require `status=processing`, the exact lease generation, matching owner and object-key digest, and the hash of the live worker token. The current `UploadLease` processing claim is authoritative for exactly one parser invocation in this initial design; do not invent a separate job table or accept caller-supplied job IDs/generations/token hashes as proof. Create the `preparing` hold bound to that validated claim in the same transaction. The lease claim and hold must commit or roll back together. No parser/helper may materialize or open source bytes before this commit.
+3. **Activate only after fresh revalidation and placement proof.** In a separate admission transaction, lock/re-read the persisted lease and hold, verify the same live lease generation/token hash and every immutable hold identity, and transition the hold to `active` with compare-and-swap semantics. The parser may proceed only after that transaction commits and trusted containment placement has been independently verified. If any step is interrupted or cannot be proven, retain the hold as `unresolved`; do not open the source or attempt release.
+4. **Bind the attachment exactly once at finalization.** The current upload route creates `FileAttachment` after extraction and before later embedding/indexing I/O. After extraction succeeds, one transaction must lock/revalidate the same lease and hold, verify lease generation/token hash and parser invocation identity, create the attachment, bind its new ID to the hold exactly once, and finalize the lease to `committed` with that same attachment ID. All writes commit or roll back together. A failed or stale finalization leaves the source retained and the hold unresolved; it must not create a committed attachment or authorize cleanup. After binding, the attachment ID is immutable.
+5. Ensure every parser and helper descendant is placed in the delegated containment subtree before source access. If placement cannot be confirmed, fail closed before opening the source.
+6. A trusted verifier must independently confirm the exact containment group is empty after kill/reap, using kernel-observed state. Direct-child exit alone is insufficient.
+7. Release must be an atomic, generation-bound transition authorized only by verifier evidence matching the exact hold, authoritative lease claim, parser invocation, host/boot, and containment identity. Caller labels/timestamps cannot authorize release.
+8. Any controller crash, host reboot, cgroup permission/delegation loss, identity mismatch, stale token, or inconclusive verifier result leaves the hold unresolved and source retained.
+9. Recovery may reconcile metadata only after proving the old containment domain cannot continue reading. No timeout-only reclaim or cleanup.
+10. Keep all worker integration inactive until an isolated Linux PoC, independent review, migration review, and exact-head CI are complete.
+
+The exact transaction boundaries and lock order must be checked against the repository's actual database model and isolation level before implementation. This is a design contract, not a claim that the current worker or schema implements it. Any future fan-out or independent retry semantics require a separately persisted claim model and a new reviewed design.
 
 ## Required test matrix
 
+- Atomic claim/hold admission: actual processing lease claim and pre-attachment hold commit together; injected failure rolls both back.
+- Ordering: hold admission and verified containment precede source open; an early source-open attempt is denied.
+- Attachment finalization: attachment is created after extraction, bound once to the hold, and committed with the same lease; transaction failure rolls all writes back.
+- Identity and generation: stale lease token/generation, wrong owner/object digest, wrong parser invocation, or second attachment binding is rejected.
 - Placement-before-open: parser and every descendant are inside the cgroup before source bytes are opened.
 - Descendant kill: nested helpers are killed; kernel reports `populated 0` only after all descendants exit.
 - Supervisor crash and abrupt parent death.
@@ -44,9 +52,8 @@ Tracking issue: #768
 - cgroup delegation revoked / permission denied / controller unavailable.
 - host reboot and boot-ID change.
 - verifier unavailable, stale, forged, or bound to another hold/job/generation.
-- stale lease token and stale generation cannot heartbeat, finalize, or release.
 - concurrent cleanup/read and independent database-session races.
-- transaction crash windows around hold commit, queue commit, parser start, verifier result, and release.
+- transaction crash windows around hold commit, cgroup creation, parser start, attachment finalization, verifier result, and release.
 - all inconclusive paths retain source and hold; no destructive cleanup is authorized.
 
 ## Acceptance gates
