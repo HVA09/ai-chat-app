@@ -1,3 +1,6 @@
 fastapi>=0.115,<1
 uvicorn[standard]>=0.34,<1
 httpx2>=2.13,<3
+
+# FastAPI telemetry currently requires the pre-1.46 OpenTelemetry get_logger API.
+opentelemetry-api>=1.28,<1.46

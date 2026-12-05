@@ -26,5 +26,7 @@ pgvector>=0.5.1
 boto3>=1.44.14
 
 mcp==2.2.0
+# FastAPI 0.165.x telemetry calls the pre-1.46 get_logger positional API.
+opentelemetry-api>=1.28,<1.46
 httpx2==2.16.2
 httpcore2==2.16.2
