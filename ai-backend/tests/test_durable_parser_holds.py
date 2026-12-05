@@ -254,6 +254,10 @@ def test_finalization_compare_and_swap_failure_does_not_bind_attachment(db_sessi
 
 def test_hold_binding_and_lease_commit_rollback_as_one_transaction(db_session, monkeypatch):
     user, lease, _, token, hold = make_hold(db_session, email="finalize-rollback@example.com")
+    # Isolate the activation, attachment creation, hold binding, and lease
+    # finalization in one savepoint. Rolling back the Session itself would also
+    # erase the fixture's outer transaction and make the baseline rows vanish.
+    transaction = db_session.begin_nested()
     _activate_with_test_verifier(db_session, monkeypatch, hold)
     attachment = FileAttachment(
         user_id=user.id, original_filename="source.csv", stored_filename="source-rollback.csv",
@@ -271,7 +275,7 @@ def test_hold_binding_and_lease_commit_rollback_as_one_transaction(db_session, m
     assert hold.file_attachment_id == attachment.id
     assert lease.status == "committed"
 
-    db_session.rollback()
+    transaction.rollback()
 
     persisted_hold = db_session.query(type(hold)).filter_by(id=hold.id).one()
     persisted_lease = db_session.query(UploadLease).filter_by(id=lease.id).one()
@@ -279,3 +283,4 @@ def test_hold_binding_and_lease_commit_rollback_as_one_transaction(db_session, m
     assert persisted_hold.file_attachment_id is None
     assert persisted_lease.status == "processing"
     assert persisted_lease.attachment_id is None
+    assert db_session.query(FileAttachment).filter_by(stored_filename="source-rollback.csv").count() == 0
