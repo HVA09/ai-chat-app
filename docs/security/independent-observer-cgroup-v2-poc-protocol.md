@@ -1,6 +1,6 @@
 # Independent-observer cgroup-v2 PoC protocol
 
-**Status:** test protocol proposal; not executed.  
+**Status:** protocol proposal with two bounded fault-injection PoCs executed in the separate private lab; the full protocol remains unexecuted.  
 **Target:** disposable Linux VM with an explicitly delegated cgroup-v2 subtree.  
 **Purpose:** replace the basic descendant-kill smoke test with a reproducible evidence protocol. This is still not a production verifier and does not authorize hold release.
 
@@ -93,6 +93,8 @@ Even if all disposable-host runs pass, they establish only behavior on that kern
 
 ## 8. Execution status
 
-The private lab now contains a deterministic `--inject-observer-loss` mode and a manual GitHub Actions input, `inject_observer_loss`. In this mode the observer exits before reading or changing the target cgroup. The coordinator must record the observer's inconclusive exit, refuse a pass, kill only the uniquely owned child cgroup in its failure path, and record whether that child reached `populated=0` and was removed. This is a harness implementation, **not yet an executed test**; the manual workflow run is still pending.
+The private lab's deterministic `--inject-observer-loss` mode was executed in [run 47345968891](https://github.com/HVA09/ai-chat-app-containment-lab/actions/runs/47345968891), at head `c2f6844b7f50c40eb7fd959b8facdccbb305962b`. The observer exited before final observation; the coordinator recorded `INCONCLUSIVE` / `observer_failed_closed_no_release_proof`, did not emit a release pass, killed only its owned child cgroup, verified it empty, and removed it. This validates observer-loss handling only while the coordinator remains alive.
 
-This full protocol has not been run. No suitable delegated Linux VM has yet been confirmed. The previous Termux environment was not writable for cgroup control, and the temporary cloud VM attempt did not provision a VM. No claim of independent-observer proof or release-grade containment is made.
+A separate independent-guardian coordinator-crash PoC was executed in [run 47511766863](https://github.com/HVA09/ai-chat-app-containment-lab/actions/runs/47511766863), at lab head `1b34fbfa632088fab5d5601260751b0a496799c5`. The guardian opened a pidfd for the coordinator before the harness allowed coordinator startup/termination, then reported `PIDFD_CONFIRMED_COORDINATOR_EXIT` after coordinator SIGKILL (`returncode=-9`). It independently observed `cgroup.events` as `populated=0`, `frozen=0`, and `remaining_pids=[]`; result `PASS_GUARDIAN_REAPED_TREE_AFTER_COORDINATOR_SIGKILL`. Artifact [15929317549](https://github.com/HVA09/ai-chat-app-containment-lab/actions/runs/47511766863/artifacts/15929317549), ZIP SHA-256 `50f0956afcee7f8bfd4f9a3a9f20fac8f06ce08a44becf368456e86014a05fe2`.
+
+These are separate, narrowly scoped ephemeral GitHub-hosted Ubuntu PoCs, not execution of this complete protocol. They do not prove guardian restart, observer/guardian loss, permission revocation, cgroup delegation/escape resistance, reboot/recovery, authenticated hold-bound evidence, database lifecycle atomicity, or target-host equivalence. No suitable target-host-equivalent delegated Linux VM has been confirmed; the previous Termux environment was not writable for cgroup control, and the temporary cloud VM attempt did not provision a VM. No release-grade containment claim is made.
