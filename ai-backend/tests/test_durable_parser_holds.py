@@ -392,3 +392,71 @@ def test_hold_binding_and_lease_commit_rollback_as_one_transaction(db_session, m
     assert persisted_lease.status == "processing"
     assert persisted_lease.attachment_id is None
     assert db_session.query(FileAttachment).filter_by(stored_filename="source-rollback.csv").count() == 0
+
+
+def test_database_rejects_hold_with_missing_upload_lease(db_session):
+    from app.models.durable_parser_hold import DurableParserHold
+
+    user, lease, generation, token = make_claim(db_session, email="orphan-lease-hold@example.com")
+    hold = DurableParserHold(
+        id="orphan-lease-hold",
+        owner_id=user.id,
+        object_key_sha256=sha256(lease.object_key.encode()).hexdigest(),
+        upload_lease_id="00000000-0000-0000-0000-000000000000",
+        upload_lease_generation=generation,
+        hold_generation=1,
+        parser_invocation_id="orphan-lease-invocation",
+        claim_token_hash=sha256(token.encode()).hexdigest(),
+        host_id="host", boot_id="boot", cgroup_id="/cg", nonce="nonce",
+    )
+    db_session.add(hold)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_database_rejects_hold_with_missing_attachment(db_session):
+    _, _, _, _, hold = make_hold(db_session, email="orphan-attachment-hold@example.com")
+    hold.file_attachment_id = 987654321
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_database_restricts_deleting_lease_referenced_by_hold(db_session):
+    _, lease, _, _, hold = make_hold(db_session, email="restrict-lease-delete@example.com")
+    db_session.delete(lease)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_database_restricts_deleting_bound_attachment(db_session):
+    user, lease, _, _, hold = make_hold(db_session, email="restrict-attachment-delete@example.com")
+    attachment = FileAttachment(
+        user_id=user.id, original_filename="retained.csv", stored_filename="retained-fk.csv",
+        object_key=lease.object_key, content_type="text/csv", size_bytes=10,
+    )
+    db_session.add(attachment)
+    db_session.flush()
+    hold.file_attachment_id = attachment.id
+    db_session.flush()
+
+    db_session.delete(attachment)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_owner_id_remains_historical_snapshot_after_account_deletion(db_session):
+    user, lease, _, _, hold = make_hold(db_session, email="owner-snapshot@example.com")
+    original_owner_id = user.id
+
+    db_session.delete(user)
+    db_session.flush()
+    db_session.refresh(hold)
+    db_session.refresh(lease)
+
+    assert hold.owner_id == original_owner_id
+    assert lease.user_id is None
+    assert db_session.query(UploadLease).filter_by(id=lease.id).one()
