@@ -277,8 +277,8 @@ def test_hold_binding_and_lease_commit_rollback_as_one_transaction(db_session, m
 
     transaction.rollback()
 
-    persisted_hold = db_session.query(type(hold)).filter_by(id=hold.id).one()
-    persisted_lease = db_session.query(UploadLease).filter_by(id=lease.id).one()
+    persisted_hold = db_session.query(type(hold)).filter_by(id=hold.id).populate_existing().one()
+    persisted_lease = db_session.query(UploadLease).filter_by(id=lease.id).populate_existing().one()
     assert persisted_hold.state == "preparing"
     assert persisted_hold.file_attachment_id is None
     assert persisted_lease.status == "processing"
