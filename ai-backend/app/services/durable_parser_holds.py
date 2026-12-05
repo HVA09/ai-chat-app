@@ -212,6 +212,21 @@ def finalize_durable_parser_hold(
         db, lease_id=hold_candidate.upload_lease_id,
         generation=hold_candidate.upload_lease_generation, owner_token=owner_token,
     )
+    hold = (
+        db.query(DurableParserHold).filter(DurableParserHold.id == hold_id)
+        .with_for_update().populate_existing().first()
+    )
+    expected_token_hash = sha256(_required(owner_token, "owner_token", 512).encode()).hexdigest()
+    if (
+        hold is None or hold.state != "active" or hold.file_attachment_id is not None
+        or hold.upload_lease_id != lease.id
+        or hold.upload_lease_generation != lease.generation
+        or hold.owner_id != lease.user_id
+        or hold.object_key_sha256 != sha256(lease.object_key.encode()).hexdigest()
+        or hold.claim_token_hash != expected_token_hash
+        or not hold.source_retained
+    ):
+        raise HoldTransitionRejected("attachment binding requires the active hold to match the complete live lease identity")
     attachment = (
         db.query(FileAttachment).filter(FileAttachment.id == attachment_id)
         .populate_existing().first()
@@ -219,15 +234,9 @@ def finalize_durable_parser_hold(
     if (
         attachment is None or attachment.user_id != lease.user_id
         or attachment.object_key != lease.object_key
-        or sha256(attachment.object_key.encode()).hexdigest() != hold_candidate.object_key_sha256
+        or sha256(attachment.object_key.encode()).hexdigest() != hold.object_key_sha256
     ):
         raise HoldTransitionRejected("final attachment owner or object key does not match the lease")
-    hold = (
-        db.query(DurableParserHold).filter(DurableParserHold.id == hold_id)
-        .with_for_update().populate_existing().first()
-    )
-    if hold is None or hold.state != "active" or hold.file_attachment_id is not None:
-        raise HoldTransitionRejected("attachment binding requires an active verified hold and must occur only once")
     if not finalize_upload_lease(
         db, lease_id=lease.id, generation=lease.generation,
         owner_token=owner_token, attachment_id=attachment.id,
