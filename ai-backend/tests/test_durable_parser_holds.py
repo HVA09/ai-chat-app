@@ -189,6 +189,39 @@ def test_finalization_rejects_wrong_owner_or_object(db_session, monkeypatch):
     assert hold.file_attachment_id is None and lease.status == "processing"
 
 
+@pytest.mark.parametrize("identity_drift", ["claim_token_hash", "object_key_sha256", "owner_id", "upload_lease_generation"])
+def test_finalization_rejects_hold_identity_drift_after_activation(db_session, monkeypatch, identity_drift):
+    user, lease, generation, token, hold = make_hold(
+        db_session, email=f"hold-identity-drift-{identity_drift}@example.com"
+    )
+    _activate_with_test_verifier(db_session, monkeypatch, hold)
+    if identity_drift == "claim_token_hash":
+        hold.claim_token_hash = sha256(b"rotated-worker-token").hexdigest()
+    elif identity_drift == "object_key_sha256":
+        hold.object_key_sha256 = sha256(b"other-object-key").hexdigest()
+    elif identity_drift == "owner_id":
+        hold.owner_id = user.id + 10000
+    else:
+        hold.upload_lease_generation = generation + 1
+    db_session.flush()
+
+    attachment = FileAttachment(
+        user_id=user.id, original_filename="source.csv", stored_filename=f"source-drift-{identity_drift}.csv",
+        object_key=lease.object_key, content_type="text/csv", size_bytes=10,
+    )
+    db_session.add(attachment)
+    db_session.flush()
+
+    with pytest.raises(HoldTransitionRejected):
+        finalize_durable_parser_hold(
+            db_session, hold_id=hold.id, owner_token=token, attachment_id=attachment.id
+        )
+
+    assert hold.file_attachment_id is None
+    assert lease.status == "processing"
+    assert lease.attachment_id is None
+
+
 def test_source_access_rechecks_live_claim_and_active_hold(db_session, monkeypatch):
     _, lease, generation, token, hold = make_hold(db_session, email="source-access@example.com")
     from app.services import durable_parser_holds
