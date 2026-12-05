@@ -18,10 +18,12 @@ def upgrade() -> None:
     op.create_table(
         "durable_parser_holds",
         sa.Column("id", sa.String(length=36), primary_key=True),
-        sa.Column("file_attachment_id", sa.Integer(), nullable=True),
+        sa.Column("file_attachment_id", sa.Integer(), sa.ForeignKey("file_attachments.id", ondelete="RESTRICT"), nullable=True),
+        # owner_id is an immutable historical snapshot, intentionally not an FK:
+        # account deletion must not erase the identity on retained hold records.
         sa.Column("owner_id", sa.Integer(), nullable=False),
         sa.Column("object_key_sha256", sa.String(length=64), nullable=False),
-        sa.Column("upload_lease_id", sa.String(length=36), nullable=False),
+        sa.Column("upload_lease_id", sa.String(length=36), sa.ForeignKey("upload_leases.id", ondelete="RESTRICT"), nullable=False),
         sa.Column("upload_lease_generation", sa.Integer(), nullable=False),
         sa.Column("hold_generation", sa.Integer(), nullable=False),
         sa.Column("parser_invocation_id", sa.String(length=36), nullable=False),
