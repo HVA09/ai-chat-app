@@ -227,3 +227,53 @@ def test_database_rejects_unverified_release_state(db_session):
     with pytest.raises(IntegrityError):
         db_session.flush()
     db_session.rollback()
+
+
+
+def test_finalization_compare_and_swap_failure_does_not_bind_attachment(db_session, monkeypatch):
+    user, lease, _, token, hold = make_hold(db_session, email="finalize-cas-failure@example.com")
+    _activate_with_test_verifier(db_session, monkeypatch, hold)
+    attachment = FileAttachment(
+        user_id=user.id, original_filename="source.csv", stored_filename="source-cas-failure.csv",
+        object_key=lease.object_key, content_type="text/csv", size_bytes=10,
+    )
+    db_session.add(attachment)
+    db_session.flush()
+    from app.services import durable_parser_holds
+    monkeypatch.setattr(durable_parser_holds, "finalize_upload_lease", lambda **_kwargs: False)
+
+    with pytest.raises(HoldTransitionRejected):
+        finalize_durable_parser_hold(
+            db_session, hold_id=hold.id, owner_token=token, attachment_id=attachment.id
+        )
+
+    assert hold.file_attachment_id is None
+    assert lease.status == "processing"
+    assert lease.attachment_id is None
+
+
+def test_hold_binding_and_lease_commit_rollback_as_one_transaction(db_session, monkeypatch):
+    user, lease, _, token, hold = make_hold(db_session, email="finalize-rollback@example.com")
+    _activate_with_test_verifier(db_session, monkeypatch, hold)
+    attachment = FileAttachment(
+        user_id=user.id, original_filename="source.csv", stored_filename="source-rollback.csv",
+        object_key=lease.object_key, content_type="text/csv", size_bytes=10,
+    )
+    db_session.add(attachment)
+    db_session.flush()
+
+    finalize_durable_parser_hold(
+        db_session, hold_id=hold.id, owner_token=token, attachment_id=attachment.id
+    )
+    db_session.flush()
+    assert hold.file_attachment_id == attachment.id
+    assert lease.status == "committed"
+
+    db_session.rollback()
+
+    persisted_hold = db_session.query(type(hold)).filter_by(id=hold.id).one()
+    persisted_lease = db_session.query(UploadLease).filter_by(id=lease.id).one()
+    assert persisted_hold.state == "preparing"
+    assert persisted_hold.file_attachment_id is None
+    assert persisted_lease.status == "processing"
+    assert persisted_lease.attachment_id is None
