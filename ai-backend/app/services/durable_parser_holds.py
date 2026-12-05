@@ -281,6 +281,8 @@ def authorize_parser_source_access(
     )
     if (
         hold is None or hold.state != "active" or not hold.source_retained
+        or hold.upload_lease_id != lease.id
+        or hold.upload_lease_generation != lease.generation
         or hold.owner_id != lease.user_id
         or hold.object_key_sha256 != sha256(lease.object_key.encode()).hexdigest()
         or hold.claim_token_hash != sha256(owner_token.encode()).hexdigest()
