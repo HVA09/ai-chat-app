@@ -88,6 +88,34 @@ def _lock_current_lease(db: Session, *, lease_id: str, generation: int, owner_to
     return lease
 
 
+def _lock_lease_for_hold_identity(db: Session, identity: HoldIdentity) -> UploadLease:
+    """Revalidate the same live lease claim before accepting placement evidence."""
+    candidate = db.query(UploadLease.user_id).filter(
+        UploadLease.id == identity.upload_lease_id
+    ).first()
+    if candidate is None or candidate[0] is None:
+        raise HoldTransitionRejected("upload lease is missing or has no live owner")
+    owner_id = candidate[0]
+    if owner_id != identity.owner_id or not lock_user_for_update(db, owner_id):
+        raise HoldTransitionRejected("upload lease owner changed or no longer exists")
+    lease = (
+        db.query(UploadLease)
+        .filter(UploadLease.id == identity.upload_lease_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if (
+        lease is None or lease.user_id != identity.owner_id
+        or lease.status != "processing"
+        or lease.generation != identity.upload_lease_generation
+        or lease.owner_token_hash != identity.claim_token_hash
+        or sha256(lease.object_key.encode()).hexdigest() != identity.object_key_sha256
+    ):
+        raise HoldTransitionRejected("placement evidence is not bound to the current live upload claim")
+    return lease
+
+
 def create_durable_parser_hold(
     db: Session, *, upload_lease_id: str, upload_lease_generation: int,
     owner_token: str, hold_generation: int, parser_invocation_id: str,
@@ -132,9 +160,19 @@ def hold_identity(hold: DurableParserHold) -> HoldIdentity:
 
 
 def activate_durable_parser_hold(db: Session, *, hold_id: str, expected_version: int, evidence: PlacementEvidence) -> int:
-    hold = db.query(DurableParserHold).filter(DurableParserHold.id == hold_id).with_for_update().populate_existing().first()
+    # Preserve the global lock order: User -> UploadLease -> DurableParserHold.
+    candidate = db.query(DurableParserHold).filter(DurableParserHold.id == hold_id).first()
+    if candidate is None or evidence.identity.hold_id != hold_id:
+        raise HoldTransitionRejected("hold not found or evidence identity mismatch")
+    _lock_lease_for_hold_identity(db, evidence.identity)
+    hold = (
+        db.query(DurableParserHold).filter(DurableParserHold.id == hold_id)
+        .with_for_update().populate_existing().first()
+    )
     if hold is None or evidence.identity != hold_identity(hold):
         raise HoldTransitionRejected("placement evidence does not match the complete hold identity")
+    if hold.state != "preparing" or hold.version != expected_version or not hold.source_retained:
+        raise HoldTransitionRejected("only the current retained preparing hold can be activated")
     if not evidence.evidence_id or not _verify_placement_evidence(evidence):
         raise HoldTransitionRejected("placement evidence verification failed")
     result = db.execute(
