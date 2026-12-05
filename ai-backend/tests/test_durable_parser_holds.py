@@ -147,8 +147,11 @@ def test_finalization_binds_once_and_commits_same_upload_lease(db_session, monke
 def test_finalization_rejects_wrong_owner_or_object(db_session, monkeypatch):
     user, lease, generation, token, hold = make_hold(db_session, email="wrong-finalize@example.com")
     _activate_with_test_verifier(db_session, monkeypatch, hold)
+    other_user = User(email="wrong-finalize-owner@example.com", hashed_password="test-only-not-a-login-credential")
+    db_session.add(other_user)
+    db_session.flush()
     attachment = FileAttachment(
-        user_id=user.id + 1000, original_filename="wrong.csv", stored_filename="wrong-final.csv",
+        user_id=other_user.id, original_filename="wrong.csv", stored_filename="wrong-final.csv",
         object_key="other/object.csv", content_type="text/csv", size_bytes=10,
     )
     db_session.add(attachment)
