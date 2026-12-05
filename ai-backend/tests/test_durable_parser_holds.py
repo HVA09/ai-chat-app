@@ -246,6 +246,81 @@ def test_source_access_rechecks_live_claim_and_active_hold(db_session, monkeypat
         )
 
 
+def _inject_hold_lease_identity_drift_after_lease_lock(
+    db_session, monkeypatch, hold, *, field, value,
+):
+    from app.services import durable_parser_holds
+
+    original_lock = durable_parser_holds._lock_current_lease
+
+    def lock_then_drift(db, **kwargs):
+        lease = original_lock(db, **kwargs)
+        setattr(hold, field, value)
+        db.flush()
+        return lease
+
+    monkeypatch.setattr(durable_parser_holds, "_lock_current_lease", lock_then_drift)
+
+
+def test_source_access_rejects_hold_lease_id_drift_after_lock_reload(db_session, monkeypatch):
+    _, lease, generation, token, hold = make_hold(
+        db_session, email="source-access-lease-id-drift@example.com"
+    )
+    from app.services import durable_parser_holds
+    monkeypatch.setattr(durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True)
+    activate_durable_parser_hold(
+        db_session, hold_id=hold.id, expected_version=0,
+        evidence=PlacementEvidence(hold_identity(hold), "test-only-verifier"),
+    )
+    original_lease_id = lease.id
+    original_generation = lease.generation
+    _inject_hold_lease_identity_drift_after_lease_lock(
+        db_session, monkeypatch, hold,
+        field="upload_lease_id", value="00000000-0000-0000-0000-000000000000",
+    )
+
+    with pytest.raises(HoldTransitionRejected):
+        authorize_parser_source_access(
+            db_session, hold_id=hold.id, owner_token=token,
+            expected_hold_generation=1, expected_parser_invocation_id=hold.parser_invocation_id,
+        )
+
+    assert hold.upload_lease_id != lease.id
+    assert hold.state == "active" and hold.source_retained is True
+    assert lease.id == original_lease_id and lease.generation == original_generation
+    assert lease.status == "processing" and lease.attachment_id is None
+
+
+def test_source_access_rejects_hold_lease_generation_drift_after_lock_reload(db_session, monkeypatch):
+    _, lease, generation, token, hold = make_hold(
+        db_session, email="source-access-lease-generation-drift@example.com"
+    )
+    from app.services import durable_parser_holds
+    monkeypatch.setattr(durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True)
+    activate_durable_parser_hold(
+        db_session, hold_id=hold.id, expected_version=0,
+        evidence=PlacementEvidence(hold_identity(hold), "test-only-verifier"),
+    )
+    original_lease_id = lease.id
+    original_generation = lease.generation
+    _inject_hold_lease_identity_drift_after_lease_lock(
+        db_session, monkeypatch, hold,
+        field="upload_lease_generation", value=generation + 1,
+    )
+
+    with pytest.raises(HoldTransitionRejected):
+        authorize_parser_source_access(
+            db_session, hold_id=hold.id, owner_token=token,
+            expected_hold_generation=1, expected_parser_invocation_id=hold.parser_invocation_id,
+        )
+
+    assert hold.upload_lease_id == lease.id
+    assert hold.upload_lease_generation != lease.generation
+    assert hold.state == "active" and hold.source_retained is True
+    assert lease.id == original_lease_id and lease.generation == original_generation
+    assert lease.status == "processing" and lease.attachment_id is None
+
+
 def test_unresolved_transition_retains_source_and_release_remains_disabled(db_session):
     _, _, _, _, hold = make_hold(db_session, email="unresolved-hold@example.com")
     assert mark_durable_parser_hold_unresolved(db_session, hold_id=hold.id, expected_version=0) == 1
