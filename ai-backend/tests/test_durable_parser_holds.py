@@ -275,7 +275,9 @@ def test_source_access_rejects_hold_lease_id_drift_after_lock_reload(db_session,
     original_lease_id = lease.id
     original_generation = lease.generation
     _, other_lease, _, _, _ = make_hold(
-        db_session, email="source-access-lease-id-drift-target@example.com"
+        db_session,
+        email="source-access-lease-id-drift-target@example.com",
+        parser_invocation_id="source-access-lease-id-drift-target-invocation",
     )
     assert other_lease.id != lease.id
     _inject_hold_lease_identity_drift_after_lease_lock(
