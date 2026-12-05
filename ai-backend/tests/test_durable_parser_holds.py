@@ -240,7 +240,7 @@ def test_finalization_compare_and_swap_failure_does_not_bind_attachment(db_sessi
     db_session.add(attachment)
     db_session.flush()
     from app.services import durable_parser_holds
-    monkeypatch.setattr(durable_parser_holds, "finalize_upload_lease", lambda **_kwargs: False)
+    monkeypatch.setattr(durable_parser_holds, "finalize_upload_lease", lambda *_args, **_kwargs: False)
 
     with pytest.raises(HoldTransitionRejected):
         finalize_durable_parser_hold(
@@ -266,6 +266,8 @@ def test_hold_binding_and_lease_commit_rollback_as_one_transaction(db_session, m
         db_session, hold_id=hold.id, owner_token=token, attachment_id=attachment.id
     )
     db_session.flush()
+    db_session.refresh(hold)
+    db_session.refresh(lease)
     assert hold.file_attachment_id == attachment.id
     assert lease.status == "committed"
 
