@@ -45,7 +45,7 @@ def make_hold(db_session, **kwargs):
     )
     hold = create_durable_parser_hold(
         db_session, upload_lease_id=lease.id, upload_lease_generation=generation,
-        owner_token=token, hold_generation=1,
+        owner_token=token, hold_generation=kwargs.pop("hold_generation", 1),
         parser_invocation_id=kwargs.pop("parser_invocation_id", "parser-invocation-1"),
         host_id="lab-host-a", boot_id="boot-a", cgroup_id="/delegated/hold-a",
         nonce="nonce-a",
@@ -277,6 +277,7 @@ def test_source_access_rejects_hold_lease_id_drift_after_lock_reload(db_session,
     _, other_lease, _, _, _ = make_hold(
         db_session,
         email="source-access-lease-id-drift-target@example.com",
+        hold_generation=2,
         parser_invocation_id="lease-id-drift-target",
     )
     assert other_lease.id != lease.id
