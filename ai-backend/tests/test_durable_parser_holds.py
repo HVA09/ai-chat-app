@@ -12,6 +12,7 @@ from app.services.durable_parser_holds import (
     PlacementEvidence,
     activate_durable_parser_hold,
     authorize_parser_source_access,
+    open_parser_source_with_hold,
     create_durable_parser_hold,
     finalize_durable_parser_hold,
     hold_identity,
@@ -246,6 +247,57 @@ def test_source_access_rechecks_live_claim_and_active_hold(db_session, monkeypat
         )
 
 
+def test_guarded_source_open_runs_before_lease_hold_transaction_ends(db_session, monkeypatch):
+    _, _, _, token, hold = make_hold(db_session, email="guarded-source-open@example.com")
+    from app.services import durable_parser_holds
+    monkeypatch.setattr(durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True)
+    activate_durable_parser_hold(
+        db_session, hold_id=hold.id, expected_version=0,
+        evidence=PlacementEvidence(hold_identity(hold), "test-only-verifier"),
+    )
+    opened_inside_transaction = []
+
+    def source_opener():
+        opened_inside_transaction.append(db_session.in_transaction())
+        return "opened-source-handle"
+
+    handle = open_parser_source_with_hold(
+        db_session, hold_id=hold.id, owner_token=token,
+        expected_hold_generation=1,
+        expected_parser_invocation_id=hold.parser_invocation_id,
+        source_opener=source_opener,
+    )
+
+    assert handle == "opened-source-handle"
+    assert opened_inside_transaction == [True]
+    assert db_session.in_transaction()
+
+
+def test_finalization_rejects_deletion_pending_attachment(db_session, monkeypatch):
+    user, lease, _, token, hold = make_hold(db_session, email="finalize-deletion-pending@example.com")
+    from app.services import durable_parser_holds
+    monkeypatch.setattr(durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True)
+    activate_durable_parser_hold(
+        db_session, hold_id=hold.id, expected_version=0,
+        evidence=PlacementEvidence(hold_identity(hold), "test-only-verifier"),
+    )
+    attachment = FileAttachment(
+        user_id=user.id, original_filename="pending.csv", stored_filename="pending-final.csv",
+        object_key=lease.object_key, content_type="text/csv", size_bytes=10,
+        deletion_status="deletion_pending",
+    )
+    db_session.add(attachment)
+    db_session.flush()
+
+    with pytest.raises(HoldTransitionRejected):
+        finalize_durable_parser_hold(
+            db_session, hold_id=hold.id, owner_token=token, attachment_id=attachment.id
+        )
+
+    assert hold.file_attachment_id is None
+    assert lease.status == "processing" and lease.attachment_id is None
+
+
 def _inject_hold_lease_identity_drift_after_lease_lock(
     db_session, monkeypatch, hold, *, field, value,
 ):
@@ -453,6 +505,41 @@ def test_database_restricts_deleting_bound_attachment(db_session):
     with pytest.raises(IntegrityError):
         db_session.flush()
     db_session.rollback()
+
+
+
+def test_account_deletion_is_restricted_while_bound_hold_retains_attachment(db_session, monkeypatch):
+    user, lease, _, token, hold = make_hold(db_session, email="bound-hold-account-delete@example.com")
+    from app.services import durable_parser_holds
+    monkeypatch.setattr(durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True)
+    activate_durable_parser_hold(
+        db_session, hold_id=hold.id, expected_version=0,
+        evidence=PlacementEvidence(hold_identity(hold), "test-only-verifier"),
+    )
+    attachment = FileAttachment(
+        user_id=user.id, original_filename="retained.csv", stored_filename="retained-bound-account.csv",
+        object_key=lease.object_key, content_type="text/csv", size_bytes=10,
+    )
+    db_session.add(attachment)
+    db_session.flush()
+    finalize_durable_parser_hold(
+        db_session, hold_id=hold.id, owner_token=token, attachment_id=attachment.id
+    )
+    db_session.flush()
+
+    # source_retained=True plus the hold's RESTRICT FK intentionally blocks account
+    # deletion until a future independently verified release lifecycle exists.
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.delete(user)
+            db_session.flush()
+
+    db_session.expire_all()
+    assert db_session.query(User).filter_by(id=user.id).one()
+    assert db_session.query(FileAttachment).filter_by(id=attachment.id).one()
+    persisted_hold = db_session.query(type(hold)).filter_by(id=hold.id).one()
+    assert persisted_hold.file_attachment_id == attachment.id
+    assert persisted_hold.source_retained is True
 
 
 def test_owner_id_remains_historical_snapshot_after_account_deletion(db_session):
