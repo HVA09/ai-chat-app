@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
+from typing import Callable, TypeVar
 from uuid import uuid4
 
 from sqlalchemy import update
@@ -13,6 +14,8 @@ from app.models.file_attachment import FileAttachment
 from app.models.upload_lease import UploadLease
 from app.services.project_file_retention import lock_user_for_update
 from app.services.upload_leases import finalize_upload_lease
+
+_SourceHandle = TypeVar("_SourceHandle")
 
 
 class DurableParserHoldError(RuntimeError):
@@ -227,16 +230,19 @@ def finalize_durable_parser_hold(
         or not hold.source_retained
     ):
         raise HoldTransitionRejected("attachment binding requires the active hold to match the complete live lease identity")
+    # Lock the attachment after User -> UploadLease -> DurableParserHold.
+    # A deletion-pending attachment must never be bound to a retained parser hold.
     attachment = (
         db.query(FileAttachment).filter(FileAttachment.id == attachment_id)
-        .populate_existing().first()
+        .with_for_update().populate_existing().first()
     )
     if (
         attachment is None or attachment.user_id != lease.user_id
+        or attachment.deletion_status != "available"
         or attachment.object_key != lease.object_key
         or sha256(attachment.object_key.encode()).hexdigest() != hold.object_key_sha256
     ):
-        raise HoldTransitionRejected("final attachment owner or object key does not match the lease")
+        raise HoldTransitionRejected("final attachment owner, deletion state, or object key does not match the lease")
     if not finalize_upload_lease(
         db, lease_id=lease.id, generation=lease.generation,
         owner_token=owner_token, attachment_id=attachment.id,
@@ -267,7 +273,7 @@ def authorize_parser_source_access(
     db: Session, *, hold_id: str, owner_token: str,
     expected_hold_generation: int, expected_parser_invocation_id: str,
 ) -> bool:
-    """Verify the live lease claim and active hold under locks through source-open."""
+    """Authorize source access under row locks; caller must keep this Session transaction open through open()."""
     candidate = db.query(DurableParserHold).filter(DurableParserHold.id == hold_id).first()
     if candidate is None:
         raise HoldTransitionRejected("hold not found")
@@ -291,6 +297,36 @@ def authorize_parser_source_access(
     ):
         raise HoldTransitionRejected("source access requires the active hold for the current lease claim")
     return True
+
+
+def open_parser_source_with_hold(
+    db: Session, *, hold_id: str, owner_token: str,
+    expected_hold_generation: int, expected_parser_invocation_id: str,
+    source_opener: Callable[[], _SourceHandle],
+) -> _SourceHandle:
+    """Invoke the real source opener before the lease/hold row-lock transaction ends.
+
+    The caller supplies only the operation that opens the already-selected source;
+    it is not a placement verifier. The opened handle is returned only if the same
+    SQLAlchemy transaction that acquired the lease/hold locks remains active for
+    the entire source-open call. The caller must not commit/rollback that Session
+    transaction before this function invokes source_opener.
+    """
+    authorize_parser_source_access(
+        db, hold_id=hold_id, owner_token=owner_token,
+        expected_hold_generation=expected_hold_generation,
+        expected_parser_invocation_id=expected_parser_invocation_id,
+    )
+    transaction = db.get_transaction()
+    if transaction is None or not transaction.is_active:
+        raise HoldTransitionRejected("source open requires the active lease/hold lock transaction")
+    opened = source_opener()
+    if db.get_transaction() is not transaction or not transaction.is_active:
+        close = getattr(opened, "close", None)
+        if callable(close):
+            close()
+        raise HoldTransitionRejected("source-open operation ended the lease/hold lock transaction")
+    return opened
 
 
 def release_durable_parser_hold(*_args, **_kwargs) -> None:
