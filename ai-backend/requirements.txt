@@ -29,4 +29,4 @@ mcp==2.2.0
 # FastAPI 0.165.x telemetry calls the pre-1.46 get_logger positional API.
 opentelemetry-api>=1.28,<1.46
 httpx2==2.16.2
-httpcore2==2.16.2
+httpcore2==2.18.0
