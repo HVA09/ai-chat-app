@@ -9,7 +9,7 @@ import time
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, text, update
+from sqlalchemy import delete, event, text, update
 from sqlalchemy.orm import sessionmaker
 
 from app.models import FileAttachment, UploadLease, User
@@ -39,15 +39,26 @@ def race_store(db_session):
     created = []
     yield engine, factory, created
     with factory() as session:
-        for item in created:
-            session.execute(delete(DurableParserHold).where(DurableParserHold.id == item["hold_id"]))
-        for item in created:
-            if item.get("attachment_id") is not None:
-                session.execute(delete(FileAttachment).where(FileAttachment.id == item["attachment_id"]))
-        for item in created:
-            session.execute(delete(UploadLease).where(UploadLease.id == item["lease_id"]))
-        for item in created:
-            session.execute(delete(User).where(User.id == item["user_id"]))
+        # Remove retained holds before either referenced parent. Delete leases
+        # before attachments because leases may still point at their output.
+        hold_ids = [item["hold_id"] for item in created]
+        if hold_ids:
+            session.execute(delete(DurableParserHold).where(DurableParserHold.id.in_(hold_ids)))
+            session.flush()
+        lease_ids = [item["lease_id"] for item in created]
+        if lease_ids:
+            session.execute(delete(UploadLease).where(UploadLease.id.in_(lease_ids)))
+            session.flush()
+        attachment_ids = [
+            item["attachment_id"] for item in created if item.get("attachment_id") is not None
+        ]
+        if attachment_ids:
+            session.execute(delete(FileAttachment).where(FileAttachment.id.in_(attachment_ids)))
+            session.flush()
+        user_ids = [item["user_id"] for item in created]
+        if user_ids:
+            session.execute(delete(User).where(User.id.in_(user_ids)))
+            session.flush()
         session.commit()
 
 
@@ -119,30 +130,46 @@ def _attachment(factory, item, created):
         item["attachment_id"] = attachment.id
 
 
-def _wait_until_postgres_lock_wait(engine, pid, timeout=10):
+def _wait_until_postgres_lock_wait(engine, pid, blocker_pid, query_fragment, timeout=10):
     deadline = time.monotonic() + timeout
+    last_activity = None
     while time.monotonic() < deadline:
         with engine.connect() as observer:
-            wait_type = observer.execute(
-                text("SELECT wait_event_type FROM pg_stat_activity WHERE pid = :pid"),
+            last_activity = observer.execute(
+                text(
+                    "SELECT wait_event_type, state, query, pg_blocking_pids(pid) AS blocking_pids "
+                    "FROM pg_stat_activity WHERE pid = :pid"
+                ),
                 {"pid": pid},
-            ).scalar_one_or_none()
-        if wait_type == "Lock":
+            ).mappings().one_or_none()
+        if (
+            last_activity is not None
+            and last_activity["state"] == "active"
+            and last_activity["wait_event_type"] == "Lock"
+            and blocker_pid in (last_activity["blocking_pids"] or [])
+            and query_fragment.lower() in last_activity["query"].lower()
+        ):
             return
         time.sleep(0.01)
-    raise AssertionError(f"PostgreSQL backend {pid} did not enter a lock wait")
+    raise AssertionError(
+        f"PostgreSQL backend {pid} did not block on {blocker_pid} while executing "
+        f"{query_fragment!r}; last_activity={dict(last_activity) if last_activity else None!r}"
+    )
 
 
-def _race(engine, factory, first_action, second_action):
+def _race(engine, factory, first_action, second_action, *, second_sql_fragment):
     first_locked = threading.Event()
     release_first = threading.Event()
     second_pid_ready = threading.Event()
+    second_transition_started = threading.Event()
     outcomes = {}
+    first_pid = {}
     second_pid = {}
 
     def first_worker():
         try:
             with factory() as session:
+                first_pid["pid"] = session.execute(text("SELECT pg_backend_pid()")).scalar_one()
                 first_action(session)
                 first_locked.set()
                 if not release_first.wait(15):
@@ -157,6 +184,15 @@ def _race(engine, factory, first_action, second_action):
         try:
             with factory() as session:
                 second_pid["pid"] = session.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                connection = session.connection()
+
+                def observe_transition(_connection, _cursor, statement, *_args):
+                    if second_sql_fragment.lower() in statement.lower():
+                        second_transition_started.set()
+
+                # Attach to this connection only. The event fires immediately before
+                # the second transaction sends its actual transition SQL to PostgreSQL.
+                event.listen(connection, "before_cursor_execute", observe_transition)
                 second_pid_ready.set()
                 try:
                     second_action(session)
@@ -165,6 +201,8 @@ def _race(engine, factory, first_action, second_action):
                 except BaseException as exc:
                     session.rollback()
                     outcomes["second_error"] = exc
+                finally:
+                    event.remove(connection, "before_cursor_execute", observe_transition)
         except BaseException as exc:
             outcomes["second_worker_error"] = exc
             second_pid_ready.set()
@@ -178,13 +216,20 @@ def _race(engine, factory, first_action, second_action):
     try:
         assert second_pid_ready.wait(10), "second transaction did not start"
         assert "second_worker_error" not in outcomes, repr(outcomes.get("second_worker_error"))
-        _wait_until_postgres_lock_wait(engine, second_pid["pid"])
+        assert second_transition_started.wait(10), (
+            f"second transaction did not reach SQL for {second_sql_fragment!r}"
+        )
+        _wait_until_postgres_lock_wait(
+            engine, second_pid["pid"], first_pid["pid"], second_sql_fragment
+        )
     finally:
         release_first.set()
-    f1.result(timeout=20)
-    f2.result(timeout=20)
-    first.shutdown(wait=True)
-    second.shutdown(wait=True)
+        try:
+            f1.result(timeout=20)
+            f2.result(timeout=20)
+        finally:
+            first.shutdown(wait=True)
+            second.shutdown(wait=True)
     assert "first_error" not in outcomes, repr(outcomes.get("first_error"))
     assert "second_worker_error" not in outcomes, repr(outcomes.get("second_worker_error"))
     assert outcomes.get("first") == "committed", outcomes
@@ -223,6 +268,7 @@ def test_activation_and_account_deletion_serialize_on_user_lease_lock(race_store
         engine, factory,
         activate if first_wins else delete_account,
         delete_account if first_wins else activate,
+        second_sql_fragment="users",
     )
     hold, lease, _, user_exists = _snapshot(factory, item)
     if first_wins:
@@ -260,6 +306,7 @@ def test_finalization_and_deletion_pending_serialize_on_attachment_lock(race_sto
         engine, factory,
         finalize if first_wins else mark_pending,
         mark_pending if first_wins else finalize,
+        second_sql_fragment="file_attachments",
     )
     hold, lease, attachment, _ = _snapshot(factory, item)
     assert attachment.deletion_status == "deletion_pending"
@@ -299,6 +346,7 @@ def test_activation_and_unresolved_transition_serialize_on_hold_version(race_sto
         engine, factory,
         activate if first_wins else unresolved,
         unresolved if first_wins else activate,
+        second_sql_fragment="durable_parser_holds",
     )
     hold, _, _, _ = _snapshot(factory, item)
     if first_wins:
@@ -333,6 +381,7 @@ def test_finalization_and_unresolved_transition_serialize_without_source_release
         engine, factory,
         finalize if first_wins else unresolved,
         unresolved if first_wins else finalize,
+        second_sql_fragment="durable_parser_holds",
     )
     hold, lease, attachment, _ = _snapshot(factory, item)
     assert hold.source_retained is True
