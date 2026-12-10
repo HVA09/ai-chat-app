@@ -1,6 +1,7 @@
 # Current upload and reader-lease boundary review
 
 **Reviewed base:** `main` at `b3cc8b5a00fe8911cc95b1714a0dc659768ad6ea`  
+**Snapshot qualification:** This is a historical static source snapshot of that exact `main` commit, not a re-review of the newer PR base `ca6f33ff8ad4aeb54db576366055d2f9171858fc`. Treat route/reader details below as findings at the reviewed SHA only; re-check the source before relying on them as current-main behavior.  
 **Review type:** static source review only; no runtime or CI claim.  
 **Scope:** record the current upload/parser boundary without modifying protected file routes or tests.
 
