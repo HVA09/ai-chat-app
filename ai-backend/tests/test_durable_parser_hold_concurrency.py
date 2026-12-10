@@ -130,30 +130,37 @@ def _attachment(factory, item, created):
         item["attachment_id"] = attachment.id
 
 
-def _wait_until_postgres_lock_wait(engine, pid, blocker_pid, query_fragment, timeout=10):
+def _wait_until_postgres_lock_wait(
+    observer, second_pid, first_pid, observer_pid, query_fragment, outcomes, timeout=10
+):
     deadline = time.monotonic() + timeout
     last_activity = None
     while time.monotonic() < deadline:
-        with engine.connect() as observer:
-            last_activity = observer.execute(
-                text(
-                    "SELECT wait_event_type, state, query, pg_blocking_pids(pid) AS blocking_pids "
-                    "FROM pg_stat_activity WHERE pid = :pid"
-                ),
-                {"pid": pid},
-            ).mappings().one_or_none()
+        last_activity = observer.execute(
+            text(
+                "SELECT state, wait_event_type, query, pg_blocking_pids(pid) AS blocking_pids, "
+                "xact_start, backend_xid::text AS backend_xid, backend_xmin::text AS backend_xmin "
+                "FROM pg_stat_activity WHERE pid = :pid"
+            ),
+            {"pid": second_pid},
+        ).mappings().one_or_none()
         if (
             last_activity is not None
             and last_activity["state"] == "active"
             and last_activity["wait_event_type"] == "Lock"
-            and blocker_pid in (last_activity["blocking_pids"] or [])
+            and first_pid in (last_activity["blocking_pids"] or [])
             and query_fragment.lower() in last_activity["query"].lower()
         ):
             return
         time.sleep(0.01)
     raise AssertionError(
-        f"PostgreSQL backend {pid} did not block on {blocker_pid} while executing "
-        f"{query_fragment!r}; last_activity={dict(last_activity) if last_activity else None!r}"
+        "PostgreSQL lock wait was not observed: "
+        f"first_worker_pid={first_pid}, second_worker_pid={second_pid}, "
+        f"observer_pid={observer_pid}, "
+        f"last_activity={dict(last_activity) if last_activity else None!r}, "
+        f"second_outcome={outcomes.get('second')!r}, "
+        f"second_error={outcomes.get('second_error')!r}, "
+        f"second_worker_error={outcomes.get('second_worker_error')!r}"
     )
 
 
@@ -166,75 +173,93 @@ def _race(engine, factory, first_action, second_action, *, second_sql_fragment):
     first_pid = {}
     second_pid = {}
 
-    def first_worker():
-        try:
-            with factory() as session:
-                first_pid["pid"] = session.execute(text("SELECT pg_backend_pid()")).scalar_one()
-                first_action(session)
-                first_locked.set()
-                if not release_first.wait(15):
-                    raise AssertionError("timed out waiting to release first transaction")
-                session.commit()
-                outcomes["first"] = "committed"
-        except BaseException as exc:  # preserve worker failures for the test thread
-            outcomes["first_error"] = exc
-            first_locked.set()
+    # Keep one observer connection checked out for the entire race. This prevents
+    # pool reuse of either worker connection while pg_stat_activity is inspected.
+    with engine.connect() as observer:
+        observer_pid = observer.execute(text("SELECT pg_backend_pid()")).scalar_one()
 
-    def second_worker():
-        try:
-            with factory() as session:
-                second_pid["pid"] = session.execute(text("SELECT pg_backend_pid()")).scalar_one()
-                connection = session.connection()
-
-                def observe_transition(_connection, _cursor, statement, *_args):
-                    if second_sql_fragment.lower() in statement.lower():
-                        second_transition_started.set()
-
-                # Attach to this connection only. The event fires immediately before
-                # the second transaction sends its actual transition SQL to PostgreSQL.
-                event.listen(connection, "before_cursor_execute", observe_transition)
-                second_pid_ready.set()
-                try:
-                    second_action(session)
+        def first_worker():
+            try:
+                with factory() as session:
+                    first_pid["pid"] = session.execute(
+                        text("SELECT pg_backend_pid()")
+                    ).scalar_one()
+                    first_action(session)
+                    first_locked.set()
+                    if not release_first.wait(15):
+                        raise AssertionError("timed out waiting to release first transaction")
                     session.commit()
-                    outcomes["second"] = "committed"
-                except BaseException as exc:
-                    session.rollback()
-                    outcomes["second_error"] = exc
-                finally:
-                    event.remove(connection, "before_cursor_execute", observe_transition)
-        except BaseException as exc:
-            outcomes["second_worker_error"] = exc
-            second_pid_ready.set()
+                    outcomes["first"] = "committed"
+                outcomes["first_transaction_status"] = "closed"
+            except BaseException as exc:  # preserve worker failures for the test thread
+                outcomes["first_error"] = exc
+                first_locked.set()
 
-    first = ThreadPoolExecutor(max_workers=1)
-    second = ThreadPoolExecutor(max_workers=1)
-    f1 = first.submit(first_worker)
-    assert first_locked.wait(10), "first transaction did not acquire its lock"
-    assert "first_error" not in outcomes, repr(outcomes.get("first_error"))
-    f2 = second.submit(second_worker)
-    try:
-        assert second_pid_ready.wait(10), "second transaction did not start"
-        assert "second_worker_error" not in outcomes, repr(outcomes.get("second_worker_error"))
-        assert second_transition_started.wait(10), (
-            f"second transaction did not reach SQL for {second_sql_fragment!r}"
-        )
-        _wait_until_postgres_lock_wait(
-            engine, second_pid["pid"], first_pid["pid"], second_sql_fragment
-        )
-    finally:
-        release_first.set()
-        try:
-            f1.result(timeout=20)
-            f2.result(timeout=20)
-        finally:
-            first.shutdown(wait=True)
-            second.shutdown(wait=True)
+        def second_worker():
+            try:
+                with factory() as session:
+                    second_pid["pid"] = session.execute(
+                        text("SELECT pg_backend_pid()")
+                    ).scalar_one()
+                    connection = session.connection()
+
+                    def observe_transition(_connection, _cursor, statement, *_args):
+                        if second_sql_fragment.lower() in statement.lower():
+                            second_transition_started.set()
+
+                    # This hook marks the actual transition SQL immediately before
+                    # it is sent on the second worker's own checked-out connection.
+                    event.listen(connection, "before_cursor_execute", observe_transition)
+                    second_pid_ready.set()
+                    try:
+                        second_action(session)
+                        session.commit()
+                        outcomes["second"] = "committed"
+                    except BaseException as exc:
+                        outcomes["second_error"] = exc
+                        session.rollback()
+                    finally:
+                        outcomes["second_transaction_status"] = str(
+                            session.get_transaction()
+                        )
+                        event.remove(connection, "before_cursor_execute", observe_transition)
+            except BaseException as exc:
+                outcomes["second_worker_error"] = exc
+                second_pid_ready.set()
+
+        with ThreadPoolExecutor(max_workers=1) as first, ThreadPoolExecutor(max_workers=1) as second:
+            f1 = first.submit(first_worker)
+            assert first_locked.wait(10), "first transaction did not acquire its lock"
+            assert "first_error" not in outcomes, repr(outcomes.get("first_error"))
+            f2 = second.submit(second_worker)
+            try:
+                assert second_pid_ready.wait(10), "second transaction did not start"
+                assert "second_worker_error" not in outcomes, repr(outcomes.get("second_worker_error"))
+                assert first_pid["pid"] != second_pid["pid"], (
+                    f"worker sessions share PostgreSQL backend PID {first_pid['pid']}"
+                )
+                assert observer_pid not in (first_pid["pid"], second_pid["pid"]), (
+                    "observer connection must have its own backend: "
+                    f"first={first_pid['pid']}, second={second_pid['pid']}, observer={observer_pid}"
+                )
+                assert second_transition_started.wait(10), (
+                    f"second transaction did not reach SQL for {second_sql_fragment!r}"
+                )
+                # Do not release the first transaction until the fixed observer proves
+                # that the second worker's SQL is blocked by the first worker's PID.
+                _wait_until_postgres_lock_wait(
+                    observer, second_pid["pid"], first_pid["pid"], observer_pid,
+                    second_sql_fragment, outcomes,
+                )
+            finally:
+                release_first.set()
+                f1.result(timeout=20)
+                f2.result(timeout=20)
+
     assert "first_error" not in outcomes, repr(outcomes.get("first_error"))
     assert "second_worker_error" not in outcomes, repr(outcomes.get("second_worker_error"))
     assert outcomes.get("first") == "committed", outcomes
     return outcomes
-
 
 def _snapshot(factory, item):
     with factory() as session:
