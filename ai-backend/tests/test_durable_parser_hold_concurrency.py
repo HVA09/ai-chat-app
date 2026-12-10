@@ -321,8 +321,11 @@ def test_finalization_and_deletion_pending_serialize_on_attachment_lock(race_sto
         assert lease.status == "processing"
 
 
+@pytest.mark.parametrize("_repeat", range(3), ids=["repeat-1", "repeat-2", "repeat-3"])
 @pytest.mark.parametrize("first_wins", [True, False], ids=["activation-before-unresolved", "unresolved-before-activation"])
-def test_activation_and_unresolved_transition_serialize_on_hold_version(race_store, monkeypatch, first_wins):
+def test_activation_and_unresolved_transition_serialize_on_hold_version(
+    race_store, monkeypatch, first_wins, _repeat
+):
     engine, factory, created = race_store
     item = _seed(factory, created)
     monkeypatch.setattr(durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True)
