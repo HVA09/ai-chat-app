@@ -130,8 +130,36 @@ def _attachment(factory, item, created):
         item["attachment_id"] = attachment.id
 
 
+def _matches_expected_statement(statement, query_fragment, statement_kind):
+    normalized = " ".join(statement.lower().split())
+    if query_fragment.lower() not in normalized:
+        return False
+    if statement_kind == "update":
+        return normalized.startswith("update durable_parser_holds ")
+    if statement_kind == "for_update":
+        return (
+            normalized.startswith("select ")
+            and " from durable_parser_holds " in normalized
+            and " for update" in normalized
+        )
+    return True
+
+
+def _hold_snapshot(session, hold_id):
+    return dict(
+        session.execute(
+            text(
+                "SELECT state, version, source_retained "
+                "FROM durable_parser_holds WHERE id = :hold_id"
+            ),
+            {"hold_id": hold_id},
+        ).mappings().one()
+    )
+
+
 def _wait_until_postgres_lock_wait(
-    observer, second_pid, first_pid, observer_pid, query_fragment, outcomes, timeout=10
+    observer, second_pid, first_pid, observer_pid, query_fragment, outcomes,
+    statement_kind="contains", timeout=10
 ):
     deadline = time.monotonic() + timeout
     last_activity = None
@@ -146,10 +174,11 @@ def _wait_until_postgres_lock_wait(
         ).mappings().one_or_none()
         if (
             last_activity is not None
-            and last_activity["state"] == "active"
             and last_activity["wait_event_type"] == "Lock"
             and first_pid in (last_activity["blocking_pids"] or [])
-            and query_fragment.lower() in last_activity["query"].lower()
+            and _matches_expected_statement(
+                last_activity["query"], query_fragment, statement_kind
+            )
         ):
             return
         time.sleep(0.01)
@@ -164,12 +193,15 @@ def _wait_until_postgres_lock_wait(
     )
 
 
-def _race(engine, factory, first_action, second_action, *, second_sql_fragment):
+def _race(
+    engine, factory, first_action, second_action, *, second_sql_fragment,
+    second_statement_kind="contains", diagnostic_hold_id=None,
+):
     first_locked = threading.Event()
     release_first = threading.Event()
     second_pid_ready = threading.Event()
     second_transition_started = threading.Event()
-    outcomes = {}
+    outcomes = {"second_statements": []}
     first_pid = {}
     second_pid = {}
 
@@ -184,7 +216,11 @@ def _race(engine, factory, first_action, second_action, *, second_sql_fragment):
                     first_pid["pid"] = session.execute(
                         text("SELECT pg_backend_pid()")
                     ).scalar_one()
-                    first_action(session)
+                    outcomes["first_action_result"] = first_action(session)
+                    if diagnostic_hold_id is not None:
+                        outcomes["first_uncommitted_snapshot"] = _hold_snapshot(
+                            session, diagnostic_hold_id
+                        )
                     first_locked.set()
                     if not release_first.wait(15):
                         raise AssertionError("timed out waiting to release first transaction")
@@ -203,26 +239,54 @@ def _race(engine, factory, first_action, second_action, *, second_sql_fragment):
                     ).scalar_one()
                     connection = session.connection()
 
-                    def observe_transition(_connection, _cursor, statement, *_args):
-                        if second_sql_fragment.lower() in statement.lower():
+                    current_statement = {"record": None}
+
+                    def observe_statement(_connection, _cursor, statement, *_args):
+                        record = {
+                            "sql": " ".join(statement.split())[:1200],
+                            "rowcount": None,
+                        }
+                        outcomes["second_statements"].append(record)
+                        current_statement["record"] = record
+                        if _matches_expected_statement(
+                            statement, second_sql_fragment, second_statement_kind
+                        ):
                             second_transition_started.set()
 
-                    # This hook marks the actual transition SQL immediately before
-                    # it is sent on the second worker's own checked-out connection.
-                    event.listen(connection, "before_cursor_execute", observe_transition)
+                    def observe_statement_result(_connection, cursor, *_args):
+                        record = current_statement["record"]
+                        if record is not None:
+                            record["rowcount"] = cursor.rowcount
+
+                    # Record SQL in order and signal only on the exact operation
+                    # under test, not an earlier candidate SELECT.
+                    event.listen(connection, "before_cursor_execute", observe_statement)
+                    event.listen(connection, "after_cursor_execute", observe_statement_result)
                     second_pid_ready.set()
                     try:
-                        second_action(session)
+                        outcomes["second_action_result"] = second_action(session)
+                        if diagnostic_hold_id is not None:
+                            outcomes["second_snapshot_before_commit"] = _hold_snapshot(
+                                session, diagnostic_hold_id
+                            )
                         session.commit()
                         outcomes["second"] = "committed"
                     except BaseException as exc:
-                        outcomes["second_error"] = exc
+                        outcomes["second_error"] = repr(exc)
+                        if diagnostic_hold_id is not None:
+                            try:
+                                outcomes["second_snapshot_after_error"] = _hold_snapshot(
+                                    session, diagnostic_hold_id
+                                )
+                            except BaseException as snapshot_error:
+                                outcomes["second_snapshot_error"] = repr(snapshot_error)
                         session.rollback()
                     finally:
                         outcomes["second_transaction_status"] = str(
                             session.get_transaction()
                         )
-                        event.remove(connection, "before_cursor_execute", observe_transition)
+                        event.remove(connection, "before_cursor_execute", observe_statement)
+                        event.remove(connection, "after_cursor_execute", observe_statement_result)
             except BaseException as exc:
                 outcomes["second_worker_error"] = exc
                 second_pid_ready.set()
@@ -249,7 +313,7 @@ def _race(engine, factory, first_action, second_action, *, second_sql_fragment):
                 # that the second worker's SQL is blocked by the first worker's PID.
                 _wait_until_postgres_lock_wait(
                     observer, second_pid["pid"], first_pid["pid"], observer_pid,
-                    second_sql_fragment, outcomes,
+                    second_sql_fragment, outcomes, second_statement_kind,
                 )
             finally:
                 release_first.set()
@@ -375,6 +439,8 @@ def test_activation_and_unresolved_transition_serialize_on_hold_version(
         activate if first_wins else unresolved,
         unresolved if first_wins else activate,
         second_sql_fragment="durable_parser_holds",
+        second_statement_kind="update" if first_wins else "for_update",
+        diagnostic_hold_id=item["hold_id"],
     )
     hold, _, _, _ = _snapshot(factory, item)
     if first_wins:
@@ -410,6 +476,8 @@ def test_finalization_and_unresolved_transition_serialize_without_source_release
         finalize if first_wins else unresolved,
         unresolved if first_wins else finalize,
         second_sql_fragment="durable_parser_holds",
+        second_statement_kind="update" if first_wins else "for_update",
+        diagnostic_hold_id=item["hold_id"],
     )
     hold, lease, attachment, _ = _snapshot(factory, item)
     assert hold.source_retained is True
