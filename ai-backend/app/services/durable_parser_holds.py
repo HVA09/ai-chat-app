@@ -253,11 +253,29 @@ def finalize_durable_parser_hold(
 
 
 def mark_durable_parser_hold_unresolved(db: Session, *, hold_id: str, expected_version: int) -> int:
+    # Serialize against activation/finalization before evaluating the expected version.
+    # A direct UPDATE with version=expected_version can miss an in-flight transition:
+    # PostgreSQL may evaluate the predicate against the older visible tuple and return
+    # rowcount=0 without waiting for the concurrent row update to commit.
+    hold = (
+        db.query(DurableParserHold)
+        .filter(DurableParserHold.id == hold_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if (
+        hold is None
+        or hold.state not in ("preparing", "active")
+        or hold.version != expected_version
+        or not hold.source_retained
+    ):
+        raise HoldTransitionRejected("unresolved compare-and-swap rejected")
     result = db.execute(
         update(DurableParserHold)
         .where(
             DurableParserHold.id == hold_id,
-            DurableParserHold.state.in_(("preparing", "active")),
+            DurableParserHold.state == hold.state,
             DurableParserHold.version == expected_version,
             DurableParserHold.source_retained.is_(True),
         )
