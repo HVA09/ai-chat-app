@@ -288,7 +288,12 @@ def test_activation_and_unresolved_transition_serialize_on_hold_version(race_sto
         )
 
     def unresolved(session):
-        mark_durable_parser_hold_unresolved(session, hold_id=item["hold_id"], expected_version=0)
+        # Activation advances preparing/version=0 to active/version=1.
+        # If activation wins, unresolved must use that new version; if
+        # unresolved wins first, activation expected_version=0 is rejected.
+        mark_durable_parser_hold_unresolved(
+            session, hold_id=item["hold_id"], expected_version=1 if first_wins else 0
+        )
 
     outcomes = _race(
         engine, factory,
@@ -297,14 +302,15 @@ def test_activation_and_unresolved_transition_serialize_on_hold_version(race_sto
     )
     hold, _, _, _ = _snapshot(factory, item)
     if first_wins:
-        # Activation commits first; unresolved is a valid fail-safe follow-up.
+        # Activation advances version to 1; unresolved then advances it to 2.
         assert outcomes.get("second") == "committed"
+        assert hold.version == 2
     else:
-        # An unresolved hold cannot be re-activated after the CAS winner.
+        # Unresolved wins at version 0; activation cannot revive it.
         assert isinstance(outcomes.get("second_error"), HoldTransitionRejected)
+        assert hold.version == 1
     assert hold.source_retained is True
     assert hold.state == "unresolved"
-    assert hold.version == 1
 
 
 @pytest.mark.parametrize("first_wins", [True, False], ids=["finalization-before-unresolved", "unresolved-before-finalization"])
