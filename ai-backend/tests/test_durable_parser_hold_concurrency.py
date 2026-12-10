@@ -4,7 +4,6 @@ These tests intentionally use independent committed Sessions and PostgreSQL row-
 waits. They are not substitutes for target-host cgroup/guardian containment evidence.
 """
 from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
 import threading
 import time
 from uuid import uuid4
@@ -297,9 +296,14 @@ def test_activation_and_unresolved_transition_serialize_on_hold_version(race_sto
         unresolved if first_wins else activate,
     )
     hold, _, _, _ = _snapshot(factory, item)
-    assert isinstance(outcomes.get("second_error"), HoldTransitionRejected)
+    if first_wins:
+        # Activation commits first; unresolved is a valid fail-safe follow-up.
+        assert outcomes.get("second") == "committed"
+    else:
+        # An unresolved hold cannot be re-activated after the CAS winner.
+        assert isinstance(outcomes.get("second_error"), HoldTransitionRejected)
     assert hold.source_retained is True
-    assert hold.state == ("active" if first_wins else "unresolved")
+    assert hold.state == "unresolved"
     assert hold.version == 1
 
 
