@@ -145,28 +145,6 @@ def _matches_expected_statement(statement, query_fragment, statement_kind):
     return True
 
 
-def _matches_observed_query(query, query_fragment, statement_kind):
-    """Match pg_stat_activity's possibly truncated query text.
-
-    The connection hook independently records and matches the complete SQL
-    statement before this observer check is reached. PostgreSQL may truncate
-    pg_stat_activity.query before the trailing FOR UPDATE clause, so the
-    observer correlates the statement's stable SELECT/table prefix with the
-    hook's exact-statement event, plus the live lock and blocker evidence.
-    """
-    normalized = " ".join(query.lower().split())
-    if query_fragment.lower() not in normalized:
-        return False
-    if statement_kind == "update":
-        return normalized.startswith("update durable_parser_holds ")
-    if statement_kind == "for_update":
-        return (
-            normalized.startswith("select ")
-            and " from durable_parser_holds " in normalized
-        )
-    return True
-
-
 def _hold_snapshot(session, hold_id):
     return dict(
         session.execute(
@@ -211,8 +189,12 @@ def _wait_until_postgres_lock_wait(
             last_activity is not None
             and last_activity["wait_event_type"] == "Lock"
             and first_pid in (last_activity["blocking_pids"] or [])
-            and _matches_observed_query(
-                last_activity["query"], query_fragment, statement_kind
+            and any(
+                _matches_expected_statement(
+                    record["sql"], query_fragment, statement_kind
+                )
+                and record["finished_ns"] is None
+                for record in outcomes.get("second_statements", [])
             )
         ):
             outcomes["lock_observation"] = {
