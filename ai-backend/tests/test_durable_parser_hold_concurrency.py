@@ -1,0 +1,341 @@
+"""PostgreSQL multi-session race tests for durable parser-hold transitions.
+
+These tests intentionally use independent committed Sessions and PostgreSQL row-lock
+waits. They are not substitutes for target-host cgroup/guardian containment evidence.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import threading
+import time
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import delete, text, update
+from sqlalchemy.orm import sessionmaker
+
+from app.models import FileAttachment, UploadLease, User
+from app.models.durable_parser_hold import DurableParserHold
+from app.services import durable_parser_holds
+from app.services.durable_parser_holds import (
+    HoldTransitionRejected,
+    PlacementEvidence,
+    activate_durable_parser_hold,
+    create_durable_parser_hold,
+    finalize_durable_parser_hold,
+    hold_identity,
+    mark_durable_parser_hold_unresolved,
+)
+from app.services.upload_leases import claim_upload_lease, create_upload_lease, queue_upload_lease
+
+
+def _factory(db_session):
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    return engine, sessionmaker(bind=engine, expire_on_commit=False)
+
+
+@pytest.fixture
+def race_store(db_session):
+    engine, factory = _factory(db_session)
+    created = []
+    yield engine, factory, created
+    with factory() as session:
+        for item in created:
+            session.execute(delete(DurableParserHold).where(DurableParserHold.id == item["hold_id"]))
+        for item in created:
+            if item.get("attachment_id") is not None:
+                session.execute(delete(FileAttachment).where(FileAttachment.id == item["attachment_id"]))
+        for item in created:
+            session.execute(delete(UploadLease).where(UploadLease.id == item["lease_id"]))
+        for item in created:
+            session.execute(delete(User).where(User.id == item["user_id"]))
+        session.commit()
+
+
+def _seed(factory, created):
+    with factory() as session:
+        suffix = uuid4().hex
+        user = User(email=f"hold-race-{suffix}@example.com", hashed_password="test-only")
+        session.add(user)
+        session.flush()
+        lease, ingress_token = create_upload_lease(
+            session, user_id=user.id, object_key=f"users/{user.id}/race-{suffix}.bin"
+        )
+        assert queue_upload_lease(
+            session, lease_id=lease.id, generation=1, owner_token=ingress_token
+        )
+        claim = claim_upload_lease(session, lease_id=lease.id, lease_seconds=90)
+        assert claim is not None
+        generation, worker_token = claim
+        hold = create_durable_parser_hold(
+            session,
+            upload_lease_id=lease.id,
+            upload_lease_generation=generation,
+            owner_token=worker_token,
+            hold_generation=1,
+            parser_invocation_id=str(uuid4()),
+            host_id="race-test-host",
+            boot_id="race-test-boot",
+            cgroup_id="/delegated/race-test",
+            nonce=uuid4().hex,
+        )
+        item = {
+            "user_id": user.id,
+            "lease_id": lease.id,
+            "hold_id": hold.id,
+            "token": worker_token,
+            "generation": generation,
+        }
+        session.commit()
+    created.append(item)
+    return item
+
+
+def _activate(factory, item, monkeypatch):
+    monkeypatch.setattr(durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True)
+    with factory() as session:
+        hold = session.query(DurableParserHold).filter_by(id=item["hold_id"]).one()
+        activate_durable_parser_hold(
+            session,
+            hold_id=item["hold_id"],
+            expected_version=0,
+            evidence=PlacementEvidence(hold_identity(hold), "test-only-postgres-race-proof"),
+        )
+        session.commit()
+
+
+def _attachment(factory, item, created):
+    with factory() as session:
+        lease = session.query(UploadLease).filter_by(id=item["lease_id"]).one()
+        attachment = FileAttachment(
+            user_id=item["user_id"],
+            original_filename="race-source.csv",
+            stored_filename=f"race-{uuid4().hex}.csv",
+            object_key=lease.object_key,
+            content_type="text/csv",
+            size_bytes=17,
+        )
+        session.add(attachment)
+        session.commit()
+        item["attachment_id"] = attachment.id
+
+
+def _wait_until_postgres_lock_wait(engine, pid, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with engine.connect() as observer:
+            wait_type = observer.execute(
+                text("SELECT wait_event_type FROM pg_stat_activity WHERE pid = :pid"),
+                {"pid": pid},
+            ).scalar_one_or_none()
+        if wait_type == "Lock":
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"PostgreSQL backend {pid} did not enter a lock wait")
+
+
+def _race(engine, factory, first_action, second_action):
+    first_locked = threading.Event()
+    release_first = threading.Event()
+    second_pid_ready = threading.Event()
+    outcomes = {}
+    second_pid = {}
+
+    def first_worker():
+        try:
+            with factory() as session:
+                first_action(session)
+                first_locked.set()
+                if not release_first.wait(15):
+                    raise AssertionError("timed out waiting to release first transaction")
+                session.commit()
+                outcomes["first"] = "committed"
+        except BaseException as exc:  # preserve worker failures for the test thread
+            outcomes["first_error"] = exc
+            first_locked.set()
+
+    def second_worker():
+        try:
+            with factory() as session:
+                second_pid["pid"] = session.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                second_pid_ready.set()
+                try:
+                    second_action(session)
+                    session.commit()
+                    outcomes["second"] = "committed"
+                except BaseException as exc:
+                    session.rollback()
+                    outcomes["second_error"] = exc
+        except BaseException as exc:
+            outcomes["second_worker_error"] = exc
+            second_pid_ready.set()
+
+    first = ThreadPoolExecutor(max_workers=1)
+    second = ThreadPoolExecutor(max_workers=1)
+    f1 = first.submit(first_worker)
+    assert first_locked.wait(10), "first transaction did not acquire its lock"
+    assert "first_error" not in outcomes, repr(outcomes.get("first_error"))
+    f2 = second.submit(second_worker)
+    try:
+        assert second_pid_ready.wait(10), "second transaction did not start"
+        assert "second_worker_error" not in outcomes, repr(outcomes.get("second_worker_error"))
+        _wait_until_postgres_lock_wait(engine, second_pid["pid"])
+    finally:
+        release_first.set()
+    f1.result(timeout=20)
+    f2.result(timeout=20)
+    first.shutdown(wait=True)
+    second.shutdown(wait=True)
+    assert "first_error" not in outcomes, repr(outcomes.get("first_error"))
+    assert "second_worker_error" not in outcomes, repr(outcomes.get("second_worker_error"))
+    assert outcomes.get("first") == "committed", outcomes
+    return outcomes
+
+
+def _snapshot(factory, item):
+    with factory() as session:
+        hold = session.query(DurableParserHold).filter_by(id=item["hold_id"]).one()
+        lease = session.query(UploadLease).filter_by(id=item["lease_id"]).one()
+        attachment = None
+        if item.get("attachment_id") is not None:
+            attachment = session.query(FileAttachment).filter_by(id=item["attachment_id"]).one_or_none()
+        user_exists = session.query(User.id).filter_by(id=item["user_id"]).one_or_none() is not None
+        return hold, lease, attachment, user_exists
+
+
+@pytest.mark.parametrize("first_wins", [True, False], ids=["activation-before-account-delete", "account-delete-before-activation"])
+def test_activation_and_account_deletion_serialize_on_user_lease_lock(race_store, monkeypatch, first_wins):
+    engine, factory, created = race_store
+    item = _seed(factory, created)
+    monkeypatch.setattr(durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True)
+
+    def activate(session):
+        hold = session.query(DurableParserHold).filter_by(id=item["hold_id"]).one()
+        activate_durable_parser_hold(
+            session, hold_id=item["hold_id"], expected_version=0,
+            evidence=PlacementEvidence(hold_identity(hold), "test-only-account-race"),
+        )
+
+    def delete_account(session):
+        result = session.execute(delete(User).where(User.id == item["user_id"]))
+        assert result.rowcount == 1
+
+    outcomes = _race(
+        engine, factory,
+        activate if first_wins else delete_account,
+        delete_account if first_wins else activate,
+    )
+    hold, lease, _, user_exists = _snapshot(factory, item)
+    if first_wins:
+        assert outcomes.get("second") == "committed"
+        assert hold.state == "active" and hold.source_retained is True
+    else:
+        assert isinstance(outcomes.get("second_error"), HoldTransitionRejected)
+        assert hold.state == "preparing" and hold.source_retained is True
+    assert not user_exists
+    assert lease.user_id is None
+
+
+@pytest.mark.parametrize("first_wins", [True, False], ids=["finalization-before-deletion-pending", "deletion-pending-before-finalization"])
+def test_finalization_and_deletion_pending_serialize_on_attachment_lock(race_store, monkeypatch, first_wins):
+    engine, factory, created = race_store
+    item = _seed(factory, created)
+    _activate(factory, item, monkeypatch)
+    _attachment(factory, item, created)
+
+    def finalize(session):
+        finalize_durable_parser_hold(
+            session, hold_id=item["hold_id"], owner_token=item["token"],
+            attachment_id=item["attachment_id"],
+        )
+
+    def mark_pending(session):
+        result = session.execute(
+            update(FileAttachment)
+            .where(FileAttachment.id == item["attachment_id"], FileAttachment.deletion_status == "available")
+            .values(deletion_status="deletion_pending")
+        )
+        assert result.rowcount == 1
+
+    outcomes = _race(
+        engine, factory,
+        finalize if first_wins else mark_pending,
+        mark_pending if first_wins else finalize,
+    )
+    hold, lease, attachment, _ = _snapshot(factory, item)
+    assert attachment.deletion_status == "deletion_pending"
+    assert hold.source_retained is True
+    if first_wins:
+        assert outcomes.get("second") == "committed"
+        assert hold.file_attachment_id == item["attachment_id"]
+        assert lease.status == "committed"
+    else:
+        assert isinstance(outcomes.get("second_error"), HoldTransitionRejected)
+        assert hold.file_attachment_id is None
+        assert lease.status == "processing"
+
+
+@pytest.mark.parametrize("first_wins", [True, False], ids=["activation-before-unresolved", "unresolved-before-activation"])
+def test_activation_and_unresolved_transition_serialize_on_hold_version(race_store, monkeypatch, first_wins):
+    engine, factory, created = race_store
+    item = _seed(factory, created)
+    monkeypatch.setattr(durable_parser_holds, "_verify_placement_evidence", lambda _evidence: True)
+
+    def activate(session):
+        hold = session.query(DurableParserHold).filter_by(id=item["hold_id"]).one()
+        activate_durable_parser_hold(
+            session, hold_id=item["hold_id"], expected_version=0,
+            evidence=PlacementEvidence(hold_identity(hold), "test-only-unresolved-race"),
+        )
+
+    def unresolved(session):
+        mark_durable_parser_hold_unresolved(session, hold_id=item["hold_id"], expected_version=0)
+
+    outcomes = _race(
+        engine, factory,
+        activate if first_wins else unresolved,
+        unresolved if first_wins else activate,
+    )
+    hold, _, _, _ = _snapshot(factory, item)
+    assert isinstance(outcomes.get("second_error"), HoldTransitionRejected)
+    assert hold.source_retained is True
+    assert hold.state == ("active" if first_wins else "unresolved")
+    assert hold.version == 1
+
+
+@pytest.mark.parametrize("first_wins", [True, False], ids=["finalization-before-unresolved", "unresolved-before-finalization"])
+def test_finalization_and_unresolved_transition_serialize_without_source_release(race_store, monkeypatch, first_wins):
+    engine, factory, created = race_store
+    item = _seed(factory, created)
+    _activate(factory, item, monkeypatch)
+    _attachment(factory, item, created)
+
+    def finalize(session):
+        finalize_durable_parser_hold(
+            session, hold_id=item["hold_id"], owner_token=item["token"],
+            attachment_id=item["attachment_id"],
+        )
+
+    def unresolved(session):
+        mark_durable_parser_hold_unresolved(session, hold_id=item["hold_id"], expected_version=1)
+
+    outcomes = _race(
+        engine, factory,
+        finalize if first_wins else unresolved,
+        unresolved if first_wins else finalize,
+    )
+    hold, lease, attachment, _ = _snapshot(factory, item)
+    assert hold.source_retained is True
+    if first_wins:
+        # Finalization commits first; the subsequent unresolved transition is valid
+        # and must preserve the attachment binding and retained source.
+        assert outcomes.get("second") == "committed"
+        assert hold.state == "unresolved"
+        assert hold.file_attachment_id == item["attachment_id"]
+        assert lease.status == "committed"
+    else:
+        assert isinstance(outcomes.get("second_error"), HoldTransitionRejected)
+        assert hold.state == "unresolved"
+        assert hold.file_attachment_id is None
+        assert lease.status == "processing"
+    assert attachment is not None
