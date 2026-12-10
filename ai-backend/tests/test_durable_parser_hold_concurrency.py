@@ -145,6 +145,28 @@ def _matches_expected_statement(statement, query_fragment, statement_kind):
     return True
 
 
+def _matches_observed_query(query, query_fragment, statement_kind):
+    """Match pg_stat_activity's possibly truncated query text.
+
+    The connection hook independently records and matches the complete SQL
+    statement before this observer check is reached. PostgreSQL may truncate
+    pg_stat_activity.query before the trailing FOR UPDATE clause, so the
+    observer correlates the statement's stable SELECT/table prefix with the
+    hook's exact-statement event, plus the live lock and blocker evidence.
+    """
+    normalized = " ".join(query.lower().split())
+    if query_fragment.lower() not in normalized:
+        return False
+    if statement_kind == "update":
+        return normalized.startswith("update durable_parser_holds ")
+    if statement_kind == "for_update":
+        return (
+            normalized.startswith("select ")
+            and " from durable_parser_holds " in normalized
+        )
+    return True
+
+
 def _hold_snapshot(session, hold_id):
     return dict(
         session.execute(
@@ -176,7 +198,7 @@ def _wait_until_postgres_lock_wait(
             last_activity is not None
             and last_activity["wait_event_type"] == "Lock"
             and first_pid in (last_activity["blocking_pids"] or [])
-            and _matches_expected_statement(
+            and _matches_observed_query(
                 last_activity["query"], query_fragment, statement_kind
             )
         ):
@@ -189,6 +211,10 @@ def _wait_until_postgres_lock_wait(
         f"last_activity={dict(last_activity) if last_activity else None!r}, "
         f"second_outcome={outcomes.get('second')!r}, "
         f"second_error={outcomes.get('second_error')!r}, "
+        f"second_statements={outcomes.get('second_statements')!r}, "
+        f"first_uncommitted_snapshot={outcomes.get('first_uncommitted_snapshot')!r}, "
+        f"second_snapshot_before_commit={outcomes.get('second_snapshot_before_commit')!r}, "
+        f"second_snapshot_after_error={outcomes.get('second_snapshot_after_error')!r}, "
         f"second_worker_error={outcomes.get('second_worker_error')!r}"
     )
 
@@ -272,7 +298,9 @@ def _race(
                         session.commit()
                         outcomes["second"] = "committed"
                     except BaseException as exc:
-                        outcomes["second_error"] = repr(exc)
+                        # Preserve the exception object for isinstance assertions;
+                        # repr is rendered only in diagnostics.
+                        outcomes["second_error"] = exc
                         if diagnostic_hold_id is not None:
                             try:
                                 outcomes["second_snapshot_after_error"] = _hold_snapshot(
