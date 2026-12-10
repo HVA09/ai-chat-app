@@ -183,7 +183,8 @@ def _transaction_diagnostics(session):
     return dict(
         session.execute(
             text(
-                "SELECT current_setting('transaction_isolation') AS isolation, "
+                "SELECT pg_backend_pid() AS pid, "
+                "current_setting('transaction_isolation') AS isolation, "
                 "txid_current()::text AS transaction_id, "
                 "txid_current_snapshot()::text AS snapshot"
             )
@@ -244,7 +245,9 @@ def _wait_until_postgres_lock_wait(
         f"first_transaction={outcomes.get('first_transaction')!r}, "
         f"second_transaction={outcomes.get('second_transaction')!r}, "
         f"first_commit_completed_ns={outcomes.get('first_commit_completed_ns')!r}, "
+        f"first_committed_snapshot={outcomes.get('first_committed_snapshot')!r}, "
         f"second_action_completed_ns={outcomes.get('second_action_completed_ns')!r}, "
+        f"second_transaction_status={outcomes.get('second_transaction_status')!r}, "
         f"lock_observation={outcomes.get('lock_observation')!r}"
     )
 
@@ -269,16 +272,9 @@ def _race(
         def first_worker():
             try:
                 with factory() as session:
-                    first_transaction = session.execute(
-                        text(
-                            "SELECT pg_backend_pid() AS pid, "
-                            "current_setting('transaction_isolation') AS isolation, "
-                            "txid_current()::text AS transaction_id, "
-                            "txid_current_snapshot()::text AS snapshot"
-                        )
-                    ).mappings().one()
+                    first_transaction = _transaction_diagnostics(session)
                     first_pid["pid"] = first_transaction["pid"]
-                    outcomes["first_transaction"] = dict(first_transaction)
+                    outcomes["first_transaction"] = first_transaction
                     outcomes["first_action_started_ns"] = time.monotonic_ns()
                     outcomes["first_action_result"] = first_action(session)
                     outcomes["first_action_completed_ns"] = time.monotonic_ns()
@@ -307,16 +303,9 @@ def _race(
             try:
                 with factory() as session:
                     connection = session.connection()
-                    second_transaction = session.execute(
-                        text(
-                            "SELECT pg_backend_pid() AS pid, "
-                            "current_setting('transaction_isolation') AS isolation, "
-                            "txid_current()::text AS transaction_id, "
-                            "txid_current_snapshot()::text AS snapshot"
-                        )
-                    ).mappings().one()
+                    second_transaction = _transaction_diagnostics(session)
                     second_pid["pid"] = second_transaction["pid"]
-                    outcomes["second_transaction"] = dict(second_transaction)
+                    outcomes["second_transaction"] = second_transaction
 
                     current_statement = {"record": None}
 
