@@ -179,6 +179,18 @@ def _hold_snapshot(session, hold_id):
     )
 
 
+def _transaction_diagnostics(session):
+    return dict(
+        session.execute(
+            text(
+                "SELECT current_setting('transaction_isolation') AS isolation, "
+                "txid_current()::text AS transaction_id, "
+                "txid_current_snapshot()::text AS snapshot"
+            )
+        ).mappings().one()
+    )
+
+
 def _wait_until_postgres_lock_wait(
     observer, second_pid, first_pid, observer_pid, query_fragment, outcomes,
     statement_kind="contains", timeout=10
@@ -202,6 +214,19 @@ def _wait_until_postgres_lock_wait(
                 last_activity["query"], query_fragment, statement_kind
             )
         ):
+            outcomes["lock_observation"] = {
+                "observed_at_ns": time.monotonic_ns(),
+                "observer_pid": observer_pid,
+                "first_worker_pid": first_pid,
+                "second_worker_pid": second_pid,
+                "state": last_activity["state"],
+                "wait_event_type": last_activity["wait_event_type"],
+                "query": last_activity["query"],
+                "blocking_pids": last_activity["blocking_pids"],
+                "xact_start": str(last_activity["xact_start"]),
+                "backend_xid": last_activity["backend_xid"],
+                "backend_xmin": last_activity["backend_xmin"],
+            }
             return
         time.sleep(0.01)
     raise AssertionError(
@@ -215,7 +240,12 @@ def _wait_until_postgres_lock_wait(
         f"first_uncommitted_snapshot={outcomes.get('first_uncommitted_snapshot')!r}, "
         f"second_snapshot_before_commit={outcomes.get('second_snapshot_before_commit')!r}, "
         f"second_snapshot_after_error={outcomes.get('second_snapshot_after_error')!r}, "
-        f"second_worker_error={outcomes.get('second_worker_error')!r}"
+        f"second_worker_error={outcomes.get('second_worker_error')!r}, "
+        f"first_transaction={outcomes.get('first_transaction')!r}, "
+        f"second_transaction={outcomes.get('second_transaction')!r}, "
+        f"first_commit_completed_ns={outcomes.get('first_commit_completed_ns')!r}, "
+        f"second_action_completed_ns={outcomes.get('second_action_completed_ns')!r}, "
+        f"lock_observation={outcomes.get('lock_observation')!r}"
     )
 
 
@@ -239,10 +269,19 @@ def _race(
         def first_worker():
             try:
                 with factory() as session:
-                    first_pid["pid"] = session.execute(
-                        text("SELECT pg_backend_pid()")
-                    ).scalar_one()
+                    first_transaction = session.execute(
+                        text(
+                            "SELECT pg_backend_pid() AS pid, "
+                            "current_setting('transaction_isolation') AS isolation, "
+                            "txid_current()::text AS transaction_id, "
+                            "txid_current_snapshot()::text AS snapshot"
+                        )
+                    ).mappings().one()
+                    first_pid["pid"] = first_transaction["pid"]
+                    outcomes["first_transaction"] = dict(first_transaction)
+                    outcomes["first_action_started_ns"] = time.monotonic_ns()
                     outcomes["first_action_result"] = first_action(session)
+                    outcomes["first_action_completed_ns"] = time.monotonic_ns()
                     if diagnostic_hold_id is not None:
                         outcomes["first_uncommitted_snapshot"] = _hold_snapshot(
                             session, diagnostic_hold_id
@@ -251,7 +290,14 @@ def _race(
                     if not release_first.wait(15):
                         raise AssertionError("timed out waiting to release first transaction")
                     session.commit()
+                    outcomes["first_commit_completed_ns"] = time.monotonic_ns()
                     outcomes["first"] = "committed"
+                    if diagnostic_hold_id is not None:
+                        # A post-commit read in a new transaction proves what the
+                        # database made visible after the first worker committed.
+                        outcomes["first_committed_snapshot"] = _hold_snapshot(
+                            session, diagnostic_hold_id
+                        )
                 outcomes["first_transaction_status"] = "closed"
             except BaseException as exc:  # preserve worker failures for the test thread
                 outcomes["first_error"] = exc
@@ -260,17 +306,26 @@ def _race(
         def second_worker():
             try:
                 with factory() as session:
-                    second_pid["pid"] = session.execute(
-                        text("SELECT pg_backend_pid()")
-                    ).scalar_one()
                     connection = session.connection()
+                    second_transaction = session.execute(
+                        text(
+                            "SELECT pg_backend_pid() AS pid, "
+                            "current_setting('transaction_isolation') AS isolation, "
+                            "txid_current()::text AS transaction_id, "
+                            "txid_current_snapshot()::text AS snapshot"
+                        )
+                    ).mappings().one()
+                    second_pid["pid"] = second_transaction["pid"]
+                    outcomes["second_transaction"] = dict(second_transaction)
 
                     current_statement = {"record": None}
 
                     def observe_statement(_connection, _cursor, statement, *_args):
                         record = {
-                            "sql": " ".join(statement.split())[:1200],
+                            "sql": " ".join(statement.split()),
                             "rowcount": None,
+                            "started_ns": time.monotonic_ns(),
+                            "finished_ns": None,
                         }
                         outcomes["second_statements"].append(record)
                         current_statement["record"] = record
@@ -283,6 +338,7 @@ def _race(
                         record = current_statement["record"]
                         if record is not None:
                             record["rowcount"] = cursor.rowcount
+                            record["finished_ns"] = time.monotonic_ns()
 
                     # Record SQL in order and signal only on the exact operation
                     # under test, not an earlier candidate SELECT.
@@ -291,6 +347,7 @@ def _race(
                     second_pid_ready.set()
                     try:
                         outcomes["second_action_result"] = second_action(session)
+                        outcomes["second_action_completed_ns"] = time.monotonic_ns()
                         if diagnostic_hold_id is not None:
                             outcomes["second_snapshot_before_commit"] = _hold_snapshot(
                                 session, diagnostic_hold_id
@@ -351,6 +408,19 @@ def _race(
     assert "first_error" not in outcomes, repr(outcomes.get("first_error"))
     assert "second_worker_error" not in outcomes, repr(outcomes.get("second_worker_error"))
     assert outcomes.get("first") == "committed", outcomes
+    if diagnostic_hold_id is not None:
+        target_statements = [
+            statement for statement in outcomes["second_statements"]
+            if _matches_expected_statement(
+                statement["sql"], second_sql_fragment, second_statement_kind
+            )
+        ]
+        assert target_statements, outcomes
+        target = target_statements[0]
+        assert outcomes.get("lock_observation") is not None, outcomes
+        assert target["started_ns"] < outcomes["lock_observation"]["observed_at_ns"], outcomes
+        assert outcomes["lock_observation"]["observed_at_ns"] < outcomes["first_commit_completed_ns"], outcomes
+        assert outcomes["first_commit_completed_ns"] < target["finished_ns"], outcomes
     return outcomes
 
 def _snapshot(factory, item):
