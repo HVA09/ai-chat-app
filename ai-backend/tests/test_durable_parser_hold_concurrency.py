@@ -526,7 +526,7 @@ def test_activation_and_unresolved_transition_serialize_on_hold_version(
         activate if first_wins else unresolved,
         unresolved if first_wins else activate,
         second_sql_fragment="durable_parser_holds",
-        second_statement_kind="update" if first_wins else "for_update",
+        second_statement_kind="for_update",
         diagnostic_hold_id=item["hold_id"],
     )
     hold, _, _, _ = _snapshot(factory, item)
@@ -563,7 +563,7 @@ def test_finalization_and_unresolved_transition_serialize_without_source_release
         finalize if first_wins else unresolved,
         unresolved if first_wins else finalize,
         second_sql_fragment="durable_parser_holds",
-        second_statement_kind="update" if first_wins else "for_update",
+        second_statement_kind="for_update",
         diagnostic_hold_id=item["hold_id"],
     )
     hold, lease, attachment, _ = _snapshot(factory, item)
