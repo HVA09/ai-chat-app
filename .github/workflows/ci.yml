@@ -17,7 +17,9 @@ permissions:
 
 jobs:
   backend:
-    runs-on: ubuntu-latest
+    # Pin the native lxml build job to the supported LTS image; ubuntu-latest
+    # resolved to a runner whose apt sources could not locate libxslt1-dev.
+    runs-on: ubuntu-24.04
     # Backend tests use real PostgreSQL/Redis integration services and need a larger CI budget.
     timeout-minutes: 40
     services:
