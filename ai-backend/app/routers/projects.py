@@ -144,7 +144,7 @@ def _lock_and_reauthorize_project_manager(
     expected_workspace_id: int,
     current_user: User,
     db: Session,
-) -> tuple[WorkspaceProject, WorkspaceMember]:
+) -> WorkspaceProject:
     """Serialize project-member mutations with workspace membership changes."""
     lock_workspaces_for_update(db, [expected_workspace_id])
     db.expire_all()
@@ -158,7 +158,7 @@ def _lock_and_reauthorize_project_manager(
 
     membership = _get_membership(project.workspace_id, current_user, db)
     _can_manage(project, membership, db)
-    return project, membership
+    return project
 
 
 @router.get("", response_model=list[ProjectOut])
@@ -473,7 +473,7 @@ def add_project_member(
 
     # Serialize grant creation with workspace-member removal and reauthorize
     # from refreshed database state after the lock is acquired.
-    project, membership = _lock_and_reauthorize_project_manager(
+    project = _lock_and_reauthorize_project_manager(
         project_id, project.workspace_id, current_user, db
     )
 
@@ -551,7 +551,7 @@ def update_project_member(
 
     # A role downgrade/revoke must serialize with concurrent workspace
     # membership changes. Never mutate using the pre-lock authorization result.
-    project, membership = _lock_and_reauthorize_project_manager(
+    project = _lock_and_reauthorize_project_manager(
         project_id, project.workspace_id, current_user, db
     )
     member = (
@@ -595,7 +595,7 @@ def remove_project_member(
     _can_manage(project, membership, db)
 
     # Keep removal on the same workspace-first lock order as grant/update.
-    project, membership = _lock_and_reauthorize_project_manager(
+    project = _lock_and_reauthorize_project_manager(
         project_id, project.workspace_id, current_user, db
     )
     member = (
