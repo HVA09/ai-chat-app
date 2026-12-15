@@ -9,11 +9,36 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from app.database import get_db
+from app.models.audit_log import AuditLog
 from app.main import app
 from app.models.project_member import ProjectMember, ProjectMemberRole
 from app.models.user import User
 from app.models.workspace import Workspace, WorkspaceMember
 from conftest import TestingSessionLocal
+
+
+_created_emails = None
+_created_workspace_ids = None
+
+
+@pytest.fixture(autouse=True)
+def cleanup_g2a_test_records():
+    global _created_emails, _created_workspace_ids
+    _created_emails = []
+    _created_workspace_ids = []
+    yield
+    with TestingSessionLocal() as session:
+        if _created_workspace_ids:
+            session.query(Workspace).filter(
+                Workspace.id.in_(_created_workspace_ids)
+            ).delete(synchronize_session=False)
+        if _created_emails:
+            session.query(User).filter(
+                User.email.in_(_created_emails)
+            ).delete(synchronize_session=False)
+        session.commit()
+    _created_emails = None
+    _created_workspace_ids = None
 
 
 @pytest.fixture
@@ -38,6 +63,8 @@ def isolated_client():
 
 
 def _register_and_login(client, email):
+    if _created_emails is not None:
+        _created_emails.append(email)
     response = client.post(
         "/auth/register",
         json={"email": email, "password": "StrongPass123"},
@@ -90,6 +117,8 @@ def _setup_project(client, monkeypatch, prefix, member_count=1):
     )
     assert workspace_response.status_code == 201
     workspace = workspace_response.json()
+    if _created_workspace_ids is not None:
+        _created_workspace_ids.append(workspace["id"])
     project_response = client.post(
         "/projects",
         json={"workspace_id": workspace["id"], "name": f"{prefix}-project-{suffix}"},
@@ -327,6 +356,15 @@ def test_project_member_mutation_rechecks_actor_authorization_after_workspace_lo
         Workspace.id == workspace["id"]
     ).with_for_update().one()
     blocker_pid = blocker.execute(text("SELECT pg_backend_pid()")).scalar_one()
+    audit_types = ("project_member_added", "project_member_removed")
+    audit_count_before = (
+        blocker.query(AuditLog)
+        .filter(
+            AuditLog.workspace_id == workspace["id"],
+            AuditLog.event_type.in_(audit_types),
+        )
+        .count()
+    )
 
     if operation == "add":
         request = lambda: _add_project_member(
@@ -387,6 +425,15 @@ def test_project_member_mutation_rechecks_actor_authorization_after_workspace_lo
             )
             assert len(rows) == 1
             assert rows[0].role == ProjectMemberRole.viewer
+            audit_count_after = (
+                verify.query(AuditLog)
+                .filter(
+                    AuditLog.workspace_id == workspace["id"],
+                    AuditLog.event_type.in_(audit_types),
+                )
+                .count()
+            )
+            assert audit_count_after == audit_count_before
     finally:
         blocker.rollback()
         blocker.close()
