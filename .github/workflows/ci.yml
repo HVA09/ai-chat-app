@@ -69,8 +69,12 @@ jobs:
           fi
 
           printf 'Ruff targets: %s\n' "${targets[*]}"
-          python -m ruff --version
-          python -c 'import ruff; assert ruff.__version__ == "0.17.7", ruff.__version__'
+          ruff_version="$(python -m ruff --version)"
+          printf '%s\\n' "$ruff_version"
+          if [[ "$ruff_version" != "ruff 0.17.7" ]]; then
+            echo "Expected Ruff 0.17.7, got: $ruff_version"
+            exit 1
+          fi
 
           tmpdir="$(mktemp -d)"
           trap 'rm -rf "$tmpdir"' EXIT
