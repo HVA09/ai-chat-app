@@ -345,11 +345,19 @@ def test_project_member_mutation_rechecks_actor_authorization_after_workspace_lo
 ):
     client = isolated_client
     owner, owner_email, workspace, project, members = _setup_project(
-        client, monkeypatch, f"lock-recheck-{operation}"
+        client,
+        monkeypatch,
+        f"lock-recheck-{operation}",
+        member_count=2 if operation == "add" else 1,
     )
-    target_user_id = members[0]["row"]["user_id"]
-    existing = _add_project_member(client, owner, project["id"], target_user_id, "viewer")
+    existing_user_id = members[0]["row"]["user_id"]
+    existing = _add_project_member(
+        client, owner, project["id"], existing_user_id, "viewer"
+    )
     assert existing.status_code == 201
+    target_user_id = (
+        members[1]["row"]["user_id"] if operation == "add" else existing_user_id
+    )
 
     blocker = TestingSessionLocal()
     blocker.query(Workspace.id).filter(
@@ -423,8 +431,11 @@ def test_project_member_mutation_rechecks_actor_authorization_after_workspace_lo
                 )
                 .all()
             )
-            assert len(rows) == 1
-            assert rows[0].role == ProjectMemberRole.viewer
+            if operation == "add":
+                assert rows == []
+            else:
+                assert len(rows) == 1
+                assert rows[0].role == ProjectMemberRole.viewer
             audit_count_after = (
                 verify.query(AuditLog)
                 .filter(
