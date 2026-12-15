@@ -400,7 +400,7 @@ def test_project_member_mutation_rechecks_actor_authorization_after_workspace_lo
                 time.sleep(0.05)
             assert blocked_pids, "request did not block on the held Workspace row lock"
 
-            actor_id = blocker.query(User.id).filter(User.email == owner_email).scalar_one()
+            actor_id = blocker.query(User.id).filter(User.email == owner_email).scalar()
             actor_membership = (
                 blocker.query(WorkspaceMember)
                 .filter(
