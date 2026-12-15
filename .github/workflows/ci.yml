@@ -70,7 +70,7 @@ jobs:
 
           printf 'Ruff targets: %s\n' "${targets[*]}"
           ruff_version="$(python -m ruff --version)"
-          printf '%s\\n' "$ruff_version"
+          printf '%s\n' "$ruff_version"
           if [[ "$ruff_version" != "ruff 0.17.7" ]]; then
             echo "Expected Ruff 0.17.7, got: $ruff_version"
             exit 1
