@@ -14,7 +14,7 @@ from app.main import app
 from app.models.project_member import ProjectMember, ProjectMemberRole
 from app.models.user import User
 from app.models.workspace import Workspace, WorkspaceMember
-from conftest import TestingSessionLocal
+from tests.conftest import TestingSessionLocal
 
 
 _created_emails = None
