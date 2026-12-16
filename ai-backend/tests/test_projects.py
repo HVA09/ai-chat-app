@@ -1157,7 +1157,6 @@ def test_workspace_member_without_projects_manage_cannot_create_or_import_projec
     assert import_response.status_code == 403
 
 
-
 def test_project_import_parses_annotated_multipart_fields(client):
     token = _register_and_login(client, "project-import-annotated@example.com")
     headers = {"Authorization": f"Bearer {token}"}
