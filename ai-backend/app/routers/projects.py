@@ -3,6 +3,7 @@ import json
 import re
 import tomllib
 from datetime import UTC, datetime
+from typing import Annotated
 
 from fastapi import (
     APIRouter,
@@ -19,8 +20,6 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-
-from typing import Annotated
 
 from app.audit import log_event
 from app.config import settings
@@ -184,8 +183,8 @@ def list_projects(
 @router.post("/import", response_model=ProjectImportResult, status_code=status.HTTP_201_CREATED)
 async def import_project(
     workspace_id: Annotated[int, Form()],
-    on_conflict: Annotated[ProjectImportConflict, Form()] = "fail",
     archive: Annotated[UploadFile, File()],
+    on_conflict: Annotated[ProjectImportConflict, Form()] = "fail",
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):

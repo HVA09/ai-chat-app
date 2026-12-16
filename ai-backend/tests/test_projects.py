@@ -1169,4 +1169,4 @@ def test_project_import_accepts_annotated_form_fields_and_default_conflict_polic
     )
 
     assert response.status_code == 422
-    assert "archive" in response.json()["detail"].lower() or "zip" in response.json()["detail"].lower()
+    assert "archive" in str(response.json()["detail"]).lower() or "zip" in str(response.json()["detail"]).lower()
