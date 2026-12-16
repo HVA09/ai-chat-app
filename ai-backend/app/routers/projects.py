@@ -36,7 +36,11 @@ from app.models.project_preview_artifact import ProjectPreviewArtifact
 from app.models.user import User
 from app.models.workspace import WorkspaceMember
 from app.schemas.project_archive import ProjectImportConflict, ProjectImportResult
-from app.schemas.project_members import ProjectMemberCreate, ProjectMemberOut, ProjectMemberUpdate
+from app.schemas.project_members import (
+    ProjectMemberCreate,
+    ProjectMemberOut,
+    ProjectMemberUpdate,
+)
 from app.schemas.project_preview import PreviewBuildFile, PreviewBuildResponse
 from app.schemas.project_preview_artifacts import ProjectPreviewArtifactOut
 from app.schemas.project_validation import ProjectPreviewPlanOut, ProjectValidationItem, ProjectValidationOut
