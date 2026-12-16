@@ -2,33 +2,58 @@
 import json
 import re
 import tomllib
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.database import commit_and_release_connection, get_db
+from app.audit import log_event
 from app.config import settings
+from app.database import commit_and_release_connection, get_db
+from app.dependencies import get_current_user
 from app.models.assistant import Assistant
 from app.models.assistant_workspace_share import AssistantWorkspaceShare
-from app.dependencies import get_current_user
 from app.models.conversation import Conversation
 from app.models.project import WorkspaceProject
 from app.models.project_file import ProjectFile
-from app.models.project_memory import ProjectMemory
 from app.models.project_member import ProjectMember, ProjectMemberRole
+from app.models.project_memory import ProjectMemory
 from app.models.project_preview_artifact import ProjectPreviewArtifact
 from app.models.user import User
-from app.models.workspace import WorkspaceMember, WorkspaceRole
-from app.schemas.projects import ProjectCreate, ProjectOut, ProjectUpdate
+from app.models.workspace import WorkspaceMember
+from app.schemas.project_archive import ProjectImportConflict, ProjectImportResult
 from app.schemas.project_members import ProjectMemberCreate, ProjectMemberOut, ProjectMemberUpdate
-from app.schemas.project_archive import ProjectImportResult, ProjectImportConflict
 from app.schemas.project_preview import PreviewBuildFile, PreviewBuildResponse
 from app.schemas.project_preview_artifacts import ProjectPreviewArtifactOut
 from app.schemas.project_validation import ProjectPreviewPlanOut, ProjectValidationItem, ProjectValidationOut
+from app.schemas.projects import ProjectCreate, ProjectOut, ProjectUpdate
+from app.services.project_access import can_manage_project, can_read_project
+from app.services.project_archive import ProjectArchiveError, build_project_export, parse_project_import
+from app.services.project_file_retention import (
+    lock_user_for_update,
+    lock_workspaces_for_update,
+    privatize_project_attachments,
+)
+from app.services.project_preview_artifact_registry import (
+    cleanup_preview_artifact_objects,
+    delete_preview_artifact as delete_registered_preview_artifact,
+    expire_preview_artifacts,
+    register_preview_artifact,
+)
 from app.services.project_preview_artifacts import (
     PreviewArtifactError,
     preview_csp,
@@ -38,17 +63,7 @@ from app.services.project_preview_artifacts import (
     rewrite_absolute_preview_urls,
     verify_preview_token,
 )
-from app.services.project_access import can_manage_project, can_read_project
 from app.services.project_preview_builder import PreviewBuilderError, build_javascript_preview
-from app.services.project_preview_artifact_registry import (
-    cleanup_preview_artifact_objects,
-    delete_preview_artifact as delete_registered_preview_artifact,
-    expire_preview_artifacts,
-    register_preview_artifact,
-)
-from app.services.project_archive import ProjectArchiveError, build_project_export, parse_project_import
-from app.services.project_file_retention import lock_user_for_update, lock_workspaces_for_update, privatize_project_attachments
-from app.audit import log_event
 
 router = APIRouter(prefix="/projects", tags=["Workspace Projects"])
 
@@ -167,9 +182,9 @@ def list_projects(
 
 @router.post("/import", response_model=ProjectImportResult, status_code=status.HTTP_201_CREATED)
 async def import_project(
-    workspace_id: int = Form(...),
-    on_conflict: ProjectImportConflict = Form("fail"),
-    archive: UploadFile = File(...),
+    workspace_id: Annotated[int, Form()],
+    archive: Annotated[UploadFile, File()],
+    on_conflict: Annotated[ProjectImportConflict, Form()] = "fail",
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -1000,7 +1015,7 @@ def serve_preview_artifact(
                 ProjectPreviewArtifact.project_id == project_id,
                 ProjectPreviewArtifact.artifact_id == artifact_id,
                 ProjectPreviewArtifact.status == "active",
-                ProjectPreviewArtifact.expires_at > datetime.now(timezone.utc),
+                ProjectPreviewArtifact.expires_at > datetime.now(UTC),
             )
             .first()
         )
