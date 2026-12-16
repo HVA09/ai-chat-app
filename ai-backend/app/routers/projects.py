@@ -36,13 +36,25 @@ from app.models.project_preview_artifact import ProjectPreviewArtifact
 from app.models.user import User
 from app.models.workspace import WorkspaceMember
 from app.schemas.project_archive import ProjectImportConflict, ProjectImportResult
-from app.schemas.project_members import ProjectMemberCreate, ProjectMemberOut, ProjectMemberUpdate
+from app.schemas.project_members import (
+    ProjectMemberCreate,
+    ProjectMemberOut,
+    ProjectMemberUpdate,
+)
 from app.schemas.project_preview import PreviewBuildFile, PreviewBuildResponse
 from app.schemas.project_preview_artifacts import ProjectPreviewArtifactOut
-from app.schemas.project_validation import ProjectPreviewPlanOut, ProjectValidationItem, ProjectValidationOut
+from app.schemas.project_validation import (
+    ProjectPreviewPlanOut,
+    ProjectValidationItem,
+    ProjectValidationOut,
+)
 from app.schemas.projects import ProjectCreate, ProjectOut, ProjectUpdate
 from app.services.project_access import can_manage_project, can_read_project
-from app.services.project_archive import ProjectArchiveError, build_project_export, parse_project_import
+from app.services.project_archive import (
+    ProjectArchiveError,
+    build_project_export,
+    parse_project_import,
+)
 from app.services.project_file_retention import (
     lock_user_for_update,
     lock_workspaces_for_update,
@@ -63,7 +75,10 @@ from app.services.project_preview_artifacts import (
     rewrite_absolute_preview_urls,
     verify_preview_token,
 )
-from app.services.project_preview_builder import PreviewBuilderError, build_javascript_preview
+from app.services.project_preview_builder import (
+    PreviewBuilderError,
+    build_javascript_preview,
+)
 
 router = APIRouter(prefix="/projects", tags=["Workspace Projects"])
 
