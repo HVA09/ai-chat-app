@@ -1158,9 +1158,7 @@ def test_workspace_member_without_projects_manage_cannot_create_or_import_projec
 
 
 
-def test_project_import_accepts_annotated_form_fields_and_default_conflict_policy(
-    client,
-):
+def test_project_import_parses_annotated_multipart_fields(client):
     token = _register_and_login(client, "project-import-annotated@example.com")
     headers = {"Authorization": f"Bearer {token}"}
     workspace = _create_workspace(client, headers, "Annotated Import")
@@ -1179,4 +1177,48 @@ def test_project_import_accepts_annotated_form_fields_and_default_conflict_polic
     )
 
     assert response.status_code == 422
-    assert response.json()["detail"]
+    assert response.json()["detail"] == "ملف الاستيراد ليس ZIP صالحًا."
+
+
+def test_project_import_defaults_to_fail_on_existing_project_name(client):
+    token = _register_and_login(client, "project-import-default-fail@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    workspace = _create_workspace(client, headers, "Import Conflict")
+
+    created = client.post(
+        "/projects",
+        json={"workspace_id": workspace["id"], "name": "Existing Project"},
+        headers=headers,
+    )
+    assert created.status_code == 201
+
+    exported = client.get(
+        f"/projects/{created.json()['id']}/export",
+        headers=headers,
+    )
+    assert exported.status_code == 200
+    assert exported.headers["content-type"].startswith("application/zip")
+
+    imported = client.post(
+        "/projects/import",
+        data={"workspace_id": str(workspace["id"])},
+        files={
+            "archive": (
+                "existing-project.zip",
+                exported.content,
+                "application/zip",
+            )
+        },
+        headers=headers,
+    )
+
+    assert imported.status_code == 409
+    assert imported.json()["detail"] == "يوجد مشروع بهذا الاسم في مساحة العمل"
+
+    listed = client.get(
+        "/projects",
+        params={"workspace_id": workspace["id"]},
+        headers=headers,
+    )
+    assert listed.status_code == 200
+    assert [project["name"] for project in listed.json()] == ["Existing Project"]
