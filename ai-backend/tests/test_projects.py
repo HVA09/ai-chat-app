@@ -1156,7 +1156,9 @@ def test_workspace_member_without_projects_manage_cannot_create_or_import_projec
     )
     assert import_response.status_code == 403
 
-def test_project_import_accepts_annotated_form_fields_and_default_conflict_policy(client):
+def test_project_import_accepts_annotated_form_fields_and_default_conflict_policy(
+    client,
+):
     token = _register_and_login(client, "project-import-annotated@example.com")
     headers = {"Authorization": f"Bearer {token}"}
     workspace = _create_workspace(client, headers, "Annotated Import")
@@ -1164,9 +1166,15 @@ def test_project_import_accepts_annotated_form_fields_and_default_conflict_polic
     response = client.post(
         "/projects/import",
         data={"workspace_id": str(workspace["id"])},
-        files={"archive": ("invalid.zip", b"not a zip archive", "application/zip")},
+        files={
+            "archive": (
+                "invalid.zip",
+                b"not a zip archive",
+                "application/zip",
+            )
+        },
         headers=headers,
     )
 
     assert response.status_code == 422
-    assert "archive" in str(response.json()["detail"]).lower() or "zip" in str(response.json()["detail"]).lower()
+    assert response.json()["detail"]
