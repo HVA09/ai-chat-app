@@ -1,4 +1,5 @@
 """مسارات المشاريع داخل مساحات العمل."""
+
 import json
 import re
 import tomllib
@@ -36,13 +37,25 @@ from app.models.project_preview_artifact import ProjectPreviewArtifact
 from app.models.user import User
 from app.models.workspace import WorkspaceMember
 from app.schemas.project_archive import ProjectImportConflict, ProjectImportResult
-from app.schemas.project_members import ProjectMemberCreate, ProjectMemberOut, ProjectMemberUpdate
+from app.schemas.project_members import (
+    ProjectMemberCreate,
+    ProjectMemberOut,
+    ProjectMemberUpdate,
+)
 from app.schemas.project_preview import PreviewBuildFile, PreviewBuildResponse
 from app.schemas.project_preview_artifacts import ProjectPreviewArtifactOut
-from app.schemas.project_validation import ProjectPreviewPlanOut, ProjectValidationItem, ProjectValidationOut
+from app.schemas.project_validation import (
+    ProjectPreviewPlanOut,
+    ProjectValidationItem,
+    ProjectValidationOut,
+)
 from app.schemas.projects import ProjectCreate, ProjectOut, ProjectUpdate
 from app.services.project_access import can_manage_project, can_read_project
-from app.services.project_archive import ProjectArchiveError, build_project_export, parse_project_import
+from app.services.project_archive import (
+    ProjectArchiveError,
+    build_project_export,
+    parse_project_import,
+)
 from app.services.project_file_retention import (
     lock_user_for_update,
     lock_workspaces_for_update,
@@ -63,12 +76,17 @@ from app.services.project_preview_artifacts import (
     rewrite_absolute_preview_urls,
     verify_preview_token,
 )
-from app.services.project_preview_builder import PreviewBuilderError, build_javascript_preview
+from app.services.project_preview_builder import (
+    PreviewBuilderError,
+    build_javascript_preview,
+)
 
 router = APIRouter(prefix="/projects", tags=["Workspace Projects"])
 
 
-def _get_membership(workspace_id: int, current_user: User, db: Session) -> WorkspaceMember:
+def _get_membership(
+    workspace_id: int, current_user: User, db: Session
+) -> WorkspaceMember:
     membership = (
         db.query(WorkspaceMember)
         .filter(
@@ -146,7 +164,9 @@ def _get_accessible_assistant(
     return assistant
 
 
-def _can_manage(project: WorkspaceProject, membership: WorkspaceMember, db: Session) -> None:
+def _can_manage(
+    project: WorkspaceProject, membership: WorkspaceMember, db: Session
+) -> None:
     if not can_manage_project(project, membership.user, db):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -165,13 +185,13 @@ def list_projects(
         WorkspaceProject.workspace_id == workspace_id
     )
     from app.services.workspace_rbac import has_workspace_permission
+
     if not has_workspace_permission(db, membership, "projects.manage"):
-        query = (
-            query.outerjoin(ProjectMember, ProjectMember.project_id == WorkspaceProject.id)
-            .filter(
-                (WorkspaceProject.owner_id == current_user.id)
-                | (ProjectMember.user_id == current_user.id)
-            )
+        query = query.outerjoin(
+            ProjectMember, ProjectMember.project_id == WorkspaceProject.id
+        ).filter(
+            (WorkspaceProject.owner_id == current_user.id)
+            | (ProjectMember.user_id == current_user.id)
         )
     return (
         query.order_by(WorkspaceProject.created_at.asc(), WorkspaceProject.id.asc())
@@ -180,7 +200,9 @@ def list_projects(
     )
 
 
-@router.post("/import", response_model=ProjectImportResult, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/import", response_model=ProjectImportResult, status_code=status.HTTP_201_CREATED
+)
 async def import_project(
     workspace_id: Annotated[int, Form()],
     archive: Annotated[UploadFile, File()],
@@ -215,10 +237,14 @@ async def import_project(
 
     requested_name = imported.manifest.project["name"]
     name = requested_name
-    if db.query(WorkspaceProject).filter(
-        WorkspaceProject.workspace_id == workspace_id,
-        func.lower(WorkspaceProject.name) == name.lower(),
-    ).first():
+    if (
+        db.query(WorkspaceProject)
+        .filter(
+            WorkspaceProject.workspace_id == workspace_id,
+            func.lower(WorkspaceProject.name) == name.lower(),
+        )
+        .first()
+    ):
         if on_conflict == "fail":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -227,10 +253,14 @@ async def import_project(
         base = f"{requested_name} (imported)"
         name = base[:120]
         index = 2
-        while db.query(WorkspaceProject).filter(
-            WorkspaceProject.workspace_id == workspace_id,
-            func.lower(WorkspaceProject.name) == name.lower(),
-        ).first():
+        while (
+            db.query(WorkspaceProject)
+            .filter(
+                WorkspaceProject.workspace_id == workspace_id,
+                func.lower(WorkspaceProject.name) == name.lower(),
+            )
+            .first()
+        ):
             suffix = f" ({index})"
             name = f"{requested_name[: max(1, 120 - len(suffix))]}{suffix}"
             index += 1
@@ -323,7 +353,9 @@ def create_project(
         instructions=payload.instructions.strip() if payload.instructions else None,
     )
     if payload.assistant_id is not None:
-        _get_accessible_assistant(payload.assistant_id, payload.workspace_id, current_user, db)
+        _get_accessible_assistant(
+            payload.assistant_id, payload.workspace_id, current_user, db
+        )
         project.assistant_id = payload.assistant_id
     db.add(project)
     try:
@@ -391,9 +423,13 @@ def update_project(
 
     project.name = payload.name
     project.description = payload.description.strip() if payload.description else None
-    project.instructions = payload.instructions.strip() if payload.instructions else None
+    project.instructions = (
+        payload.instructions.strip() if payload.instructions else None
+    )
     if payload.assistant_id is not None:
-        _get_accessible_assistant(payload.assistant_id, project.workspace_id, current_user, db)
+        _get_accessible_assistant(
+            payload.assistant_id, project.workspace_id, current_user, db
+        )
     project.assistant_id = payload.assistant_id
     try:
         db.commit()
@@ -405,7 +441,6 @@ def update_project(
         ) from exc
     db.refresh(project)
     return project
-
 
 
 @router.get("/{project_id}/members", response_model=list[ProjectMemberOut])
@@ -453,7 +488,11 @@ def list_project_members(
     return result
 
 
-@router.post("/{project_id}/members", response_model=ProjectMemberOut, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/{project_id}/members",
+    response_model=ProjectMemberOut,
+    status_code=status.HTTP_201_CREATED,
+)
 def add_project_member(
     project_id: int,
     payload: ProjectMemberCreate,
@@ -577,7 +616,9 @@ def update_project_member(
     )
 
 
-@router.delete("/{project_id}/members/{member_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{project_id}/members/{member_id}", status_code=status.HTTP_204_NO_CONTENT
+)
 def remove_project_member(
     project_id: int,
     member_id: int,
@@ -629,9 +670,7 @@ def validate_project(
 
     def add(level: str, code: str, message: str, path: str | None = None):
         checks.append(
-            ProjectValidationItem(
-                level=level, code=code, message=message, path=path
-            )
+            ProjectValidationItem(level=level, code=code, message=message, path=path)
         )
 
     if not files:
@@ -695,7 +734,12 @@ def validate_project(
         try:
             parsed = tomllib.loads(pyproject_file.content)
             if not isinstance(parsed, dict):
-                add("error", "invalid_pyproject", "pyproject.toml غير صالح.", pyproject_file.path)
+                add(
+                    "error",
+                    "invalid_pyproject",
+                    "pyproject.toml غير صالح.",
+                    pyproject_file.path,
+                )
         except tomllib.TOMLDecodeError as exc:
             add(
                 "error",
@@ -739,7 +783,10 @@ def validate_project(
                 "يحتوي الملف على NUL bytes؛ احفظ ملفات المصدر كنص فقط.",
                 item.path,
             )
-        if re.search(r"(^|/)\.env(\.[^./]+)?$", path_lower) and path_lower != ".env.example":
+        if (
+            re.search(r"(^|/)\.env(\.[^./]+)?$", path_lower)
+            and path_lower != ".env.example"
+        ):
             add(
                 "warning",
                 "secret_file_name",
@@ -769,7 +816,6 @@ def validate_project(
         warnings=sum(1 for item in checks if item.level == "warning"),
         checks=checks,
     )
-
 
 
 @router.get("/{project_id}/preview-plan", response_model=ProjectPreviewPlanOut)
@@ -839,8 +885,10 @@ def project_preview_plan(
         except json.JSONDecodeError:
             pass
         scripts = package_data.get("scripts") if isinstance(package_data, dict) else {}
-        has_build = isinstance(scripts, dict) and isinstance(scripts.get("build"), str) and bool(
-            scripts.get("build", "").strip()
+        has_build = (
+            isinstance(scripts, dict)
+            and isinstance(scripts.get("build"), str)
+            and bool(scripts.get("build", "").strip())
         )
         return ProjectPreviewPlanOut(
             project_id=project.id,
@@ -874,8 +922,6 @@ def project_preview_plan(
     )
 
 
-
-
 @router.post("/{project_id}/preview-build", response_model=PreviewBuildResponse)
 async def build_project_preview(
     project_id: int,
@@ -903,8 +949,7 @@ async def build_project_preview(
         .all()
     )
     payload_files = [
-        PreviewBuildFile(path=item.path, content=item.content)
-        for item in files
+        PreviewBuildFile(path=item.path, content=item.content) for item in files
     ]
 
     # The isolated builder may run for up to two minutes. All required source
@@ -946,7 +991,11 @@ async def build_project_preview(
             "preview_expires_at": published.expires_at,
         }
     )
-@router.get("/{project_id}/preview-artifacts", response_model=list[ProjectPreviewArtifactOut])
+
+
+@router.get(
+    "/{project_id}/preview-artifacts", response_model=list[ProjectPreviewArtifactOut]
+)
 def list_preview_artifacts(
     project_id: int,
     current_user: User = Depends(get_current_user),
@@ -965,7 +1014,11 @@ def list_preview_artifacts(
         .all()
     )
 
-@router.delete("/{project_id}/preview-artifacts/{artifact_id}", status_code=status.HTTP_204_NO_CONTENT)
+
+@router.delete(
+    "/{project_id}/preview-artifacts/{artifact_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
 def delete_preview_artifact(
     project_id: int,
     artifact_id: str,
@@ -995,6 +1048,7 @@ def delete_preview_artifact(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="تعذر تنظيف artifact المعاينة.",
         ) from exc
+
 
 @router.get(
     "/{project_id}/preview-artifacts/{artifact_id}/{token}/{path:path}",
@@ -1076,9 +1130,9 @@ def delete_project(
     membership = _get_membership(project.workspace_id, current_user, db)
     _can_manage(project, membership, db)
 
-    db.query(Conversation).filter(
-        Conversation.project_id == project.id
-    ).update({"project_id": None}, synchronize_session=False)
+    db.query(Conversation).filter(Conversation.project_id == project.id).update(
+        {"project_id": None}, synchronize_session=False
+    )
 
     # Preserve uploads privately for their original owners and invalidate
     # both live assistant links and historical version snapshots.
