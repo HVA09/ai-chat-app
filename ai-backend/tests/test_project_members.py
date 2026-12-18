@@ -1,7 +1,7 @@
 """ProjectMember mutation authorization and PostgreSQL serialization tests."""
 
-import time
 from concurrent.futures import ThreadPoolExecutor
+import time
 from uuid import uuid4
 
 import pytest
@@ -278,9 +278,7 @@ def test_update_project_member_applies_only_supported_role_changes(
     isolated_client, monkeypatch
 ):
     client = isolated_client
-    owner, _, _, project, members = _setup_project(
-        client, monkeypatch, "update-roles"
-    )
+    owner, _, _, project, members = _setup_project(client, monkeypatch, "update-roles")
     member = _add_project_member(
         client, owner, project["id"], members[0]["row"]["user_id"]
     )
