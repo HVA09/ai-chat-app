@@ -1,7 +1,7 @@
 """ProjectMember mutation authorization and PostgreSQL serialization tests."""
 
-import time
 from concurrent.futures import ThreadPoolExecutor
+import time
 from uuid import uuid4
 
 import pytest
