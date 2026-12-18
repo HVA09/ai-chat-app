@@ -1,7 +1,7 @@
 """ProjectMember mutation authorization and PostgreSQL serialization tests."""
 
-from concurrent.futures import ThreadPoolExecutor
 import time
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
@@ -15,7 +15,6 @@ from app.models.project_member import ProjectMember, ProjectMemberRole
 from app.models.user import User
 from app.models.workspace import Workspace, WorkspaceMember
 from tests.conftest import TestingSessionLocal
-
 
 _created_emails = None
 _created_workspace_ids = None
