@@ -1,7 +1,7 @@
 """ProjectMember mutation authorization and PostgreSQL serialization tests."""
 
-from concurrent.futures import ThreadPoolExecutor
 import time
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
@@ -9,8 +9,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from app.database import get_db
-from app.models.audit_log import AuditLog
 from app.main import app
+from app.models.audit_log import AuditLog
 from app.models.project_member import ProjectMember, ProjectMemberRole
 from app.models.user import User
 from app.models.workspace import Workspace, WorkspaceMember
@@ -33,9 +33,9 @@ def cleanup_g2a_test_records():
                 Workspace.id.in_(_created_workspace_ids)
             ).delete(synchronize_session=False)
         if _created_emails:
-            session.query(User).filter(
-                User.email.in_(_created_emails)
-            ).delete(synchronize_session=False)
+            session.query(User).filter(User.email.in_(_created_emails)).delete(
+                synchronize_session=False
+            )
         session.commit()
     _created_emails = None
     _created_workspace_ids = None
@@ -78,7 +78,9 @@ def _register_and_login(client, email):
     return {"Authorization": f"Bearer {client.cookies.get('access_token')}"}
 
 
-def _invite_workspace_member(client, owner_headers, member_email, monkeypatch, workspace_id):
+def _invite_workspace_member(
+    client, owner_headers, member_email, monkeypatch, workspace_id
+):
     member_headers = _register_and_login(client, member_email)
     captured = {}
     monkeypatch.setattr(
@@ -176,11 +178,15 @@ def test_add_project_member_rejects_user_without_workspace_membership(
     isolated_client, monkeypatch
 ):
     client = isolated_client
-    owner, _, _, project, _ = _setup_project(client, monkeypatch, "add-no-workspace-member")
+    owner, _, _, project, _ = _setup_project(
+        client, monkeypatch, "add-no-workspace-member"
+    )
     outsider_email = f"outsider-{uuid4().hex[:10]}@example.com"
     _register_and_login(client, outsider_email)
     with TestingSessionLocal() as session:
-        outsider_id = session.query(User.id).filter(User.email == outsider_email).scalar()
+        outsider_id = (
+            session.query(User.id).filter(User.email == outsider_email).scalar()
+        )
     response = _add_project_member(client, owner, project["id"], outsider_id)
     assert response.status_code == 404
 
@@ -195,8 +201,12 @@ def test_add_project_member_handles_existing_membership(isolated_client, monkeyp
 
 def test_update_project_member_allows_authorized_manager(isolated_client, monkeypatch):
     client = isolated_client
-    owner, _, _, project, members = _setup_project(client, monkeypatch, "update-authorized")
-    created = _add_project_member(client, owner, project["id"], members[0]["row"]["user_id"])
+    owner, _, _, project, members = _setup_project(
+        client, monkeypatch, "update-authorized"
+    )
+    created = _add_project_member(
+        client, owner, project["id"], members[0]["row"]["user_id"]
+    )
     response = client.patch(
         f"/projects/{project['id']}/members/{created.json()['id']}",
         json={"role": "editor"},
@@ -211,8 +221,12 @@ def test_update_project_member_rejects_unauthorized_actor(isolated_client, monke
     owner, _, _, project, members = _setup_project(
         client, monkeypatch, "update-unauthorized", member_count=2
     )
-    target = _add_project_member(client, owner, project["id"], members[1]["row"]["user_id"])
-    viewer = _add_project_member(client, owner, project["id"], members[0]["row"]["user_id"])
+    target = _add_project_member(
+        client, owner, project["id"], members[1]["row"]["user_id"]
+    )
+    viewer = _add_project_member(
+        client, owner, project["id"], members[0]["row"]["user_id"]
+    )
     assert viewer.status_code == 201
     response = client.patch(
         f"/projects/{project['id']}/members/{target.json()['id']}",
@@ -242,7 +256,10 @@ def test_update_project_member_rejects_member_from_another_project(
     )
     other = client.post(
         "/projects",
-        json={"workspace_id": project["workspace_id"], "name": f"other-{uuid4().hex[:8]}"},
+        json={
+            "workspace_id": project["workspace_id"],
+            "name": f"other-{uuid4().hex[:8]}",
+        },
         headers=owner,
     )
     assert other.status_code == 201
@@ -261,8 +278,12 @@ def test_update_project_member_applies_only_supported_role_changes(
     isolated_client, monkeypatch
 ):
     client = isolated_client
-    owner, _, _, project, members = _setup_project(client, monkeypatch, "update-roles")
-    member = _add_project_member(client, owner, project["id"], members[0]["row"]["user_id"])
+    owner, _, _, project, members = _setup_project(
+        client, monkeypatch, "update-roles"
+    )
+    member = _add_project_member(
+        client, owner, project["id"], members[0]["row"]["user_id"]
+    )
     member_id = member.json()["id"]
     for role in ("editor", "manager", "viewer"):
         response = client.patch(
@@ -282,8 +303,12 @@ def test_update_project_member_applies_only_supported_role_changes(
 
 def test_remove_project_member_allows_authorized_manager(isolated_client, monkeypatch):
     client = isolated_client
-    owner, _, _, project, members = _setup_project(client, monkeypatch, "remove-authorized")
-    member = _add_project_member(client, owner, project["id"], members[0]["row"]["user_id"])
+    owner, _, _, project, members = _setup_project(
+        client, monkeypatch, "remove-authorized"
+    )
+    member = _add_project_member(
+        client, owner, project["id"], members[0]["row"]["user_id"]
+    )
     response = client.delete(
         f"/projects/{project['id']}/members/{member.json()['id']}",
         headers=owner,
@@ -296,8 +321,12 @@ def test_remove_project_member_rejects_unauthorized_actor(isolated_client, monke
     owner, _, _, project, members = _setup_project(
         client, monkeypatch, "remove-unauthorized", member_count=2
     )
-    target = _add_project_member(client, owner, project["id"], members[1]["row"]["user_id"])
-    viewer = _add_project_member(client, owner, project["id"], members[0]["row"]["user_id"])
+    target = _add_project_member(
+        client, owner, project["id"], members[1]["row"]["user_id"]
+    )
+    viewer = _add_project_member(
+        client, owner, project["id"], members[0]["row"]["user_id"]
+    )
     assert viewer.status_code == 201
     response = client.delete(
         f"/projects/{project['id']}/members/{target.json()['id']}",
@@ -325,7 +354,10 @@ def test_remove_project_member_rejects_member_from_another_project(
     )
     other = client.post(
         "/projects",
-        json={"workspace_id": project["workspace_id"], "name": f"other-{uuid4().hex[:8]}"},
+        json={
+            "workspace_id": project["workspace_id"],
+            "name": f"other-{uuid4().hex[:8]}",
+        },
         headers=owner,
     )
     assert other.status_code == 201
@@ -396,13 +428,17 @@ def test_project_member_mutation_rechecks_actor_authorization_after_workspace_lo
             deadline = time.monotonic() + 8
             blocked_pids = []
             while time.monotonic() < deadline:
-                blocked_pids = blocker.execute(
-                    text(
-                        "SELECT pid FROM pg_stat_activity "
-                        "WHERE :blocker_pid = ANY(pg_blocking_pids(pid))"
-                    ),
-                    {"blocker_pid": blocker_pid},
-                ).scalars().all()
+                blocked_pids = (
+                    blocker.execute(
+                        text(
+                            "SELECT pid FROM pg_stat_activity "
+                            "WHERE :blocker_pid = ANY(pg_blocking_pids(pid))"
+                        ),
+                        {"blocker_pid": blocker_pid},
+                    )
+                    .scalars()
+                    .all()
+                )
                 if blocked_pids:
                     break
                 time.sleep(0.05)
