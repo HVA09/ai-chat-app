@@ -176,6 +176,28 @@ def _can_manage(
         )
 
 
+def _lock_and_reauthorize_project_manager(
+    project_id: int,
+    expected_workspace_id: int,
+    current_user: User,
+    db: Session,
+) -> WorkspaceProject:
+    """Serialize project-member mutations with workspace membership changes."""
+    lock_workspaces_for_update(db, [expected_workspace_id])
+    db.expire_all()
+
+    project = db.get(WorkspaceProject, project_id)
+    if project is None or project.workspace_id != expected_workspace_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="المشروع غير موجود",
+        )
+
+    membership = _get_membership(project.workspace_id, current_user, db)
+    _can_manage(project, membership, db)
+    return project
+
+
 @router.get("", response_model=list[ProjectOut])
 def list_projects(
     workspace_id: int,
@@ -505,18 +527,11 @@ def add_project_member(
     membership = _get_membership(project.workspace_id, current_user, db)
     _can_manage(project, membership, db)
 
-    # Serialize grant creation with workspace-member removal. Re-read both
-    # the project and actor membership after acquiring the shared lock.
-    lock_workspaces_for_update(db, [project.workspace_id])
-    db.expire_all()
-    project = db.get(WorkspaceProject, project_id)
-    if project is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="المشروع غير موجود",
-        )
-    membership = _get_membership(project.workspace_id, current_user, db)
-    _can_manage(project, membership, db)
+    # Serialize grant creation with workspace-member removal and reauthorize
+    # from refreshed database state after the lock is acquired.
+    project = _lock_and_reauthorize_project_manager(
+        project_id, project.workspace_id, current_user, db
+    )
 
     target_membership = (
         db.query(WorkspaceMember)
@@ -589,6 +604,12 @@ def update_project_member(
     project = _get_project(project_id, current_user, db)
     membership = _get_membership(project.workspace_id, current_user, db)
     _can_manage(project, membership, db)
+
+    # A role downgrade/revoke must serialize with concurrent workspace
+    # membership changes. Never mutate using the pre-lock authorization result.
+    project = _lock_and_reauthorize_project_manager(
+        project_id, project.workspace_id, current_user, db
+    )
     member = (
         db.query(ProjectMember)
         .filter(
@@ -630,6 +651,11 @@ def remove_project_member(
     project = _get_project(project_id, current_user, db)
     membership = _get_membership(project.workspace_id, current_user, db)
     _can_manage(project, membership, db)
+
+    # Keep removal on the same workspace-first lock order as grant/update.
+    project = _lock_and_reauthorize_project_manager(
+        project_id, project.workspace_id, current_user, db
+    )
     member = (
         db.query(ProjectMember)
         .filter(
