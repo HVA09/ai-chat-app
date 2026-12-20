@@ -1,11 +1,20 @@
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from app.validators import normalize_email, validate_strong_password
+from app.validators import (
+    normalize_email,
+    validate_bcrypt_password_length,
+    validate_strong_password,
+)
 
 
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
     totp_code: str | None = None
+
+    @field_validator("password")
+    @classmethod
+    def password_byte_length(cls, v: str) -> str:
+        return validate_bcrypt_password_length(v)
 
     @field_validator("email")
     @classmethod

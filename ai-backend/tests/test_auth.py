@@ -204,3 +204,21 @@ def test_initial_admin_is_promoted_only_after_email_verification(
     db_session.refresh(user)
     assert user.is_email_verified is True
     assert user.role == "admin"
+
+
+
+def test_register_rejects_password_over_bcrypt_utf8_byte_limit(client):
+    # 3 ASCII bytes + 35 two-byte characters = 73 UTF-8 bytes (<128 chars).
+    password = "Aa1" + "é" * 35
+    response = client.post(
+        "/auth/register", json={"email": "long-utf8@example.com", "password": password}
+    )
+    assert response.status_code == 422
+
+
+def test_login_rejects_password_over_bcrypt_utf8_byte_limit(client):
+    password = "Aa1" + "é" * 35
+    response = client.post(
+        "/auth/login", json={"email": "long-utf8@example.com", "password": password}
+    )
+    assert response.status_code == 422
