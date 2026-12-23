@@ -47,7 +47,7 @@ from app.services.storage_cleanup_outbox import (
 )
 from app.services.storage_profiles import get_or_create_active_storage_profile
 from app.services.file_read_leases import acquire_file_read_lease, release_file_read_lease, stream_file_with_lease, FileUnavailableError
-from app.services.project_access import can_edit_project
+from app.services.project_access import can_edit_project, can_read_project
 from app.services.project_file_retention import lock_user_for_update, lock_workspaces_for_update
 from app.services.upload_cleanup_intents import (
     enqueue_upload_cleanup_intent,
