@@ -50,9 +50,9 @@ def test_preview_artifact_registry_supersedes_previous(db_session, client, monke
         headers=headers,
     ).json()
 
-    from app.services import project_preview_artifact_registry as registry
+    from app.services import storage_cleanup_outbox
 
-    monkeypatch.setattr(registry, "cleanup_preview_artifact_objects", lambda *args, **kwargs: None)
+    monkeypatch.setattr(storage_cleanup_outbox, "dispatch_storage_cleanup", lambda: None)
 
     first = PublishedPreview(
         artifact_id="artifact-one",
@@ -94,6 +94,17 @@ def test_preview_artifact_registry_supersedes_previous(db_session, client, monke
     )
     assert [row.artifact_id for row in rows] == ["artifact-one", "artifact-two"]
     assert [row.status for row in rows] == ["superseded", "active"]
+
+    from app.models.storage_cleanup_outbox import StorageCleanupOutbox
+    cleanup_rows = (
+        db_session.query(StorageCleanupOutbox)
+        .filter(StorageCleanupOutbox.object_key.like(f"previews/{project['id']}/artifact-one/%"))
+        .all()
+    )
+    assert [row.object_key for row in cleanup_rows] == [
+        f"previews/{project['id']}/artifact-one/dist/index.html"
+    ]
+    assert all(row.status == "pending" for row in cleanup_rows)
 
 
 def test_preview_artifact_routes_are_managed_and_isolated(client, monkeypatch):
@@ -194,9 +205,12 @@ def test_preview_artifact_expires_and_is_cleaned(client, db_session, monkeypatch
         headers=headers,
     ).json()
 
+    from app.services.storage_profiles import get_or_create_active_storage_profile
+    storage_profile = get_or_create_active_storage_profile(db_session)
     expired = ProjectPreviewArtifact(
         project_id=project["id"],
         artifact_id="expired-artifact",
+        storage_profile_id=storage_profile.id,
         entrypoint="dist/index.html",
         artifact_root="dist",
         size_bytes=10,
@@ -208,12 +222,12 @@ def test_preview_artifact_expires_and_is_cleaned(client, db_session, monkeypatch
     db_session.add(expired)
     db_session.commit()
 
-    cleaned = []
-    from app.services import project_preview_artifact_registry as registry
+    dispatches = []
+    from app.services import storage_cleanup_outbox
     monkeypatch.setattr(
-        registry,
-        "cleanup_preview_artifact_objects",
-        lambda project_id, artifact: cleaned.append((project_id, artifact.artifact_id)),
+        storage_cleanup_outbox,
+        "dispatch_storage_cleanup",
+        lambda: dispatches.append("wake"),
     )
     response = client.get(
         f"/projects/{project['id']}/preview-artifacts",
@@ -221,7 +235,19 @@ def test_preview_artifact_expires_and_is_cleaned(client, db_session, monkeypatch
     )
     assert response.status_code == 200
     assert response.json()[0]["status"] == "expired"
-    assert cleaned == [(project["id"], "expired-artifact")]
+    assert dispatches == ["wake"]
+
+    from app.models.storage_cleanup_outbox import StorageCleanupOutbox
+    cleanup_rows = (
+        db_session.query(StorageCleanupOutbox)
+        .filter(StorageCleanupOutbox.object_key == (
+            f"previews/{project['id']}/expired-artifact/dist/index.html"
+        ))
+        .all()
+    )
+    assert len(cleanup_rows) == 1
+    assert cleanup_rows[0].status == "pending"
+    assert cleanup_rows[0].storage_profile_id == storage_profile.id
 
     row = db_session.get(ProjectPreviewArtifact, expired.id)
     assert row.status == "expired"
