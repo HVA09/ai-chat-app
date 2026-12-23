@@ -1505,7 +1505,9 @@ async def chat(
             )
             # File materialization may use remote object storage; do not hold
             # a PostgreSQL checkout while it waits.
-            with leased_materialize_file(attachment, db, fallback_path) as path:
+            with leased_materialize_file(
+                attachment, db, fallback_path, reader_user_id=current_user.id
+            ) as path:
                 data_file = DataFile(
                     path=path,
                     original_filename=attachment.original_filename,
@@ -1871,7 +1873,9 @@ async def chat_stream(
             )
             # Streaming data analysis also materializes remote files before
             # creating its SSE response; return the DB connection first.
-            with leased_materialize_file(attachment, db, fallback_path) as path:
+            with leased_materialize_file(
+                attachment, db, fallback_path, reader_user_id=current_user.id
+            ) as path:
                 data_file = DataFile(
                     path=path,
                     original_filename=attachment.original_filename,
