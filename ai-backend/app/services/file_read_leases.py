@@ -294,6 +294,7 @@ def stream_file_with_lease(
     """Keep a lease alive independently of storage reads and client backpressure."""
     stopped = Event()
     lease_lost = Event()
+    close_failed = Event()
 
     def heartbeat() -> None:
         while not stopped.wait(heartbeat_interval):
@@ -310,7 +311,7 @@ def stream_file_with_lease(
                         try:
                             close()
                         except Exception:
-                            pass
+                            close_failed.set()
                     return
             except Exception:
                 # Fail closed: stop the underlying stream rather than let cleanup
@@ -321,7 +322,7 @@ def stream_file_with_lease(
                     try:
                         close()
                     except Exception:
-                        pass
+                        close_failed.set()
                 return
 
     worker = Thread(target=heartbeat, name="file-read-lease-heartbeat", daemon=True)
@@ -340,12 +341,13 @@ def stream_file_with_lease(
             try:
                 close()
             except Exception:
-                pass
+                close_failed.set()
         worker.join(timeout=2.0)
-        # Never drop the protection while a heartbeat operation may still be
-        # in flight. If the worker cannot stop promptly, leave the bounded
-        # lease to expire naturally; cleanup will defer until then.
-        if not worker.is_alive():
+        # A stopped heartbeat worker is not enough: the underlying reader
+        # must also confirm successful closure before its lease is released.
+        # Any close failure leaves a durable unresolved lease for fail-closed
+        # cleanup; expiry alone is never evidence that the reader terminated.
+        if not worker.is_alive() and not close_failed.is_set():
             release_file_read_lease(lease_id)
 
 @contextmanager
@@ -360,6 +362,7 @@ def leased_materialize_file(
     lease_id = acquire_file_read_lease(
         attachment.id, db, reader_user_id=reader_user_id
     )
+    completed = False
     try:
         # Persist the lease before any potentially slow object-storage operation.
         commit_and_release_connection(db)
@@ -367,28 +370,27 @@ def leased_materialize_file(
 
         with materialize_file(attachment.object_key, fallback_path) as path:
             yield path
+        # Reaching this point proves both consumer exit and successful
+        # materialization context cleanup. On any exception, retain the lease.
+        completed = True
     finally:
-        release_file_read_lease(lease_id)
+        if completed:
+            release_file_read_lease(lease_id)
+
 
 def has_active_file_read_leases(file_id: int, now: datetime | None = None) -> bool:
+    """Return whether a file has any live or unresolved reader lease.
+
+    An expired heartbeat is not proof that the underlying reader or storage
+    operation has terminated. Keep expired rows as unresolved and defer
+    destructive cleanup until explicit release.
+    """
+    del now  # Kept for call compatibility; expiry is not a cleanup criterion.
     db: Session = SessionLocal()
     try:
-        instant = now or datetime.now(timezone.utc)
-        # Expired leases no longer protect storage and should not accumulate
-        # indefinitely when a client disconnects without a clean close.
-        db.execute(
-            delete(FileAttachmentReadLease).where(
-                FileAttachmentReadLease.file_attachment_id == file_id,
-                FileAttachmentReadLease.expires_at <= instant,
-            )
-        )
-        db.commit()
         return db.execute(
             select(FileAttachmentReadLease.id)
-            .where(
-                FileAttachmentReadLease.file_attachment_id == file_id,
-                FileAttachmentReadLease.expires_at > instant,
-            )
+            .where(FileAttachmentReadLease.file_attachment_id == file_id)
             .limit(1)
         ).first() is not None
     finally:
@@ -396,23 +398,13 @@ def has_active_file_read_leases(file_id: int, now: datetime | None = None) -> bo
 
 
 def has_active_user_read_leases(user_id: int, now: datetime | None = None) -> bool:
-    """Return whether any unexpired reader lease remains for a deleted user's objects."""
+    """Return whether any live or unresolved reader lease remains for a user's objects."""
+    del now  # Kept for call compatibility; expiry is not a cleanup criterion.
     db: Session = SessionLocal()
     try:
-        instant = now or datetime.now(timezone.utc)
-        db.execute(
-            delete(FileAttachmentReadLease).where(
-                FileAttachmentReadLease.user_id == user_id,
-                FileAttachmentReadLease.expires_at <= instant,
-            )
-        )
-        db.commit()
         return db.execute(
             select(FileAttachmentReadLease.id)
-            .where(
-                FileAttachmentReadLease.user_id == user_id,
-                FileAttachmentReadLease.expires_at > instant,
-            )
+            .where(FileAttachmentReadLease.user_id == user_id)
             .limit(1)
         ).first() is not None
     finally:
