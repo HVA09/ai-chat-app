@@ -218,11 +218,26 @@ def renew_file_read_lease(
         if scope is None:
             db.rollback()
             return False
-        file_id, _project_id, workspace_id = scope
-        if workspace_id is not None:
-            # Workspace-only and project grants are both serialized with
-            # membership/RBAC changes; private files need only uploader scope.
-            lock_workspaces_for_update(db, [workspace_id])
+        file_id, project_id, workspace_id = scope
+        if project_id is None:
+            # Preserve the established heartbeat policy for workspace-only
+            # and private attachments. The stronger live ACL check is specific
+            # to project-scoped attachments under the owner's G2-B decision.
+            result = db.execute(
+                update(FileAttachmentReadLease)
+                .where(
+                    FileAttachmentReadLease.id == lease_id,
+                    FileAttachmentReadLease.expires_at > instant,
+                )
+                .values(expires_at=expiry)
+            )
+            db.commit()
+            return result.rowcount == 1
+
+        if workspace_id is None:
+            db.rollback()
+            return False
+        lock_workspaces_for_update(db, [workspace_id])
         db.expire_all()
         lease = (
             db.query(FileAttachmentReadLease)
