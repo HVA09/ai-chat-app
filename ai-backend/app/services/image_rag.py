@@ -18,7 +18,7 @@ from app.services.project_file_retention import lock_workspaces_for_update
 from app.services.ai_providers.base import AIReply
 from app.services.ai_service import get_ai_vision_reply
 from app.services.embeddings import EmbeddingServiceError
-from app.services.rag import index_file_chunks
+from app.services.rag import persist_file_index, prepare_file_index
 from app.services.file_read_leases import FileUnavailableError, leased_materialize_file
 
 IMAGE_INDEX_PROMPT = (
@@ -47,13 +47,16 @@ def _revalidate_project_reader(
         raise FileUnavailableError("Project attachment reader identity is unavailable")
 
     expected_scope = (workspace_id, project_id)
-    # Hold the same workspace serialization lock as membership revocation
-    # through the final metadata write, not merely through the ACL read.
-    lock_workspaces_for_update(db, [file.workspace_id])
+    # Membership mutations use Workspace -> FileAttachment ordering. Hold the
+    # workspace lock across the final ACL check and chunk persistence so a
+    # revoke cannot commit between authorization and the index write.
+    if workspace_id is not None:
+        lock_workspaces_for_update(db, [workspace_id])
     db.expire_all()
     current = (
         db.query(FileAttachment)
         .filter(FileAttachment.id == file.id)
+        .with_for_update()
         .populate_existing()
         .first()
     )
@@ -62,18 +65,19 @@ def _revalidate_project_reader(
     if (current.workspace_id, current.project_id) != expected_scope:
         raise FileUnavailableError("Project attachment scope changed during processing")
 
-    project = (
-        db.query(WorkspaceProject)
-        .filter(
-            WorkspaceProject.id == current.project_id,
-            WorkspaceProject.workspace_id == current.workspace_id,
+    if project_id is not None:
+        project = (
+            db.query(WorkspaceProject)
+            .filter(
+                WorkspaceProject.id == current.project_id,
+                WorkspaceProject.workspace_id == current.workspace_id,
+            )
+            .populate_existing()
+            .first()
         )
-        .populate_existing()
-        .first()
-    )
-    reader = db.get(User, reader_user_id)
-    if project is None or reader is None or not can_read_project(project, reader, db):
-        raise FileUnavailableError("Project attachment access was revoked")
+        reader = db.get(User, reader_user_id)
+        if project is None or reader is None or not can_read_project(project, reader, db):
+            raise FileUnavailableError("Project attachment access was revoked")
     return current
 
 
@@ -114,13 +118,22 @@ async def index_image_file(
 
     file = _revalidate_project_reader(file, db, reader_user_id)
     file.extracted_text = f"[IMAGE DESCRIPTION] {description}"
-    # Persist the extracted description and release before the synchronous
-    # embeddings request performed by index_file_chunks.
+    # Persist the extracted description before remote embeddings, then return
+    # the DB connection while the provider is running.
     commit_and_release_connection(db)
 
     try:
-        indexed_chunks = index_file_chunks(db, file)
+        prepared = prepare_file_index(file.extracted_text)
     except EmbeddingServiceError:
+        return reply, 0
+
+    # Provider I/O may outlive a membership change. Reacquire Workspace then
+    # FileAttachment locks, refresh scope/ACL, and only then persist chunks.
+    file = _revalidate_project_reader(file, db, reader_user_id)
+    try:
+        indexed_chunks = persist_file_index(db, file, prepared)
+    except EmbeddingServiceError:
+        db.rollback()
         indexed_chunks = 0
 
     return reply, indexed_chunks
