@@ -1336,6 +1336,18 @@ def test_chat_analyze_auto_selects_single_attached_csv_without_filename(
     conversation_id = first.json()["conversation_id"]
     user = client.get("/users/me", headers=headers).json()
 
+    from contextlib import nullcontext
+
+    lease_reader_ids = []
+
+    def fake_leased_materialize_file(_attachment, _db, fallback_path, **kwargs):
+        lease_reader_ids.append(kwargs.get("reader_user_id"))
+        return nullcontext(Path(fallback_path))
+
+    monkeypatch.setattr(
+        chat_router_module, "leased_materialize_file", fake_leased_materialize_file
+    )
+
     content = "item,amount\nbook,10\npen,5\n"
     user_upload_dir = Path(tmp_path) / str(user["id"])
     user_upload_dir.mkdir(parents=True, exist_ok=True)
@@ -1363,6 +1375,7 @@ def test_chat_analyze_auto_selects_single_attached_csv_without_filename(
         headers=headers,
     )
     assert response.status_code == 200, response.text
+    assert lease_reader_ids == [user["id"]]
     reply = response.json()["reply"]
     assert "sales.csv" in reply
     assert "الصفوف: **2**" in reply
@@ -1566,6 +1579,7 @@ def test_non_agent_chat_stream_releases_db_connection_before_streaming_response(
             )
 
             def fake_leased_materialize_file(_attachment, _db, _fallback_path, **_kwargs):
+                assert _kwargs.get("reader_user_id") == current_user.id
                 file_read_leases.commit_and_release_connection(_db)
                 assert events == ["release"], (
                     "streaming data analysis must persist the reader lease before materialization"
