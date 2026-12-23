@@ -717,6 +717,10 @@ def test_project_reader_lease_renewal_fails_after_project_access_revocation(
                 cleanup_db.query(FileAttachment).filter(
                     FileAttachment.id == file_id
                 ).delete(synchronize_session=False)
+            if invalid_file_id is not None:
+                cleanup_db.query(FileAttachment).filter(
+                    FileAttachment.id == invalid_file_id
+                ).delete(synchronize_session=False)
             if workspace_id is not None:
                 cleanup_db.query(Workspace).filter(
                     Workspace.id == workspace_id
@@ -749,7 +753,7 @@ def test_project_reader_lease_acquisition_fails_closed_without_reader_identity(
     engine = bind.engine if hasattr(bind, "engine") else bind
     session_factory = sessionmaker(bind=engine, autoflush=False)
     owner_id = None
-    workspace_id = file_id = None
+    workspace_id = file_id = invalid_file_id = None
     suffix = uuid4().hex
     try:
         with session_factory() as setup_db:
@@ -789,6 +793,35 @@ def test_project_reader_lease_acquisition_fails_closed_without_reader_identity(
             with pytest.raises(file_read_leases.FileUnavailableError):
                 file_read_leases.acquire_file_read_lease(file_id, lease_db)
             lease_db.rollback()
+
+        invalid_file_id = None
+        with session_factory() as invalid_db:
+            invalid_attachment = FileAttachment(
+                user_id=owner_id,
+                workspace_id=None,
+                project_id=(
+                    invalid_db.query(WorkspaceProject.id)
+                    .filter(WorkspaceProject.workspace_id == workspace_id)
+                    .scalar()
+                ),
+                original_filename="invalid-project-scope.txt",
+                stored_filename=f"invalid-scope-{suffix}.txt",
+                object_key=f"users/{owner_id}/invalid-scope-{suffix}.txt",
+                content_type="text/plain",
+                size_bytes=12,
+            )
+            invalid_db.add(invalid_attachment)
+            invalid_db.commit()
+            invalid_file_id = invalid_attachment.id
+
+        with session_factory() as invalid_lease_db:
+            with pytest.raises(file_read_leases.FileUnavailableError):
+                file_read_leases.acquire_file_read_lease(
+                    invalid_file_id,
+                    invalid_lease_db,
+                    reader_user_id=owner_id,
+                )
+            invalid_lease_db.rollback()
     finally:
         with session_factory() as cleanup_db:
             if file_id is not None:
