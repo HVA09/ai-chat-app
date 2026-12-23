@@ -1051,6 +1051,12 @@ async def index_image_for_rag(
         reply, indexed_chunks = await index_image_file(
             attachment, db, model, reader_user_id=current_user.id
         )
+    except FileUnavailableError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="الملف غير موجود أو لم تعد لديك صلاحية الوصول إليه",
+        ) from exc
     except (FileNotFoundError, ValueError) as exc:
         db.rollback()
         raise HTTPException(
