@@ -736,6 +736,22 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
     attachment = db_session.get(FileAttachment, file_id)
     assert attachment is not None
     assert attachment.deletion_status == "deletion_pending"
+    from app.models.file_attachment_read_lease import (
+        FileAttachmentReadLease,
+        FileReadLeaseFenceCounter,
+    )
+    fence = db_session.get(FileReadLeaseFenceCounter, file_id)
+    assert fence is not None
+    assert fence.generation == 2
+    released_leases = (
+        db_session.query(FileAttachmentReadLease)
+        .filter(FileAttachmentReadLease.file_attachment_id == file_id)
+        .all()
+    )
+    assert released_leases
+    assert all(lease.status == "released" for lease in released_leases)
+    assert all(lease.fencing_token == 1 for lease in released_leases)
+
     from app.models.storage_cleanup_outbox import StorageCleanupOutbox
     intent = (
         db_session.query(StorageCleanupOutbox)
