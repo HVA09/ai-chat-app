@@ -186,21 +186,8 @@ def acquire_file_read_lease(
     if attachment is None or attachment.deletion_status != "available":
         raise FileUnavailableError("File is unavailable for reading")
     _require_attachment_reader(attachment, reader_user_id, db)
-    counter = (
-        db.query(FileReadLeaseFenceCounter)
-        .filter(FileReadLeaseFenceCounter.file_attachment_id == file_id)
-        .with_for_update()
-        .first()
-    )
-    if counter is None:
-        counter = FileReadLeaseFenceCounter(file_attachment_id=file_id, generation=1)
-        db.add(counter)
-        db.flush()
-    else:
-        counter.generation += 1
-        db.flush()
+    fencing_token = current_file_read_fence_generation(db, file_id)
     now = datetime.now(timezone.utc)
-    fencing_token = int(counter.generation)
     db.add(
         FileAttachmentReadLease(
             id=lease_id,
@@ -214,6 +201,39 @@ def acquire_file_read_lease(
         )
     )
     return ReaderLeaseHandle(lease_id, fencing_token)
+
+
+def current_file_read_fence_generation(db: Session, file_id: int) -> int:
+    """Read/create the current file epoch while the attachment row is locked."""
+    counter = (
+        db.query(FileReadLeaseFenceCounter)
+        .filter(FileReadLeaseFenceCounter.file_attachment_id == file_id)
+        .with_for_update()
+        .first()
+    )
+    if counter is None:
+        counter = FileReadLeaseFenceCounter(file_attachment_id=file_id, generation=1)
+        db.add(counter)
+        db.flush()
+    return int(counter.generation)
+
+
+def advance_file_read_fence(db: Session, file_id: int) -> int:
+    """Fence every existing reader in the same transaction as deletion intent."""
+    counter = (
+        db.query(FileReadLeaseFenceCounter)
+        .filter(FileReadLeaseFenceCounter.file_attachment_id == file_id)
+        .with_for_update()
+        .first()
+    )
+    if counter is None:
+        counter = FileReadLeaseFenceCounter(file_attachment_id=file_id, generation=1)
+        db.add(counter)
+        db.flush()
+    else:
+        counter.generation += 1
+        db.flush()
+    return int(counter.generation)
 
 
 def release_file_read_lease(
@@ -353,10 +373,21 @@ def renew_file_read_lease(
     db: Session = SessionLocal()
     instant = datetime.now(timezone.utc)
     expiry = instant + timedelta(seconds=max(30, min(lease_seconds, 3600)))
+    current_file_fence = (
+        select(1)
+        .where(
+            FileReadLeaseFenceCounter.file_attachment_id
+            == FileAttachmentReadLease.file_attachment_id,
+            FileReadLeaseFenceCounter.generation
+            == FileAttachmentReadLease.fencing_token,
+        )
+        .exists()
+    )
     lease_conditions = [
         FileAttachmentReadLease.id == str(lease_id),
         FileAttachmentReadLease.status == "active",
         FileAttachmentReadLease.expires_at > instant,
+        current_file_fence,
     ]
     if token is not None:
         lease_conditions.append(FileAttachmentReadLease.fencing_token == token)
