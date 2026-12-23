@@ -96,6 +96,7 @@ def test_stream_stops_when_lease_heartbeat_cannot_renew(monkeypatch):
 def test_stream_keeps_lease_when_heartbeat_worker_does_not_stop(monkeypatch):
     body = BlockingBody()
     releases = []
+    unresolved = []
 
     class StuckWorker:
         def __init__(self, **_kwargs):
@@ -116,15 +117,19 @@ def test_stream_keeps_lease_when_heartbeat_worker_does_not_stop(monkeypatch):
         "release_file_read_lease",
         lambda lease_id, **_kwargs: releases.append(lease_id),
     )
+    monkeypatch.setattr(
+        file_read_leases,
+        "mark_file_read_lease_unresolved",
+        lambda lease_id, **kwargs: unresolved.append((lease_id, kwargs["reason"])),
+    )
 
     stream = file_read_leases.stream_file_with_lease(
         body, "lease-stuck-heartbeat", heartbeat_interval=0.01
     )
     assert list(stream) == [b"chunk"]
     assert body.closed
-    # The lease is deliberately retained until expiry: releasing it while
-    # renewal may still be in flight could let cleanup race a live reader.
     assert releases == []
+    assert unresolved == [("lease-stuck-heartbeat", "heartbeat_worker_did_not_stop")]
 
 
 
@@ -1652,7 +1657,7 @@ def test_release_transitions_lease_to_terminal_state_without_deleting_evidence(
         setup_db.commit()
 
     file_read_leases.release_file_read_lease(
-        lease_id, fencing_token=4, close_evidence="test_close_confirmed"
+        lease_id, fencing_token=4, close_evidence="stream_body_close_confirmed"
     )
     assert file_read_leases.has_active_file_read_leases(987654322) is False
 
@@ -1661,7 +1666,7 @@ def test_release_transitions_lease_to_terminal_state_without_deleting_evidence(
         assert retained is not None
         assert retained.status == "released"
         assert retained.closed_at is not None
-        assert retained.close_evidence == "test_close_confirmed"
+        assert retained.close_evidence == "stream_body_close_confirmed"
 
     with session_factory() as cleanup_db:
         cleanup_db.query(FileAttachmentReadLease).filter(
