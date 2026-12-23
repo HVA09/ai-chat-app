@@ -1580,7 +1580,7 @@ def test_reader_lease_fencing_generation_increments_per_file(db_session):
     db_session.commit()
 
     assert first.fencing_token == 1
-    assert second.fencing_token == 2
+    assert second.fencing_token == 1
 
     from app.models.file_attachment_read_lease import FileAttachmentReadLease
 
@@ -1590,6 +1590,14 @@ def test_reader_lease_fencing_generation_increments_per_file(db_session):
     assert first_row.fencing_token == first.fencing_token
     assert first_row.reader_instance_id
     assert first_row.heartbeat_at is not None
+
+    next_generation = file_read_leases.advance_file_read_fence(
+        db_session, attachment.id
+    )
+    db_session.commit()
+    assert next_generation == 2
+    assert file_read_leases.renew_file_read_lease(first) is False
+    assert file_read_leases.renew_file_read_lease(second) is False
 
     file_read_leases.release_file_read_lease(first)
     file_read_leases.release_file_read_lease(second)
