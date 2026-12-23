@@ -1406,60 +1406,78 @@ def test_expired_reader_lease_is_preserved_and_blocks_destructive_cleanup(
     monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
 
     suffix = uuid4().hex
-    with session_factory() as setup_db:
-        owner = User(
-            email=f"expired-reader-{suffix}@example.test",
-            hashed_password="test-only-hash",
+    owner_id = file_id = None
+    lease_id = f"expired-{suffix}"
+    object_key = f"users/expired-reader-{suffix}.txt"
+    try:
+        with session_factory() as setup_db:
+            owner = User(
+                email=f"expired-reader-{suffix}@example.test",
+                hashed_password="test-only-hash",
+            )
+            setup_db.add(owner)
+            setup_db.flush()
+            attachment = FileAttachment(
+                user_id=owner.id,
+                original_filename="expired-reader.txt",
+                stored_filename=f"expired-reader-{suffix}.txt",
+                object_key=object_key,
+                content_type="text/plain",
+                size_bytes=12,
+                deletion_status="deletion_pending",
+            )
+            setup_db.add(attachment)
+            setup_db.flush()
+            setup_db.add(
+                FileAttachmentReadLease(
+                    id=lease_id,
+                    file_attachment_id=attachment.id,
+                    user_id=owner.id,
+                    expires_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+                )
+            )
+            setup_db.commit()
+            owner_id, file_id = owner.id, attachment.id
+
+        assert file_read_leases.has_active_file_read_leases(file_id) is True
+        assert file_read_leases.has_active_user_read_leases(owner_id) is True
+
+        with session_factory() as verify_db:
+            assert verify_db.get(FileAttachmentReadLease, lease_id) is not None
+
+        deleted = []
+        monkeypatch.setattr(
+            storage, "delete_file", lambda *args: deleted.append(("file", args))
         )
-        setup_db.add(owner)
-        setup_db.flush()
-        attachment = FileAttachment(
-            user_id=owner.id,
-            original_filename="expired-reader.txt",
-            stored_filename=f"expired-reader-{suffix}.txt",
-            object_key=f"users/{owner.id}/expired-reader-{suffix}.txt",
-            content_type="text/plain",
-            size_bytes=12,
-            deletion_status="deletion_pending",
+        monkeypatch.setattr(
+            storage, "delete_user_objects", lambda *args: deleted.append(("user", args))
         )
-        setup_db.add(attachment)
-        setup_db.flush()
-        expired_lease = FileAttachmentReadLease(
-            id=f"expired-{suffix}",
-            file_attachment_id=attachment.id,
-            user_id=owner.id,
-            expires_at=datetime.now(timezone.utc) - timedelta(minutes=5),
-        )
-        setup_db.add(expired_lease)
-        setup_db.commit()
-        owner_id, file_id = owner.id, attachment.id
-        object_key = attachment.object_key
 
-    assert file_read_leases.has_active_file_read_leases(file_id) is True
-    assert file_read_leases.has_active_user_read_leases(owner_id) is True
+        with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
+            tasks._perform_storage_cleanup(
+                "delete_file",
+                owner_id,
+                object_key,
+                str(tmp_path / "expired-reader.txt"),
+                file_attachment_id=file_id,
+            )
+        with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
+            tasks._perform_storage_cleanup("delete_user_prefix", owner_id, None, None)
 
-    with session_factory() as verify_db:
-        assert verify_db.get(FileAttachmentReadLease, f"expired-{suffix}") is not None
-
-    deleted = []
-    monkeypatch.setattr(storage, "delete_file", lambda *args: deleted.append(("file", args)))
-    monkeypatch.setattr(
-        storage, "delete_user_objects", lambda *args: deleted.append(("user", args))
-    )
-
-    with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
-        tasks._perform_storage_cleanup(
-            "delete_file",
-            owner_id,
-            object_key,
-            str(tmp_path / "expired-reader.txt"),
-            file_attachment_id=file_id,
-        )
-    with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
-        tasks._perform_storage_cleanup("delete_user_prefix", owner_id, None, None)
-
-    assert deleted == []
-
+        assert deleted == []
+    finally:
+        if owner_id is not None:
+            with session_factory() as cleanup_db:
+                cleanup_db.query(FileAttachmentReadLease).filter(
+                    FileAttachmentReadLease.user_id == owner_id
+                ).delete(synchronize_session=False)
+                cleanup_db.query(FileAttachment).filter(
+                    FileAttachment.user_id == owner_id
+                ).delete(synchronize_session=False)
+                cleanup_db.query(User).filter(User.id == owner_id).delete(
+                    synchronize_session=False
+                )
+                cleanup_db.commit()
 
 def test_materialize_file_unlinks_temp_when_source_close_fails(monkeypatch, tmp_path):
     import io
