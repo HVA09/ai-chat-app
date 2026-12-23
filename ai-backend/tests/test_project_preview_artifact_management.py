@@ -225,3 +225,67 @@ def test_preview_artifact_expires_and_is_cleaned(client, db_session, monkeypatch
 
     row = db_session.get(ProjectPreviewArtifact, expired.id)
     assert row.status == "expired"
+
+
+def test_delete_project_commits_preview_cleanup_intents_before_dispatch(
+    client, db_session, monkeypatch
+):
+    from app.models.storage_cleanup_outbox import StorageCleanupOutbox
+
+    token = _register_and_login(client, "artifact-delete-outbox@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    workspace = client.post(
+        "/workspaces",
+        json={"name": "Artifact Delete Outbox"},
+        headers=headers,
+    ).json()
+    project = client.post(
+        "/projects",
+        json={"workspace_id": workspace["id"], "name": "Delete Preview"},
+        headers=headers,
+    ).json()
+
+    published = PublishedPreview(
+        artifact_id="preview-delete-001",
+        token="v1.test",
+        expires_at=int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp()),
+        entrypoint="dist/index.html",
+        file_paths=("dist/index.html", "dist/assets/app.js"),
+        size_bytes=32,
+    )
+    register_preview_artifact(
+        db_session,
+        project["id"],
+        published,
+        published.size_bytes,
+        list(published.file_paths),
+    )
+    db_session.commit()
+
+    dispatches = []
+    monkeypatch.setattr(
+        projects_router, "dispatch_storage_cleanup", lambda: dispatches.append("wake")
+    )
+
+    response = client.delete(f"/projects/{project['id']}", headers=headers)
+    assert response.status_code == 204
+    assert dispatches == ["wake"]
+
+    rows = (
+        db_session.query(StorageCleanupOutbox)
+        .filter(StorageCleanupOutbox.operation == "delete_file")
+        .order_by(StorageCleanupOutbox.object_key.asc())
+        .all()
+    )
+    expected_prefix = f"previews/{project['id']}/{published.artifact_id}/"
+    preview_rows = [row for row in rows if (row.object_key or "").startswith(expected_prefix)]
+    assert [row.object_key for row in preview_rows] == [
+        f"{expected_prefix}dist/assets/app.js",
+        f"{expected_prefix}dist/index.html",
+    ]
+    assert all(row.status == "pending" for row in preview_rows)
+    assert all(row.storage_profile_id for row in preview_rows)
+    assert all(row.fallback_path.startswith("previews/") for row in preview_rows)
+    assert db_session.query(ProjectPreviewArtifact).filter(
+        ProjectPreviewArtifact.project_id == project["id"]
+    ).count() == 0
