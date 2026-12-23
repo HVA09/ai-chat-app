@@ -1539,6 +1539,17 @@ def test_materialize_file_unlinks_temp_when_source_close_fails(monkeypatch, tmp_
     assert not temp_paths[0].exists()
 
 
+def test_reader_instance_identity_refreshes_after_prefork(monkeypatch):
+    original_pid = file_read_leases._READER_INSTANCE_PID
+    original_instance = file_read_leases._READER_INSTANCE_ID
+    monkeypatch.setattr(file_read_leases.os, "getpid", lambda: original_pid + 1)
+
+    child_instance = file_read_leases._current_reader_instance_id()
+
+    assert child_instance != original_instance
+    assert file_read_leases._current_reader_instance_id() == child_instance
+
+
 def test_reader_lease_fencing_generation_increments_per_file(db_session):
     from uuid import uuid4
 
