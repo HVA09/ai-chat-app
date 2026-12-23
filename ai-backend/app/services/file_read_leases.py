@@ -268,19 +268,26 @@ def renew_file_read_lease(
     reader_user_id: int | None = None,
     fencing_token: int | None = None,
 ) -> bool:
-    """Renew a live lease, rechecking project ACL under the workspace row lock."""
+    """Renew only the active lease generation after current authorization checks."""
     db: Session = SessionLocal()
     instant = datetime.now(timezone.utc)
     expiry = instant + timedelta(seconds=max(30, min(lease_seconds, 3600)))
     token = _lease_fencing_token(lease_id, fencing_token)
+    lease_conditions = [
+        FileAttachmentReadLease.id == str(lease_id),
+        FileAttachmentReadLease.status == "active",
+        FileAttachmentReadLease.expires_at > instant,
+    ]
+    if token is not None:
+        lease_conditions.append(FileAttachmentReadLease.fencing_token == token)
+
     try:
         if db.get_bind().dialect.name == "postgresql":
             db.execute(text("SET LOCAL statement_timeout = '10s'"))
 
         if reader_user_id is None:
-            # Legacy/system readers may renew non-project leases only. A
-            # project-scoped lease always requires a caller identity and ACL
-            # revalidation; do not let an identity-free heartbeat bypass it.
+            # Identity-free/system heartbeats are allowed only for non-project
+            # attachments; the same lease generation must still be current.
             available_nonproject_attachment = (
                 select(1)
                 .where(
@@ -292,98 +299,50 @@ def renew_file_read_lease(
             )
             result = db.execute(
                 update(FileAttachmentReadLease)
-                .where(
-                    FileAttachmentReadLease.id == str(lease_id),
-                    FileAttachmentReadLease.status == "active",
-                    FileAttachmentReadLease.expires_at > instant,
-                    available_nonproject_attachment,
-                )
+                .where(*lease_conditions, available_nonproject_attachment)
                 .values(expires_at=expiry, heartbeat_at=instant)
             )
-            if token is not None:
-                result = db.execute(
-                    update(FileAttachmentReadLease)
-                    .where(
-                        FileAttachmentReadLease.id == str(lease_id),
-                        FileAttachmentReadLease.status == "active",
-                        FileAttachmentReadLease.expires_at > instant,
-                        FileAttachmentReadLease.fencing_token == token,
-                        available_nonproject_attachment,
-                    )
-                    .values(expires_at=expiry, heartbeat_at=instant)
-                )
             db.commit()
             return result.rowcount == 1
 
-        scope = (
-            db.query(FileAttachmentReadLease.file_attachment_id,
-                     FileAttachment.project_id,
-                     FileAttachment.workspace_id)
-            .join(FileAttachment, FileAttachment.id == FileAttachmentReadLease.file_attachment_id)
-            .filter(
-                FileAttachmentReadLease.id == str(lease_id),
-                FileAttachmentReadLease.status == "active",
-                FileAttachmentReadLease.expires_at > instant,
+        scope_query = (
+            db.query(
+                FileAttachmentReadLease.file_attachment_id,
+                FileAttachment.project_id,
+                FileAttachment.workspace_id,
             )
-            .first()
+            .join(
+                FileAttachment,
+                FileAttachment.id == FileAttachmentReadLease.file_attachment_id,
+            )
+            .filter(*lease_conditions)
         )
-        if token is not None:
-            scope = (
-                db.query(FileAttachmentReadLease.file_attachment_id,
-                         FileAttachment.project_id,
-                         FileAttachment.workspace_id)
-                .join(FileAttachment, FileAttachment.id == FileAttachmentReadLease.file_attachment_id)
-                .filter(
-                    FileAttachmentReadLease.id == str(lease_id),
-                    FileAttachmentReadLease.status == "active",
-                    FileAttachmentReadLease.expires_at > instant,
-                    FileAttachmentReadLease.fencing_token == token,
-                )
-                .first()
-            )
+        scope = scope_query.first()
         if scope is None:
             db.rollback()
             return False
+
         file_id, project_id, workspace_id = scope
         if project_id is None:
-            # Preserve the established heartbeat policy for workspace-only
-            # and private attachments. The stronger live ACL check is specific
-            # to project-scoped attachments under the owner's G2-B decision.
+            # Workspace-only and private attachments retain their established
+            # policy, but cannot renew a released, expired, or fenced lease.
             result = db.execute(
                 update(FileAttachmentReadLease)
-                .where(
-                    FileAttachmentReadLease.id == str(lease_id),
-                    FileAttachmentReadLease.status == "active",
-                    FileAttachmentReadLease.expires_at > instant,
-                )
+                .where(*lease_conditions)
                 .values(expires_at=expiry, heartbeat_at=instant)
             )
-            if token is not None:
-                result = db.execute(
-                    update(FileAttachmentReadLease)
-                    .where(
-                        FileAttachmentReadLease.id == str(lease_id),
-                        FileAttachmentReadLease.status == "active",
-                        FileAttachmentReadLease.expires_at > instant,
-                        FileAttachmentReadLease.fencing_token == token,
-                    )
-                    .values(expires_at=expiry, heartbeat_at=instant)
-                )
             db.commit()
             return result.rowcount == 1
 
         if workspace_id is None:
             db.rollback()
             return False
+
         lock_workspaces_for_update(db, [workspace_id])
         db.expire_all()
         lease = (
             db.query(FileAttachmentReadLease)
-            .filter(
-                FileAttachmentReadLease.id == str(lease_id),
-                FileAttachmentReadLease.status == "active",
-                FileAttachmentReadLease.expires_at > instant,
-            )
+            .filter(*lease_conditions)
             .populate_existing()
             .first()
         )
@@ -404,23 +363,9 @@ def renew_file_read_lease(
         _require_attachment_reader(attachment, reader_user_id, db)
         result = db.execute(
             update(FileAttachmentReadLease)
-            .where(
-                FileAttachmentReadLease.id == lease_id,
-                FileAttachmentReadLease.expires_at > instant,
-            )
+            .where(*lease_conditions)
             .values(expires_at=expiry, heartbeat_at=instant)
         )
-        if token is not None:
-            result = db.execute(
-                update(FileAttachmentReadLease)
-                .where(
-                    FileAttachmentReadLease.id == str(lease_id),
-                    FileAttachmentReadLease.status == "active",
-                    FileAttachmentReadLease.expires_at > instant,
-                    FileAttachmentReadLease.fencing_token == token,
-                )
-                .values(expires_at=expiry, heartbeat_at=instant)
-            )
         db.commit()
         return result.rowcount == 1
     except FileUnavailableError:
@@ -500,10 +445,7 @@ def stream_file_with_lease(
         # Any close failure leaves a durable unresolved lease for fail-closed
         # cleanup; expiry alone is never evidence that the reader terminated.
         if not worker.is_alive() and not close_failed.is_set():
-            release_file_read_lease(
-                lease_id,
-                close_evidence="stream_body_closed",
-            )
+            release_file_read_lease(lease_id)
         elif close_failed.is_set():
             mark_file_read_lease_unresolved(
                 lease_id,
@@ -536,10 +478,7 @@ def leased_materialize_file(
         completed = True
     finally:
         if completed:
-            release_file_read_lease(
-                lease_id,
-                close_evidence="materialization_context_closed",
-            )
+            release_file_read_lease(lease_id)
         else:
             mark_file_read_lease_unresolved(
                 lease_id,
