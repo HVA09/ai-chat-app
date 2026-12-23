@@ -340,6 +340,11 @@ async def upload_file(
     project = None
     if project_id is not None:
         project = _get_accessible_project(project_id, current_user, db)
+        if not can_edit_project(project, current_user, db):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="لا تملك صلاحية تعديل ملفات هذا المشروع.",
+            )
         if workspace_id is not None and workspace_id != project.workspace_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -589,6 +594,16 @@ async def upload_file(
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="المشروع غير موجود",
+                )
+            # Project ACL may have changed while the request was writing to
+            # external storage. The workspace lock serializes this final check
+            # with ProjectMember and workspace-RBAC mutations.
+            if not can_edit_project(current_project, current_user, db):
+                db.rollback()
+                cleanup_unfinalized_upload()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="لم تعد تملك صلاحية تعديل ملفات هذا المشروع.",
                 )
 
     storage_profile = get_or_create_active_storage_profile(db)
