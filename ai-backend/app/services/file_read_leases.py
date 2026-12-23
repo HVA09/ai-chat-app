@@ -8,12 +8,15 @@ from threading import Event, Thread
 from typing import Iterator
 from uuid import uuid4
 
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal, commit_and_release_connection
 from app.models.file_attachment import FileAttachment
-from app.models.file_attachment_read_lease import FileAttachmentReadLease
+from app.models.file_attachment_read_lease import (
+    FileAttachmentReadLease,
+    FileReadLeaseFenceCounter,
+)
 from app.models.user import User
 from app.models.project import WorkspaceProject
 from app.models.workspace import WorkspaceMember
@@ -27,6 +30,25 @@ class FileUnavailableError(RuntimeError):
 
 class ActiveFileReadLeaseError(RuntimeError):
     """Physical cleanup must wait for an active reader."""
+
+
+class ReaderLeaseHandle(str):
+    """Opaque lease ID carrying the monotonic fencing generation."""
+
+    def __new__(cls, lease_id: str, fencing_token: int):
+        value = super().__new__(cls, lease_id)
+        value.fencing_token = int(fencing_token)
+        return value
+
+
+_READER_INSTANCE_ID = uuid4().hex
+
+
+def _lease_fencing_token(lease_id: str, fencing_token: int | None) -> int | None:
+    if fencing_token is not None:
+        return int(fencing_token)
+    value = getattr(lease_id, "fencing_token", None)
+    return int(value) if value is not None else None
 
 
 def _require_attachment_reader(
@@ -141,22 +163,96 @@ def acquire_file_read_lease(
     if attachment is None or attachment.deletion_status != "available":
         raise FileUnavailableError("File is unavailable for reading")
     _require_attachment_reader(attachment, reader_user_id, db)
+    counter = (
+        db.query(FileReadLeaseFenceCounter)
+        .filter(FileReadLeaseFenceCounter.file_attachment_id == file_id)
+        .with_for_update()
+        .first()
+    )
+    if counter is None:
+        counter = FileReadLeaseFenceCounter(file_attachment_id=file_id, generation=1)
+        db.add(counter)
+        db.flush()
+    else:
+        counter.generation += 1
+        db.flush()
+    now = datetime.now(timezone.utc)
+    fencing_token = int(counter.generation)
     db.add(
         FileAttachmentReadLease(
             id=lease_id,
             file_attachment_id=file_id,
             user_id=attachment.user_id,
-            expires_at=datetime.now(timezone.utc)
-            + timedelta(seconds=max(30, min(lease_seconds, 3600))),
+            expires_at=now + timedelta(seconds=max(30, min(lease_seconds, 3600))),
+            status="active",
+            heartbeat_at=now,
+            reader_instance_id=_READER_INSTANCE_ID,
+            fencing_token=fencing_token,
         )
     )
-    return lease_id
+    return ReaderLeaseHandle(lease_id, fencing_token)
 
 
-def release_file_read_lease(lease_id: str) -> None:
+def release_file_read_lease(
+    lease_id: str,
+    *,
+    fencing_token: int | None = None,
+    close_evidence: str = "reader_context_closed",
+) -> None:
     db: Session = SessionLocal()
     try:
-        db.execute(delete(FileAttachmentReadLease).where(FileAttachmentReadLease.id == lease_id))
+        token = _lease_fencing_token(lease_id, fencing_token)
+        conditions = [
+            FileAttachmentReadLease.id == str(lease_id),
+            FileAttachmentReadLease.status.in_(("active", "unresolved")),
+        ]
+        if token is not None:
+            conditions.append(FileAttachmentReadLease.fencing_token == token)
+        db.execute(
+            update(FileAttachmentReadLease)
+            .where(*conditions)
+            .values(
+                status="released",
+                closed_at=datetime.now(timezone.utc),
+                close_evidence=close_evidence[:64],
+                unresolved_at=None,
+                unresolved_reason=None,
+            )
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def mark_file_read_lease_unresolved(
+    lease_id: str,
+    *,
+    fencing_token: int | None = None,
+    reason: str,
+) -> None:
+    """Retain a reader record when local closure cannot be proven."""
+    db: Session = SessionLocal()
+    try:
+        token = _lease_fencing_token(lease_id, fencing_token)
+        conditions = [
+            FileAttachmentReadLease.id == str(lease_id),
+            FileAttachmentReadLease.status == "active",
+        ]
+        if token is not None:
+            conditions.append(FileAttachmentReadLease.fencing_token == token)
+        now = datetime.now(timezone.utc)
+        db.execute(
+            update(FileAttachmentReadLease)
+            .where(*conditions)
+            .values(
+                status="unresolved",
+                unresolved_at=now,
+                unresolved_reason=reason[:128],
+            )
+        )
         db.commit()
     except Exception:
         db.rollback()
@@ -170,11 +266,13 @@ def renew_file_read_lease(
     lease_seconds: int = 900,
     *,
     reader_user_id: int | None = None,
+    fencing_token: int | None = None,
 ) -> bool:
     """Renew a live lease, rechecking project ACL under the workspace row lock."""
     db: Session = SessionLocal()
     instant = datetime.now(timezone.utc)
     expiry = instant + timedelta(seconds=max(30, min(lease_seconds, 3600)))
+    token = _lease_fencing_token(lease_id, fencing_token)
     try:
         if db.get_bind().dialect.name == "postgresql":
             db.execute(text("SET LOCAL statement_timeout = '10s'"))
@@ -195,12 +293,25 @@ def renew_file_read_lease(
             result = db.execute(
                 update(FileAttachmentReadLease)
                 .where(
-                    FileAttachmentReadLease.id == lease_id,
+                    FileAttachmentReadLease.id == str(lease_id),
+                    FileAttachmentReadLease.status == "active",
                     FileAttachmentReadLease.expires_at > instant,
                     available_nonproject_attachment,
                 )
-                .values(expires_at=expiry)
+                .values(expires_at=expiry, heartbeat_at=instant)
             )
+            if token is not None:
+                result = db.execute(
+                    update(FileAttachmentReadLease)
+                    .where(
+                        FileAttachmentReadLease.id == str(lease_id),
+                        FileAttachmentReadLease.status == "active",
+                        FileAttachmentReadLease.expires_at > instant,
+                        FileAttachmentReadLease.fencing_token == token,
+                        available_nonproject_attachment,
+                    )
+                    .values(expires_at=expiry, heartbeat_at=instant)
+                )
             db.commit()
             return result.rowcount == 1
 
@@ -210,11 +321,26 @@ def renew_file_read_lease(
                      FileAttachment.workspace_id)
             .join(FileAttachment, FileAttachment.id == FileAttachmentReadLease.file_attachment_id)
             .filter(
-                FileAttachmentReadLease.id == lease_id,
+                FileAttachmentReadLease.id == str(lease_id),
+                FileAttachmentReadLease.status == "active",
                 FileAttachmentReadLease.expires_at > instant,
             )
             .first()
         )
+        if token is not None:
+            scope = (
+                db.query(FileAttachmentReadLease.file_attachment_id,
+                         FileAttachment.project_id,
+                         FileAttachment.workspace_id)
+                .join(FileAttachment, FileAttachment.id == FileAttachmentReadLease.file_attachment_id)
+                .filter(
+                    FileAttachmentReadLease.id == str(lease_id),
+                    FileAttachmentReadLease.status == "active",
+                    FileAttachmentReadLease.expires_at > instant,
+                    FileAttachmentReadLease.fencing_token == token,
+                )
+                .first()
+            )
         if scope is None:
             db.rollback()
             return False
@@ -226,11 +352,23 @@ def renew_file_read_lease(
             result = db.execute(
                 update(FileAttachmentReadLease)
                 .where(
-                    FileAttachmentReadLease.id == lease_id,
+                    FileAttachmentReadLease.id == str(lease_id),
+                    FileAttachmentReadLease.status == "active",
                     FileAttachmentReadLease.expires_at > instant,
                 )
-                .values(expires_at=expiry)
+                .values(expires_at=expiry, heartbeat_at=instant)
             )
+            if token is not None:
+                result = db.execute(
+                    update(FileAttachmentReadLease)
+                    .where(
+                        FileAttachmentReadLease.id == str(lease_id),
+                        FileAttachmentReadLease.status == "active",
+                        FileAttachmentReadLease.expires_at > instant,
+                        FileAttachmentReadLease.fencing_token == token,
+                    )
+                    .values(expires_at=expiry, heartbeat_at=instant)
+                )
             db.commit()
             return result.rowcount == 1
 
@@ -242,7 +380,8 @@ def renew_file_read_lease(
         lease = (
             db.query(FileAttachmentReadLease)
             .filter(
-                FileAttachmentReadLease.id == lease_id,
+                FileAttachmentReadLease.id == str(lease_id),
+                FileAttachmentReadLease.status == "active",
                 FileAttachmentReadLease.expires_at > instant,
             )
             .populate_existing()
@@ -269,8 +408,19 @@ def renew_file_read_lease(
                 FileAttachmentReadLease.id == lease_id,
                 FileAttachmentReadLease.expires_at > instant,
             )
-            .values(expires_at=expiry)
+            .values(expires_at=expiry, heartbeat_at=instant)
         )
+        if token is not None:
+            result = db.execute(
+                update(FileAttachmentReadLease)
+                .where(
+                    FileAttachmentReadLease.id == str(lease_id),
+                    FileAttachmentReadLease.status == "active",
+                    FileAttachmentReadLease.expires_at > instant,
+                    FileAttachmentReadLease.fencing_token == token,
+                )
+                .values(expires_at=expiry, heartbeat_at=instant)
+            )
         db.commit()
         return result.rowcount == 1
     except FileUnavailableError:
@@ -299,11 +449,13 @@ def stream_file_with_lease(
     def heartbeat() -> None:
         while not stopped.wait(heartbeat_interval):
             try:
-                renewed = (
-                    renew_file_read_lease(lease_id)
-                    if reader_user_id is None
-                    else renew_file_read_lease(lease_id, reader_user_id=reader_user_id)
-                )
+                token = _lease_fencing_token(lease_id, None)
+                renew_kwargs = {}
+                if token is not None:
+                    renew_kwargs["fencing_token"] = token
+                if reader_user_id is not None:
+                    renew_kwargs["reader_user_id"] = reader_user_id
+                renewed = renew_file_read_lease(lease_id, **renew_kwargs)
                 if not renewed:
                     lease_lost.set()
                     close = getattr(body, "close", None)
@@ -348,7 +500,15 @@ def stream_file_with_lease(
         # Any close failure leaves a durable unresolved lease for fail-closed
         # cleanup; expiry alone is never evidence that the reader terminated.
         if not worker.is_alive() and not close_failed.is_set():
-            release_file_read_lease(lease_id)
+            release_file_read_lease(
+                lease_id,
+                close_evidence="stream_body_closed",
+            )
+        elif close_failed.is_set():
+            mark_file_read_lease_unresolved(
+                lease_id,
+                reason="stream_body_close_failed",
+            )
 
 
 @contextmanager
@@ -376,37 +536,65 @@ def leased_materialize_file(
         completed = True
     finally:
         if completed:
-            release_file_read_lease(lease_id)
+            release_file_read_lease(
+                lease_id,
+                close_evidence="materialization_context_closed",
+            )
+        else:
+            mark_file_read_lease_unresolved(
+                lease_id,
+                reason="materialization_or_consumer_exit_unconfirmed",
+            )
+
+
+def _has_unresolved_reader_leases(
+    db: Session,
+    *,
+    file_id: int | None = None,
+    user_id: int | None = None,
+    now: datetime | None = None,
+) -> bool:
+    instant = now or datetime.now(timezone.utc)
+    filters = [FileAttachmentReadLease.status == "active"]
+    if file_id is not None:
+        filters.append(FileAttachmentReadLease.file_attachment_id == file_id)
+    if user_id is not None:
+        filters.append(FileAttachmentReadLease.user_id == user_id)
+    # Expiry changes the record to unresolved; it never deletes the evidence
+    # and never makes the resource eligible for destructive cleanup.
+    db.execute(
+        update(FileAttachmentReadLease)
+        .where(*filters, FileAttachmentReadLease.expires_at <= instant)
+        .values(
+            status="unresolved",
+            unresolved_at=instant,
+            unresolved_reason="heartbeat_expired_without_termination_attestation",
+        )
+    )
+    db.commit()
+    query = select(FileAttachmentReadLease.id).where(
+        FileAttachmentReadLease.status.in_(("active", "unresolved"))
+    )
+    if file_id is not None:
+        query = query.where(FileAttachmentReadLease.file_attachment_id == file_id)
+    if user_id is not None:
+        query = query.where(FileAttachmentReadLease.user_id == user_id)
+    return db.execute(query.limit(1)).first() is not None
 
 
 def has_active_file_read_leases(file_id: int, now: datetime | None = None) -> bool:
-    """Return whether a file has any live or unresolved reader lease.
-
-    An expired heartbeat is not proof that the underlying reader or storage
-    operation has terminated. Keep expired rows as unresolved and defer
-    destructive cleanup until explicit release.
-    """
-    del now  # Kept for call compatibility; expiry is not a cleanup criterion.
+    """Return whether a file has any active or unresolved reader evidence."""
     db: Session = SessionLocal()
     try:
-        return db.execute(
-            select(FileAttachmentReadLease.id)
-            .where(FileAttachmentReadLease.file_attachment_id == file_id)
-            .limit(1)
-        ).first() is not None
+        return _has_unresolved_reader_leases(db, file_id=file_id, now=now)
     finally:
         db.close()
 
 
 def has_active_user_read_leases(user_id: int, now: datetime | None = None) -> bool:
-    """Return whether any live or unresolved reader lease remains for a user's objects."""
-    del now  # Kept for call compatibility; expiry is not a cleanup criterion.
+    """Return whether a user has any active or unresolved reader evidence."""
     db: Session = SessionLocal()
     try:
-        return db.execute(
-            select(FileAttachmentReadLease.id)
-            .where(FileAttachmentReadLease.user_id == user_id)
-            .limit(1)
-        ).first() is not None
+        return _has_unresolved_reader_leases(db, user_id=user_id, now=now)
     finally:
         db.close()
