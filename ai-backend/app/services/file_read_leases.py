@@ -127,8 +127,8 @@ def acquire_file_read_lease(
     lease_seconds: int = 900,
     *,
     reader_user_id: int | None = None,
-) -> str:
-    """Acquire a bounded lease under User -> Workspace -> FileAttachment locks."""
+) -> ReaderLeaseHandle:
+    """Acquire a lease at the current per-file fencing epoch under lifecycle locks."""
     lease_id = str(uuid4())
     # Account deletion takes the User row lock before it cascades attachment
     # metadata. The owner lookup is only a hint; revalidate after locking.
@@ -204,7 +204,11 @@ def acquire_file_read_lease(
 
 
 def current_file_read_fence_generation(db: Session, file_id: int) -> int:
-    """Read/create the current file epoch while the attachment row is locked."""
+    """Read/create the current file epoch while the attachment row is locked.
+
+    Concurrent readers share an epoch. Only a durable delete-intent transition
+    advances it, fencing all heartbeats from the prior epoch.
+    """
     counter = (
         db.query(FileReadLeaseFenceCounter)
         .filter(FileReadLeaseFenceCounter.file_attachment_id == file_id)
