@@ -178,14 +178,3 @@ def cleanup_preview_artifact_objects(
         except StorageError as exc:
             errors.append(str(exc))
     return errors
-
-
-def delete_preview_artifact(
-    db: Session,
-    artifact: ProjectPreviewArtifact,
-) -> None:
-    errors = cleanup_preview_artifact_objects(artifact.project_id, artifact)
-    if errors:
-        raise PreviewArtifactError("تعذر تنظيف ملفات artifact المعاينة.")
-    db.delete(artifact)
-    db.commit()
