@@ -1781,3 +1781,128 @@ def test_release_transitions_lease_to_terminal_state_without_deleting_evidence(
             FileAttachmentReadLease.id == lease_id
         ).delete()
         cleanup_db.commit()
+
+
+def test_project_reader_lease_stops_after_project_attachment_is_privatized(
+    db_session, monkeypatch
+):
+    """Deleting a project must not let a former member renew a now-private file."""
+    from uuid import uuid4
+
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.file_attachment import FileAttachment
+    from app.models.file_attachment_read_lease import FileAttachmentReadLease
+    from app.models.project import WorkspaceProject
+    from app.models.project_member import ProjectMember, ProjectMemberRole
+    from app.models.user import User
+    from app.models.workspace import Workspace, WorkspaceMember, WorkspaceRole
+    from app.services.project_file_retention import privatize_project_attachments
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
+
+    owner_id = reader_id = workspace_id = project_id = file_id = None
+    lease_id = None
+    suffix = uuid4().hex
+    try:
+        with session_factory() as setup_db:
+            owner = User(
+                email=f"private-after-project-owner-{suffix}@example.test",
+                hashed_password="test-only-hash",
+            )
+            reader = User(
+                email=f"private-after-project-reader-{suffix}@example.test",
+                hashed_password="test-only-hash",
+            )
+            setup_db.add_all([owner, reader])
+            setup_db.flush()
+            workspace = Workspace(owner_id=owner.id, name=f"Privatize {suffix}")
+            setup_db.add(workspace)
+            setup_db.flush()
+            project = WorkspaceProject(
+                workspace_id=workspace.id,
+                owner_id=owner.id,
+                name=f"Privatize project {suffix}",
+                instructions="",
+            )
+            setup_db.add(project)
+            setup_db.flush()
+            setup_db.add_all([
+                WorkspaceMember(
+                    workspace_id=workspace.id,
+                    user_id=reader.id,
+                    role=WorkspaceRole.member,
+                ),
+                ProjectMember(
+                    project_id=project.id,
+                    user_id=reader.id,
+                    role=ProjectMemberRole.viewer,
+                ),
+            ])
+            attachment = FileAttachment(
+                user_id=owner.id,
+                workspace_id=workspace.id,
+                project_id=project.id,
+                original_filename="private-after-delete.txt",
+                stored_filename=f"private-after-delete-{suffix}.txt",
+                object_key=f"users/{owner.id}/private-after-delete-{suffix}.txt",
+                content_type="text/plain",
+                size_bytes=16,
+            )
+            setup_db.add(attachment)
+            setup_db.commit()
+            owner_id, reader_id = owner.id, reader.id
+            workspace_id, project_id, file_id = workspace.id, project.id, attachment.id
+
+        with session_factory() as lease_db:
+            lease_id = file_read_leases.acquire_file_read_lease(
+                file_id, lease_db, reader_user_id=reader_id
+            )
+            lease_db.commit()
+
+        assert file_read_leases.renew_file_read_lease(
+            lease_id, reader_user_id=reader_id
+        ) is True
+
+        with session_factory() as retention_db:
+            privatize_project_attachments(retention_db, project_id)
+            retention_db.commit()
+
+        with session_factory() as verify_db:
+            attachment = verify_db.get(FileAttachment, file_id)
+            assert attachment.workspace_id is None
+            assert attachment.project_id is None
+            assert attachment.user_id == owner_id
+
+        assert file_read_leases.renew_file_read_lease(
+            lease_id, reader_user_id=reader_id
+        ) is False
+
+    finally:
+        with session_factory() as cleanup_db:
+            if lease_id is not None:
+                cleanup_db.query(FileAttachmentReadLease).filter(
+                    FileAttachmentReadLease.id == lease_id
+                ).delete(synchronize_session=False)
+            if file_id is not None:
+                cleanup_db.query(FileAttachment).filter(
+                    FileAttachment.id == file_id
+                ).delete(synchronize_session=False)
+            if workspace_id is not None:
+                cleanup_db.query(Workspace).filter(
+                    Workspace.id == workspace_id
+                ).delete(synchronize_session=False)
+            if owner_id is not None:
+                cleanup_db.query(User).filter(User.id == owner_id).delete(
+                    synchronize_session=False
+                )
+            if reader_id is not None:
+                cleanup_db.query(User).filter(User.id == reader_id).delete(
+                    synchronize_session=False
+                )
+            cleanup_db.commit()
