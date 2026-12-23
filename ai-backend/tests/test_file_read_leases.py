@@ -1206,7 +1206,10 @@ def test_storage_cleanup_defers_until_active_reader_lease_is_released(
 
     from app import tasks
     from app.models.file_attachment import FileAttachment
-    from app.models.file_attachment_read_lease import FileAttachmentReadLease
+    from app.models.file_attachment_read_lease import (
+        FileAttachmentReadLease,
+        FileReadLeaseFenceCounter,
+    )
     from app.models.project import WorkspaceProject
     from app.models.user import User
     from app.models.workspace import Workspace
@@ -1259,6 +1262,12 @@ def test_storage_cleanup_defers_until_active_reader_lease_is_released(
         setup_db.add(attachment)
         setup_db.flush()
         setup_db.add(
+            FileReadLeaseFenceCounter(
+                file_attachment_id=attachment.id,
+                generation=1,
+            )
+        )
+        setup_db.add(
             FileAttachmentReadLease(
                 id=lease_id,
                 file_attachment_id=attachment.id,
@@ -1291,11 +1300,11 @@ def test_storage_cleanup_defers_until_active_reader_lease_is_released(
             )
         assert delete_calls == [], "storage deletion ran while a reader lease was active"
 
-        with session_factory() as release_db:
-            release_db.query(FileAttachmentReadLease).filter(
-                FileAttachmentReadLease.id == lease_id
-            ).delete(synchronize_session=False)
-            release_db.commit()
+        file_read_leases.release_file_read_lease(
+            lease_id,
+            fencing_token=1,
+            close_evidence="stream_body_close_confirmed",
+        )
 
         tasks._perform_storage_cleanup(
             "delete_file",
