@@ -1550,7 +1550,7 @@ def test_reader_instance_identity_refreshes_after_prefork(monkeypatch):
     assert file_read_leases._current_reader_instance_id() == child_instance
 
 
-def test_reader_lease_fencing_generation_increments_per_file(db_session):
+def test_reader_lease_fencing_epoch_is_shared_and_delete_advances_it(db_session):
     from uuid import uuid4
 
     from app.models.file_attachment import FileAttachment
