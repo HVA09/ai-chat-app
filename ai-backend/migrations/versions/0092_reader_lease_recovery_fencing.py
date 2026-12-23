@@ -48,6 +48,18 @@ def upgrade() -> None:
     )
     op.add_column(
         "file_attachment_read_leases",
+        sa.Column("termination_attestation_ref", sa.String(length=256), nullable=True),
+    )
+    op.add_column(
+        "file_attachment_read_leases",
+        sa.Column("termination_attested_by", sa.String(length=128), nullable=True),
+    )
+    op.add_column(
+        "file_attachment_read_leases",
+        sa.Column("termination_attested_at", sa.DateTime(timezone=True), nullable=True),
+    )
+    op.add_column(
+        "file_attachment_read_leases",
         sa.Column("fencing_token", sa.BigInteger(), nullable=False, server_default="0"),
     )
 
@@ -137,6 +149,9 @@ def downgrade() -> None:
     )
     for column in (
         "fencing_token",
+        "termination_attested_at",
+        "termination_attested_by",
+        "termination_attestation_ref",
         "reader_instance_id",
         "close_evidence",
         "closed_at",
