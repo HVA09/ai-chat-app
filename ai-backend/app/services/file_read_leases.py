@@ -445,7 +445,10 @@ def stream_file_with_lease(
         # Any close failure leaves a durable unresolved lease for fail-closed
         # cleanup; expiry alone is never evidence that the reader terminated.
         if not worker.is_alive() and not close_failed.is_set():
-            release_file_read_lease(lease_id)
+            release_file_read_lease(
+                lease_id,
+                close_evidence="stream_body_close_confirmed",
+            )
         elif close_failed.is_set():
             mark_file_read_lease_unresolved(
                 lease_id,
@@ -478,7 +481,10 @@ def leased_materialize_file(
         completed = True
     finally:
         if completed:
-            release_file_read_lease(lease_id)
+            release_file_read_lease(
+                lease_id,
+                close_evidence="materialization_context_closed",
+            )
         else:
             mark_file_read_lease_unresolved(
                 lease_id,
