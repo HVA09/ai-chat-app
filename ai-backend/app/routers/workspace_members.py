@@ -212,6 +212,9 @@ def revoke_workspace_invitation(
     db: Session = Depends(get_db),
 ):
     _require_manager(workspace_id, current_user, db)
+    lock_workspaces_for_update(db, [workspace_id])
+    db.expire_all()
+    _require_manager(workspace_id, current_user, db)
     invitation = db.query(WorkspaceInvitation).filter(
         WorkspaceInvitation.id == invitation_id,
         WorkspaceInvitation.workspace_id == workspace_id,
@@ -350,6 +353,22 @@ def accept_workspace_invitation(
         raise HTTPException(status_code=404, detail="الدعوة غير موجودة أو تم إلغاؤها")
     if invitation.expires_at <= now:
         raise HTTPException(status_code=410, detail="انتهت صلاحية الدعوة")
+    if invitation.invited_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="هذه الدعوة مرتبطة بحساب آخر")
+
+    # Accepting an admin invitation can grant project-reader rights; serialize
+    # it with every project-scoped attachment lease admission and heartbeat.
+    invitation_workspace_id = invitation.workspace_id
+    lock_workspaces_for_update(db, [invitation_workspace_id])
+    db.expire_all()
+    invitation = db.query(WorkspaceInvitation).filter(
+        WorkspaceInvitation.token_hash == _hash_token(payload.token),
+        WorkspaceInvitation.accepted_at.is_(None),
+        WorkspaceInvitation.revoked_at.is_(None),
+        WorkspaceInvitation.expires_at > now,
+    ).first()
+    if not invitation:
+        raise HTTPException(status_code=404, detail="الدعوة غير موجودة أو تم إلغاؤها")
     if invitation.invited_user_id != current_user.id:
         raise HTTPException(status_code=403, detail="هذه الدعوة مرتبطة بحساب آخر")
 
