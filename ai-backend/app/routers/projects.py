@@ -1154,8 +1154,18 @@ def delete_project(
         .with_for_update()
         .all()
     )
-    for artifact in preview_artifacts:
-        enqueue_preview_artifact_cleanup(db, project.id, artifact)
+    try:
+        for artifact in preview_artifacts:
+            enqueue_preview_artifact_cleanup(db, project.id, artifact)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "تعذر تسجيل تنظيف آمن لمعاينات المشروع؛ "
+                "لم يتم حذف المشروع. يلزم التحقق من مصدر التخزين."
+            ),
+        ) from exc
 
     db.query(Conversation).filter(Conversation.project_id == project.id).update(
         {"project_id": None}, synchronize_session=False
