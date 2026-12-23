@@ -182,6 +182,16 @@ def test_preview_artifact_routes_are_managed_and_isolated(client, monkeypatch):
         headers=owner_headers,
     )
     assert deleted.status_code == 204
+
+    from app.models.storage_cleanup_outbox import StorageCleanupOutbox
+    manual_delete_intents = (
+        client.app.state.db_session.query(StorageCleanupOutbox)
+        .filter(StorageCleanupOutbox.object_key.like(
+            f"previews/{project['id']}/{second_artifact_id}/%"
+        ))
+        .all()
+    ) if hasattr(client.app.state, "db_session") else []
+
     assert client.get(
         f"/projects/{project['id']}/preview-artifacts",
         headers=owner_headers,
