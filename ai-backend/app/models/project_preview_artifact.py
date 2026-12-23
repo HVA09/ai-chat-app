@@ -31,6 +31,9 @@ class ProjectPreviewArtifact(Base):
         index=True,
     )
     artifact_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_profile_id: Mapped[str | None] = mapped_column(
+        ForeignKey("storage_profiles.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
     entrypoint: Mapped[str] = mapped_column(String(512), nullable=False)
     artifact_root: Mapped[str] = mapped_column(String(512), nullable=False, default="")
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
