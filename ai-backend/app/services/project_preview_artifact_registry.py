@@ -2,17 +2,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from app.config import settings
 from app.models.project_preview_artifact import ProjectPreviewArtifact
-from app.services.project_preview_artifacts import PreviewArtifactError
-from app.services.project_preview_artifacts import _object_key, PublishedPreview
-from app.services.storage import StorageError, delete_file
+from app.services.project_preview_artifacts import PreviewArtifactError, PublishedPreview
 from app.services.storage_profiles import get_or_create_active_storage_profile
-from app.services.storage_profiles import active_storage_profile_identity
 
 
 ACTIVE = "active"
@@ -152,29 +147,3 @@ def delete_preview_artifact(
     db.delete(artifact)
     db.commit()
     dispatch_storage_cleanup()
-
-
-def cleanup_preview_artifact_objects(
-    project_id: int,
-    artifact: ProjectPreviewArtifact,
-) -> list[str]:
-    errors: list[str] = []
-    if not artifact.storage_profile_id:
-        return ["Preview artifact storage provenance is missing"]
-    active_profile_id, _identity = active_storage_profile_identity()
-    if active_profile_id != artifact.storage_profile_id:
-        return ["Active storage backend does not match preview artifact provenance"]
-
-    for path in artifact.files_manifest or []:
-        try:
-            delete_file(
-                _object_key(project_id, artifact.artifact_id, path),
-                Path(settings.UPLOAD_DIR) / _object_key(
-                    project_id,
-                    artifact.artifact_id,
-                    path,
-                ),
-            )
-        except StorageError as exc:
-            errors.append(str(exc))
-    return errors
