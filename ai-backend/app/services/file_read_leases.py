@@ -350,6 +350,7 @@ def stream_file_with_lease(
         if not worker.is_alive() and not close_failed.is_set():
             release_file_read_lease(lease_id)
 
+
 @contextmanager
 def leased_materialize_file(
     attachment: FileAttachment,
