@@ -81,12 +81,8 @@ def upgrade() -> None:
         nullable=False,
         server_default=sa.func.now(),
     )
-    op.alter_column(
-        "file_attachment_read_leases",
-        "status",
-        existing_type=sa.String(length=16),
-        server_default="active",
-    )
+    # Keep the database default unresolved so an old application version
+    # that omits the new status column cannot create a cleanup-eligible lease.
     op.create_check_constraint(
         "ck_file_attachment_read_leases_status",
         "file_attachment_read_leases",
