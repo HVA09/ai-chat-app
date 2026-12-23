@@ -218,6 +218,22 @@ def _get_accessible_file(
     if file.deletion_status == "deletion_pending" and not include_deletion_pending:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود")
 
+    if file.project_id is not None:
+        if file.workspace_id is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود")
+        project = (
+            db.query(WorkspaceProject)
+            .filter(
+                WorkspaceProject.id == file.project_id,
+                WorkspaceProject.workspace_id == file.workspace_id,
+            )
+            .populate_existing()
+            .first()
+        )
+        if project is None or not can_read_project(project, current_user, db):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود")
+        return file
+
     if file.workspace_id is None:
         if file.user_id != current_user.id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود")
@@ -869,7 +885,9 @@ def download_file(
     # The lease is acquired under the attachment row lock. Deletion marks the
     # row pending under the same lock, so exactly one operation wins this race.
     try:
-        read_lease_id = acquire_file_read_lease(file_id, db)
+        read_lease_id = acquire_file_read_lease(
+            file_id, db, reader_user_id=current_user.id
+        )
     except FileUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود") from exc
 
@@ -880,7 +898,9 @@ def download_file(
         release_file_read_lease(read_lease_id)
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود") from exc
 
-    leased_body = stream_file_with_lease(body, read_lease_id)
+    leased_body = stream_file_with_lease(
+        body, read_lease_id, reader_user_id=current_user.id
+    )
 
     return LeaseAwareStreamingResponse(
         leased_body,
@@ -1028,7 +1048,9 @@ async def index_image_for_rag(
     # connection before remote object storage and the vision provider.
     commit_and_release_connection(db)
     try:
-        reply, indexed_chunks = await index_image_file(attachment, db, model)
+        reply, indexed_chunks = await index_image_file(
+            attachment, db, model, reader_user_id=current_user.id
+        )
     except (FileNotFoundError, ValueError) as exc:
         db.rollback()
         raise HTTPException(
