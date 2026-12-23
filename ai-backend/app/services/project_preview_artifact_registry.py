@@ -11,6 +11,7 @@ from app.models.project_preview_artifact import ProjectPreviewArtifact
 from app.services.project_preview_artifacts import PreviewArtifactError
 from app.services.project_preview_artifacts import _object_key, PublishedPreview
 from app.services.storage import StorageError, delete_file
+from app.services.storage_profiles import get_or_create_active_storage_profile
 
 
 ACTIVE = "active"
@@ -26,6 +27,7 @@ def register_preview_artifact(
     file_paths: list[str],
 ) -> None:
     now = datetime.now(timezone.utc)
+    storage_profile = get_or_create_active_storage_profile(db)
     existing = (
         db.query(ProjectPreviewArtifact)
         .filter(
@@ -56,6 +58,7 @@ def register_preview_artifact(
         existing = ProjectPreviewArtifact(
             project_id=project_id,
             artifact_id=published.artifact_id,
+            storage_profile_id=storage_profile.id,
             entrypoint=published.entrypoint,
             artifact_root=artifact_root,
             size_bytes=size_bytes,
@@ -66,6 +69,7 @@ def register_preview_artifact(
         )
         db.add(existing)
     else:
+        existing.storage_profile_id = storage_profile.id
         existing.entrypoint = published.entrypoint
         existing.artifact_root = artifact_root
         existing.size_bytes = size_bytes
