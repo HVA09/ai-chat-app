@@ -157,7 +157,7 @@ def test_index_image_for_rag_materializes_remote_object(monkeypatch, tmp_path):
     monkeypatch.setattr(
         image_rag,
         "leased_materialize_file",
-        lambda attachment, db, fallback_path: fake_materialize(
+        lambda attachment, db, fallback_path, **_kwargs: fake_materialize(
             attachment.object_key, fallback_path
         ),
     )
