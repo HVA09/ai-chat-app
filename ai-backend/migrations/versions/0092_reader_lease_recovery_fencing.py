@@ -107,6 +107,11 @@ def upgrade() -> None:
         "file_attachment_read_leases",
         ["user_id", "status"],
     )
+    op.create_index(
+        "ix_file_attachment_read_leases_reader_instance_status",
+        "file_attachment_read_leases",
+        ["reader_instance_id", "status"],
+    )
 
     # This table deliberately has no FK: its monotonically increasing
     # generation must outlive deletion of the FileAttachment row.
@@ -129,6 +134,10 @@ def downgrade() -> None:
         )
 
     op.drop_table("file_read_lease_fence_counters")
+    op.drop_index(
+        "ix_file_attachment_read_leases_reader_instance_status",
+        table_name="file_attachment_read_leases",
+    )
     op.drop_index(
         "ix_file_attachment_read_leases_user_status",
         table_name="file_attachment_read_leases",
