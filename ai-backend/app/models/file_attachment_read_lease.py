@@ -1,7 +1,7 @@
-"""Short-lived leases protecting file readers from physical cleanup."""
+"""Durable reader leases and monotonic per-file fencing counters."""
 from datetime import datetime
 
-from sqlalchemy import DateTime, Index, Integer, String
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
 
@@ -13,6 +13,13 @@ class FileAttachmentReadLease(Base):
     __table_args__ = (
         Index("ix_file_attachment_read_leases_file_expiry", "file_attachment_id", "expires_at"),
         Index("ix_file_attachment_read_leases_user_expiry", "user_id", "expires_at"),
+        Index("ix_file_attachment_read_leases_file_status", "file_attachment_id", "status"),
+        Index("ix_file_attachment_read_leases_user_status", "user_id", "status"),
+        CheckConstraint(
+            "status IN ('active', 'unresolved', 'released')",
+            name="ck_file_attachment_read_leases_status",
+        ),
+        CheckConstraint("fencing_token >= 0", name="ck_file_attachment_read_leases_fencing_token"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -23,3 +30,28 @@ class FileAttachmentReadLease(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="active", server_default="active"
+    )
+    heartbeat_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    unresolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    unresolved_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    close_evidence: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reader_instance_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    fencing_token: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+
+
+class FileReadLeaseFenceCounter(Base):
+    __tablename__ = "file_read_lease_fence_counters"
+    __table_args__ = (
+        CheckConstraint("generation > 0", name="ck_file_read_lease_fence_generation"),
+    )
+
+    # No FK by design: a counter must survive attachment metadata deletion.
+    file_attachment_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    generation: Mapped[int] = mapped_column(BigInteger, nullable=False)
