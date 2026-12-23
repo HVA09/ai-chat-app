@@ -16,6 +16,7 @@ from app.schemas.workspace_rbac import (
     WorkspaceRBACRoleOut,
     WorkspaceRBACRoleUpdate,
 )
+from app.services.project_file_retention import lock_workspaces_for_update
 from app.services.workspace_rbac import (
     RBAC_PERMISSIONS,
     can_delegate_permissions,
@@ -191,6 +192,10 @@ def update_rbac_role(
     db: Session = Depends(get_db),
 ):
     membership = _require(workspace_id, current_user, db, "rbac.manage")
+    # Serialize permission changes with project-scoped attachment lease checks.
+    lock_workspaces_for_update(db, [workspace_id])
+    db.expire_all()
+    membership = _require(workspace_id, current_user, db, "rbac.manage")
     role = (
         db.query(WorkspaceRBACRole)
         .filter(
@@ -255,6 +260,9 @@ def delete_rbac_role(
     db: Session = Depends(get_db),
 ):
     _require(workspace_id, current_user, db, "rbac.manage")
+    lock_workspaces_for_update(db, [workspace_id])
+    db.expire_all()
+    _require(workspace_id, current_user, db, "rbac.manage")
     role = (
         db.query(WorkspaceRBACRole)
         .filter(
@@ -297,6 +305,10 @@ def assign_rbac_role(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    membership = _require(workspace_id, current_user, db, "rbac.manage")
+    # Membership RBAC grants can change effective project-reader permissions.
+    lock_workspaces_for_update(db, [workspace_id])
+    db.expire_all()
     membership = _require(workspace_id, current_user, db, "rbac.manage")
 
     target = (
