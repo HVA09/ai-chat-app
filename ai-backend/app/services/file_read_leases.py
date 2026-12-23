@@ -252,6 +252,8 @@ def renew_file_read_lease(
             db.query(FileAttachment)
             .filter(
                 FileAttachment.id == file_id,
+                FileAttachment.project_id == project_id,
+                FileAttachment.workspace_id == workspace_id,
                 FileAttachment.deletion_status == "available",
             )
             .populate_existing()
