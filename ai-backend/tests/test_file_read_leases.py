@@ -631,6 +631,7 @@ def test_project_reader_lease_renewal_fails_after_project_access_revocation(
     owner_id = reader_id = None
     workspace_id = project_id = file_id = None
     lease_id = None
+    invalid_file_id = None
     suffix = uuid4().hex
     try:
         with session_factory() as setup_db:
