@@ -36,7 +36,7 @@ class FileAttachmentReadLease(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     status: Mapped[str] = mapped_column(
-        String(16), nullable=False, default="active", server_default="active"
+        String(16), nullable=False, default="active", server_default="unresolved"
     )
     heartbeat_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
