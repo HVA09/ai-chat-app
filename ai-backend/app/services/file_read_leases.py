@@ -275,12 +275,12 @@ def renew_file_read_lease(
     fencing_token: int | None = None,
 ) -> bool:
     """Renew only the active lease generation after current authorization checks."""
-    db: Session = SessionLocal()
-    instant = datetime.now(timezone.utc)
-    expiry = instant + timedelta(seconds=max(30, min(lease_seconds, 3600)))
     token = _lease_fencing_token(lease_id, fencing_token)
     if token is None:
         return False
+    db: Session = SessionLocal()
+    instant = datetime.now(timezone.utc)
+    expiry = instant + timedelta(seconds=max(30, min(lease_seconds, 3600)))
     lease_conditions = [
         FileAttachmentReadLease.id == str(lease_id),
         FileAttachmentReadLease.status == "active",
