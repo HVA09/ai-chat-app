@@ -147,11 +147,12 @@ def renew_file_read_lease(
             # Legacy/system readers may renew non-project leases only. A
             # project-scoped lease always requires a caller identity and ACL
             # revalidation; do not let an identity-free heartbeat bypass it.
-            project_scoped_attachment = (
+            available_nonproject_attachment = (
                 select(1)
                 .where(
                     FileAttachment.id == FileAttachmentReadLease.file_attachment_id,
-                    FileAttachment.project_id.is_not(None),
+                    FileAttachment.project_id.is_(None),
+                    FileAttachment.deletion_status == "available",
                 )
                 .exists()
             )
@@ -160,7 +161,7 @@ def renew_file_read_lease(
                 .where(
                     FileAttachmentReadLease.id == lease_id,
                     FileAttachmentReadLease.expires_at > instant,
-                    ~project_scoped_attachment,
+                    available_nonproject_attachment,
                 )
                 .values(expires_at=expiry)
             )
