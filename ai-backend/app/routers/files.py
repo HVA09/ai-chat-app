@@ -975,12 +975,28 @@ def reindex_file_for_rag(
             detail="تعذر إنشاء embeddings للملف؛ احتفظنا بالفهرس السابق دون تغيير.",
         ) from exc
 
-    # Discard pre-provider identity-map snapshots. ACL rows and RBAC
-    # relationships may have changed while the external embeddings call ran.
-    db.expire_all()
+    # Read the lock target without locking the attachment first. Project and
+    # workspace membership mutations serialize on Workspace, so acquire that
+    # lock before FileAttachment to keep one global lock order.
+    workspace_id = (
+        db.query(FileAttachment.workspace_id)
+        .filter(FileAttachment.id == file_id)
+        .scalar()
+    )
+    if workspace_id is None and db.query(FileAttachment.id).filter(
+        FileAttachment.id == file_id
+    ).first() is None:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="الملف غير موجود",
+        )
+    if workspace_id is not None:
+        lock_workspaces_for_update(db, [workspace_id])
 
-    # Lock and refresh the row after provider I/O. Recheck both access and
-    # source text so a revoked editor or changed file cannot commit stale chunks.
+    # Discard pre-provider and pre-lock identity-map snapshots. Re-read and
+    # lock the attachment only after Workspace, then recheck ACL and source.
+    db.expire_all()
     latest = (
         db.query(FileAttachment)
         .populate_existing()
@@ -988,11 +1004,11 @@ def reindex_file_for_rag(
         .filter(FileAttachment.id == file_id)
         .first()
     )
-    if latest is None:
+    if latest is None or latest.workspace_id != workspace_id:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="الملف غير موجود",
+            detail="الملف غير موجود أو تغير نطاقه أثناء إعادة الفهرسة",
         )
 
     try:
