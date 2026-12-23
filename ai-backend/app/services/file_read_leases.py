@@ -439,8 +439,28 @@ def renew_file_read_lease(
 
         file_id, project_id, workspace_id = scope
         if project_id is None:
-            # Workspace-only and private attachments retain their established
-            # policy, but cannot renew a released, expired, or fenced lease.
+            # Project deletion/account retention can detach an attachment into
+            # private uploader-only scope while an old project reader is still
+            # streaming. Do not let that scope transition silently downgrade
+            # the lease into an identity-free renewal path.
+            if workspace_id is None:
+                attachment = (
+                    db.query(FileAttachment)
+                    .filter(
+                        FileAttachment.id == file_id,
+                        FileAttachment.project_id.is_(None),
+                        FileAttachment.workspace_id.is_(None),
+                        FileAttachment.deletion_status == "available",
+                    )
+                    .populate_existing()
+                    .first()
+                )
+                if attachment is None or attachment.user_id != reader_user_id:
+                    db.rollback()
+                    return False
+
+            # Workspace-only attachments retain their separate established
+            # policy; private attachments are strictly uploader-only.
             result = db.execute(
                 update(FileAttachmentReadLease)
                 .where(*lease_conditions)
