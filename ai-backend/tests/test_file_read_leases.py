@@ -1320,3 +1320,172 @@ def test_storage_cleanup_defers_until_active_reader_lease_is_released(
                     synchronize_session=False
                 )
             cleanup_db.commit()
+
+
+def test_stream_retains_lease_when_body_close_fails(monkeypatch):
+    class CloseFailBody:
+        def __iter__(self):
+            return iter([b"chunk"])
+
+        def close(self):
+            raise OSError("source close failed")
+
+    releases = []
+    monkeypatch.setattr(
+        file_read_leases,
+        "release_file_read_lease",
+        lambda lease_id: releases.append(lease_id),
+    )
+
+    stream = file_read_leases.stream_file_with_lease(
+        CloseFailBody(), "lease-close-failure", heartbeat_interval=60
+    )
+
+    assert list(stream) == [b"chunk"]
+    assert releases == []
+
+
+def test_materialize_context_failure_retains_reader_lease(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from app.services import storage
+
+    releases = []
+    monkeypatch.setattr(
+        file_read_leases, "acquire_file_read_lease", lambda *_args, **_kwargs: "lease-materialize-failure"
+    )
+    monkeypatch.setattr(
+        file_read_leases, "commit_and_release_connection", lambda _db: None
+    )
+    monkeypatch.setattr(
+        file_read_leases,
+        "release_file_read_lease",
+        lambda lease_id: releases.append(lease_id),
+    )
+
+    @contextmanager
+    def failed_materialization(_object_key, _fallback_path):
+        yield tmp_path / "materialized.bin"
+        raise OSError("source close failed")
+
+    monkeypatch.setattr(storage, "materialize_file", failed_materialization)
+
+    attachment = SimpleNamespace(id=123, object_key="users/1/file.bin")
+    with pytest.raises(OSError, match="source close failed"):
+        with file_read_leases.leased_materialize_file(
+            attachment, object(), Path("fallback.bin")
+        ):
+            pass
+
+    assert releases == []
+
+
+def test_expired_reader_lease_is_preserved_and_blocks_destructive_cleanup(
+    db_session, monkeypatch, tmp_path
+):
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from sqlalchemy.orm import sessionmaker
+
+    from app import tasks
+    from app.models.file_attachment import FileAttachment
+    from app.models.file_attachment_read_lease import FileAttachmentReadLease
+    from app.models.user import User
+    from app.services import storage
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
+
+    suffix = uuid4().hex
+    with session_factory() as setup_db:
+        owner = User(
+            email=f"expired-reader-{suffix}@example.test",
+            hashed_password="test-only-hash",
+        )
+        setup_db.add(owner)
+        setup_db.flush()
+        attachment = FileAttachment(
+            user_id=owner.id,
+            original_filename="expired-reader.txt",
+            stored_filename=f"expired-reader-{suffix}.txt",
+            object_key=f"users/{owner.id}/expired-reader-{suffix}.txt",
+            content_type="text/plain",
+            size_bytes=12,
+            deletion_status="deletion_pending",
+        )
+        setup_db.add(attachment)
+        setup_db.flush()
+        expired_lease = FileAttachmentReadLease(
+            id=f"expired-{suffix}",
+            file_attachment_id=attachment.id,
+            user_id=owner.id,
+            expires_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+        )
+        setup_db.add(expired_lease)
+        setup_db.commit()
+        owner_id, file_id = owner.id, attachment.id
+        object_key = attachment.object_key
+
+    assert file_read_leases.has_active_file_read_leases(file_id) is True
+    assert file_read_leases.has_active_user_read_leases(owner_id) is True
+
+    with session_factory() as verify_db:
+        assert verify_db.get(FileAttachmentReadLease, f"expired-{suffix}") is not None
+
+    deleted = []
+    monkeypatch.setattr(storage, "delete_file", lambda *args: deleted.append(("file", args)))
+    monkeypatch.setattr(
+        storage, "delete_user_objects", lambda *args: deleted.append(("user", args))
+    )
+
+    with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
+        tasks._perform_storage_cleanup(
+            "delete_file",
+            owner_id,
+            object_key,
+            str(tmp_path / "expired-reader.txt"),
+            file_attachment_id=file_id,
+        )
+    with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
+        tasks._perform_storage_cleanup("delete_user_prefix", owner_id, None, None)
+
+    assert deleted == []
+
+
+def test_materialize_file_unlinks_temp_when_source_close_fails(monkeypatch, tmp_path):
+    import io
+    from pathlib import Path
+
+    from app.services import storage
+
+    class CloseFailSource(io.BytesIO):
+        def close(self):
+            super().close()
+            raise OSError("source close failed")
+
+    source = CloseFailSource(b"payload")
+    temp_paths = []
+    real_named_temporary_file = storage.NamedTemporaryFile
+
+    def capture_temp_file(*args, **kwargs):
+        temporary = real_named_temporary_file(*args, **kwargs)
+        temp_paths.append(Path(temporary.name))
+        return temporary
+
+    monkeypatch.setattr(storage, "_s3_enabled", lambda: True)
+    monkeypatch.setattr(storage, "open_file", lambda *_args: source)
+    monkeypatch.setattr(storage, "NamedTemporaryFile", capture_temp_file)
+
+    with pytest.raises(OSError, match="source close failed"):
+        with storage.materialize_file("object-key", tmp_path / "fallback.bin"):
+            pass
+
+    assert len(temp_paths) == 1
+    assert not temp_paths[0].exists()
