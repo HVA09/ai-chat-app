@@ -44,6 +44,12 @@ class ReaderLeaseHandle(str):
 
 
 _READER_INSTANCE_ID = uuid4().hex
+_VALID_CLOSE_EVIDENCE = {
+    "reader_context_closed",
+    "stream_body_close_confirmed",
+    "materialization_context_closed",
+    "storage_open_failed_before_stream",
+}
 
 
 def _lease_fencing_token(lease_id: str, fencing_token: int | None) -> int | None:
@@ -204,6 +210,8 @@ def release_file_read_lease(
     token = _lease_fencing_token(lease_id, fencing_token)
     if token is None:
         raise ValueError("Reader lease release requires its fencing token")
+    if close_evidence not in _VALID_CLOSE_EVIDENCE:
+        raise ValueError("Unsupported reader lease close evidence")
     db: Session = SessionLocal()
     try:
         conditions = [
@@ -457,10 +465,14 @@ def stream_file_with_lease(
                 lease_id,
                 close_evidence="stream_body_close_confirmed",
             )
-        elif close_failed.is_set():
+        elif worker.is_alive() or close_failed.is_set():
             mark_file_read_lease_unresolved(
                 lease_id,
-                reason="stream_body_close_failed",
+                reason=(
+                    "stream_body_close_failed"
+                    if close_failed.is_set()
+                    else "heartbeat_worker_did_not_stop"
+                ),
             )
 
 
