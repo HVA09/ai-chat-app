@@ -143,6 +143,30 @@ def renew_file_read_lease(
         if db.get_bind().dialect.name == "postgresql":
             db.execute(text("SET LOCAL statement_timeout = '10s'"))
 
+        if reader_user_id is None:
+            # Legacy/system readers may renew non-project leases only. A
+            # project-scoped lease always requires a caller identity and ACL
+            # revalidation; do not let an identity-free heartbeat bypass it.
+            project_scoped_attachment = (
+                select(1)
+                .where(
+                    FileAttachment.id == FileAttachmentReadLease.file_attachment_id,
+                    FileAttachment.project_id.is_not(None),
+                )
+                .exists()
+            )
+            result = db.execute(
+                update(FileAttachmentReadLease)
+                .where(
+                    FileAttachmentReadLease.id == lease_id,
+                    FileAttachmentReadLease.expires_at > instant,
+                    ~project_scoped_attachment,
+                )
+                .values(expires_at=expiry)
+            )
+            db.commit()
+            return result.rowcount == 1
+
         scope = (
             db.query(FileAttachmentReadLease.file_attachment_id,
                      FileAttachment.project_id,
