@@ -70,16 +70,26 @@ def acquire_file_read_lease(
     )
     if owner_id is None:
         raise FileUnavailableError("File is unavailable for reading")
-    owner_exists = (
-        db.query(User.id)
-        .filter(User.id == owner_id)
+    # Lock uploader and reader identities in ascending order before any
+    # workspace lock. This serializes admission with either account deletion
+    # and preserves the shared User -> Workspace -> FileAttachment order.
+    lock_user_ids = {owner_id}
+    if reader_user_id is not None:
+        lock_user_ids.add(reader_user_id)
+    locked_user_ids = {
+        user_id
+        for (user_id,) in db.query(User.id)
+        .filter(User.id.in_(sorted(lock_user_ids)))
+        .order_by(User.id.asc())
         .with_for_update()
-        .first()
-    )
-    if owner_exists is None:
+        .all()
+    }
+    if owner_id not in locked_user_ids or (
+        reader_user_id is not None and reader_user_id not in locked_user_ids
+    ):
         raise FileUnavailableError("File is unavailable for reading")
 
-    # Discover the workspace only after the owner lock, then serialize the
+    # Discover the workspace only after the user locks, then serialize the
     # authorization decision with project/workspace membership mutations.
     scope = (
         db.query(FileAttachment.workspace_id, FileAttachment.project_id)
