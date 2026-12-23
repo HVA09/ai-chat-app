@@ -33,6 +33,8 @@ async def index_image_file(
     file: FileAttachment,
     db: Session,
     model: str,
+    *,
+    reader_user_id: int | None = None,
 ) -> tuple[AIReply, int]:
     """ولّد وصفًا عامًا للصورة ثم فهرسه في pgvector.
 
@@ -41,7 +43,9 @@ async def index_image_file(
     """
     fallback_path = _image_path(file)
     try:
-        with leased_materialize_file(file, db, fallback_path) as path:
+        with leased_materialize_file(
+            file, db, fallback_path, reader_user_id=reader_user_id
+        ) as path:
             raw = path.read_bytes()
     except (FileNotFoundError, FileUnavailableError) as exc:
         raise FileNotFoundError("ملف الصورة غير موجود أو غير متاح في التخزين") from exc
