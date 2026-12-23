@@ -1046,3 +1046,123 @@ def test_project_reader_heartbeat_serializes_with_concurrent_grant_revocation(
                     synchronize_session=False
                 )
             cleanup_db.commit()
+
+
+def test_storage_cleanup_cannot_race_a_new_project_reader_lease(
+    db_session, monkeypatch, tmp_path
+):
+    """Once deletion is pending, cleanup may pass its lease check without new readers entering."""
+    from pathlib import Path
+    from uuid import uuid4
+
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.file_attachment import FileAttachment
+    from app.models.project import WorkspaceProject
+    from app.models.user import User
+    from app.models.workspace import Workspace
+    from app.services import file_read_leases
+    from app import tasks
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
+    suffix = uuid4().hex
+    owner_id = workspace_id = file_id = None
+    object_key = f"users/cleanup-race-{suffix}.txt"
+    fallback_path = tmp_path / f"cleanup-race-{suffix}.txt"
+    cleanup_entered = Event()
+    allow_cleanup = Event()
+    cleanup_errors = []
+
+    with session_factory() as setup_db:
+        owner = User(
+            email=f"cleanup-reader-owner-{suffix}@example.test",
+            hashed_password="test-only-hash",
+        )
+        setup_db.add(owner)
+        setup_db.flush()
+        workspace = Workspace(owner_id=owner.id, name=f"Cleanup race {suffix}")
+        setup_db.add(workspace)
+        setup_db.flush()
+        project = WorkspaceProject(
+            workspace_id=workspace.id,
+            owner_id=owner.id,
+            name=f"Cleanup project {suffix}",
+            instructions="",
+        )
+        setup_db.add(project)
+        setup_db.flush()
+        attachment = FileAttachment(
+            user_id=owner.id,
+            workspace_id=workspace.id,
+            project_id=project.id,
+            original_filename="cleanup-race.txt",
+            stored_filename=f"cleanup-race-{suffix}.txt",
+            object_key=object_key,
+            content_type="text/plain",
+            size_bytes=12,
+            deletion_status="deletion_pending",
+        )
+        setup_db.add(attachment)
+        setup_db.commit()
+        owner_id, workspace_id, file_id = owner.id, workspace.id, attachment.id
+
+    def pause_physical_delete(_object_key, _fallback_path):
+        cleanup_entered.set()
+        if not allow_cleanup.wait(10):
+            raise TimeoutError("test did not resume physical cleanup")
+
+    monkeypatch.setattr("app.services.storage.delete_file", pause_physical_delete)
+    monkeypatch.setattr(
+        tasks, "_storage_cleanup_fallback_path", lambda path: Path(path)
+    )
+
+    def run_cleanup():
+        try:
+            tasks._perform_storage_cleanup(
+                "delete_file",
+                owner_id,
+                object_key,
+                str(fallback_path),
+                file_attachment_id=file_id,
+            )
+        except BaseException as exc:
+            cleanup_errors.append(exc)
+
+    cleanup_thread = Thread(target=run_cleanup, daemon=True)
+    try:
+        cleanup_thread.start()
+        assert cleanup_entered.wait(10), "cleanup did not pass the active-lease check"
+
+        with session_factory() as reader_db:
+            with pytest.raises(file_read_leases.FileUnavailableError):
+                file_read_leases.acquire_file_read_lease(
+                    file_id, reader_db, reader_user_id=owner_id
+                )
+            reader_db.rollback()
+
+        allow_cleanup.set()
+        cleanup_thread.join(timeout=10)
+        assert not cleanup_thread.is_alive()
+        assert cleanup_errors == []
+    finally:
+        allow_cleanup.set()
+        cleanup_thread.join(timeout=10)
+        with session_factory() as cleanup_db:
+            if file_id is not None:
+                cleanup_db.query(FileAttachment).filter(
+                    FileAttachment.id == file_id
+                ).delete(synchronize_session=False)
+            if workspace_id is not None:
+                cleanup_db.query(Workspace).filter(
+                    Workspace.id == workspace_id
+                ).delete(synchronize_session=False)
+            if owner_id is not None:
+                cleanup_db.query(User).filter(User.id == owner_id).delete(
+                    synchronize_session=False
+                )
+            cleanup_db.commit()
