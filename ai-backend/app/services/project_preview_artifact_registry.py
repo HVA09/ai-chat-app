@@ -20,6 +20,20 @@ SUPERSEDED = "superseded"
 EXPIRED = "expired"
 
 
+def _enqueue_preview_cleanup(db: Session, artifacts: list[ProjectPreviewArtifact]) -> int:
+    """Record cleanup for artifacts with known storage provenance in the caller transaction."""
+    from app.services.storage_cleanup_outbox import enqueue_preview_artifact_cleanup
+
+    queued = 0
+    for artifact in artifacts:
+        # Legacy rows remain available for explicit reconciliation; never guess
+        # which storage backend owns their object keys.
+        if not artifact.storage_profile_id:
+            continue
+        queued += enqueue_preview_artifact_cleanup(db, artifact.project_id, artifact)
+    return queued
+
+
 def register_preview_artifact(
     db: Session,
     project_id: int,
@@ -45,6 +59,7 @@ def register_preview_artifact(
             ProjectPreviewArtifact.status == ACTIVE,
             ProjectPreviewArtifact.artifact_id != published.artifact_id,
         )
+        .with_for_update()
         .all()
     )
     for artifact in superseded:
@@ -82,10 +97,12 @@ def register_preview_artifact(
             tz=timezone.utc,
         )
 
+    queued = _enqueue_preview_cleanup(db, superseded)
     db.commit()
+    if queued:
+        from app.services.storage_cleanup_outbox import dispatch_storage_cleanup
 
-    for artifact in superseded:
-        cleanup_preview_artifact_objects(artifact.project_id, artifact)
+        dispatch_storage_cleanup()
 
 
 def expire_preview_artifacts(
@@ -93,7 +110,7 @@ def expire_preview_artifacts(
     project_id: int,
     now: datetime | None = None,
 ) -> None:
-    """Mark expired active artifacts and remove their stored objects opportunistically."""
+    """Mark expired artifacts and atomically enqueue their object cleanup."""
     now = now or datetime.now(timezone.utc)
     expired = (
         db.query(ProjectPreviewArtifact)
@@ -102,6 +119,7 @@ def expire_preview_artifacts(
             ProjectPreviewArtifact.status == ACTIVE,
             ProjectPreviewArtifact.expires_at <= now,
         )
+        .with_for_update()
         .all()
     )
     if not expired:
@@ -109,11 +127,31 @@ def expire_preview_artifacts(
 
     for artifact in expired:
         artifact.status = EXPIRED
+    queued = _enqueue_preview_cleanup(db, expired)
     db.commit()
+    if queued:
+        from app.services.storage_cleanup_outbox import dispatch_storage_cleanup
 
-    # Storage cleanup is best-effort after the DB state has become authoritative.
-    for artifact in expired:
-        cleanup_preview_artifact_objects(artifact.project_id, artifact)
+        dispatch_storage_cleanup()
+
+
+def delete_preview_artifact(
+    db: Session,
+    artifact: ProjectPreviewArtifact,
+) -> None:
+    if not artifact.storage_profile_id:
+        raise PreviewArtifactError(
+            "Preview artifact storage provenance is missing; reconcile before deletion"
+        )
+    from app.services.storage_cleanup_outbox import (
+        dispatch_storage_cleanup,
+        enqueue_preview_artifact_cleanup,
+    )
+
+    enqueue_preview_artifact_cleanup(db, artifact.project_id, artifact)
+    db.delete(artifact)
+    db.commit()
+    dispatch_storage_cleanup()
 
 
 def cleanup_preview_artifact_objects(
