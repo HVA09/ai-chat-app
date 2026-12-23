@@ -1582,6 +1582,15 @@ def test_reader_lease_fencing_generation_increments_per_file(db_session):
     assert first.fencing_token == 1
     assert second.fencing_token == 2
 
+    from app.models.file_attachment_read_lease import FileAttachmentReadLease
+
+    first_row = db_session.get(FileAttachmentReadLease, str(first))
+    assert first_row is not None
+    assert first_row.status == "active"
+    assert first_row.fencing_token == first.fencing_token
+    assert first_row.reader_instance_id
+    assert first_row.heartbeat_at is not None
+
     file_read_leases.release_file_read_lease(first)
     file_read_leases.release_file_read_lease(second)
 
