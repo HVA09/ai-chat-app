@@ -1616,7 +1616,10 @@ def test_stale_fencing_token_cannot_renew_or_release(db_session, monkeypatch):
     from datetime import datetime, timedelta, timezone
     from sqlalchemy.orm import sessionmaker
 
-    from app.models.file_attachment_read_lease import FileAttachmentReadLease
+    from app.models.file_attachment_read_lease import (
+        FileAttachmentReadLease,
+        FileReadLeaseFenceCounter,
+    )
 
     bind = db_session.get_bind()
     engine = bind.engine if hasattr(bind, "engine") else bind
@@ -1626,6 +1629,12 @@ def test_stale_fencing_token_cannot_renew_or_release(db_session, monkeypatch):
     monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
     lease_id = "fenced-reader-lease"
     with session_factory() as setup_db:
+        setup_db.add(
+            FileReadLeaseFenceCounter(
+                file_attachment_id=987654321,
+                generation=12,
+            )
+        )
         setup_db.add(
             FileAttachmentReadLease(
                 id=lease_id,
