@@ -44,7 +44,7 @@ def test_stream_lease_heartbeat_runs_while_storage_read_is_blocked(monkeypatch):
     monkeypatch.setattr(
         file_read_leases,
         "release_file_read_lease",
-        lambda lease_id: releases.append(lease_id),
+        lambda lease_id, **_kwargs: releases.append(lease_id),
     )
 
     stream = file_read_leases.stream_file_with_lease(body, "lease-1", heartbeat_interval=0.01)
@@ -70,7 +70,7 @@ def test_stream_stops_when_lease_heartbeat_cannot_renew(monkeypatch):
     monkeypatch.setattr(
         file_read_leases,
         "release_file_read_lease",
-        lambda lease_id: releases.append(lease_id),
+        lambda lease_id, **_kwargs: releases.append(lease_id),
     )
     stream = file_read_leases.stream_file_with_lease(body, "lease-2", heartbeat_interval=0.01)
     errors = []
@@ -114,7 +114,7 @@ def test_stream_keeps_lease_when_heartbeat_worker_does_not_stop(monkeypatch):
     monkeypatch.setattr(
         file_read_leases,
         "release_file_read_lease",
-        lambda lease_id: releases.append(lease_id),
+        lambda lease_id, **_kwargs: releases.append(lease_id),
     )
 
     stream = file_read_leases.stream_file_with_lease(
@@ -373,7 +373,7 @@ def test_asgi_client_disconnect_closes_stream_and_releases_reader_lease(monkeypa
     monkeypatch.setattr(
         file_read_leases,
         "release_file_read_lease",
-        lambda lease_id: releases.append(lease_id),
+        lambda lease_id, **_kwargs: releases.append(lease_id),
     )
 
     stream = file_read_leases.stream_file_with_lease(
@@ -1335,7 +1335,7 @@ def test_stream_retains_lease_when_body_close_fails(monkeypatch):
     monkeypatch.setattr(
         file_read_leases,
         "release_file_read_lease",
-        lambda lease_id: releases.append(lease_id),
+        lambda lease_id, **_kwargs: releases.append(lease_id),
     )
     monkeypatch.setattr(
         file_read_leases,
@@ -1372,7 +1372,7 @@ def test_materialize_context_failure_retains_reader_lease(monkeypatch, tmp_path)
     monkeypatch.setattr(
         file_read_leases,
         "release_file_read_lease",
-        lambda lease_id: releases.append(lease_id),
+        lambda lease_id, **_kwargs: releases.append(lease_id),
     )
     monkeypatch.setattr(
         file_read_leases,
@@ -1530,6 +1530,51 @@ def test_materialize_file_unlinks_temp_when_source_close_fails(monkeypatch, tmp_
 
     assert len(temp_paths) == 1
     assert not temp_paths[0].exists()
+
+
+def test_reader_lease_fencing_generation_increments_per_file(db_session):
+    from uuid import uuid4
+
+    from app.models.file_attachment import FileAttachment
+    from app.models.user import User
+
+    suffix = uuid4().hex
+    owner = User(
+        email=f"lease-fence-{suffix}@example.test",
+        hashed_password="test-only-hash",
+    )
+    db_session.add(owner)
+    db_session.flush()
+    attachment = FileAttachment(
+        user_id=owner.id,
+        original_filename="fence.txt",
+        stored_filename=f"fence-{suffix}.txt",
+        object_key=f"users/{owner.id}/fence-{suffix}.txt",
+        content_type="text/plain",
+        size_bytes=5,
+    )
+    db_session.add(attachment)
+    db_session.commit()
+
+    first = file_read_leases.acquire_file_read_lease(attachment.id, db_session)
+    db_session.commit()
+    second = file_read_leases.acquire_file_read_lease(attachment.id, db_session)
+    db_session.commit()
+
+    assert first.fencing_token == 1
+    assert second.fencing_token == 2
+
+    file_read_leases.release_file_read_lease(first)
+    file_read_leases.release_file_read_lease(second)
+
+    from app.models.file_attachment_read_lease import FileReadLeaseFenceCounter
+
+    counter = (
+        db_session.query(FileReadLeaseFenceCounter)
+        .filter(FileReadLeaseFenceCounter.file_attachment_id == attachment.id)
+        .one()
+    )
+    assert counter.generation == 2
 
 
 def test_stale_fencing_token_cannot_renew_or_release(db_session, monkeypatch):
