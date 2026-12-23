@@ -1354,7 +1354,9 @@ def test_materialize_context_failure_retains_reader_lease(monkeypatch, tmp_path)
 
     releases = []
     monkeypatch.setattr(
-        file_read_leases, "acquire_file_read_lease", lambda *_args, **_kwargs: "lease-materialize-failure"
+        file_read_leases,
+        "acquire_file_read_lease",
+        lambda *_args, **_kwargs: "lease-materialize-failure",
     )
     monkeypatch.setattr(
         file_read_leases, "commit_and_release_connection", lambda _db: None
