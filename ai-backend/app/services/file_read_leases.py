@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import os
 from threading import Event, Thread
 from typing import Iterator
 from uuid import uuid4
@@ -43,7 +44,21 @@ class ReaderLeaseHandle(str):
         return value
 
 
+# Celery prefork workers inherit module globals from the parent. Refresh the
+# instance identity after a PID change so each actual process has its own ID.
+_READER_INSTANCE_PID = os.getpid()
 _READER_INSTANCE_ID = uuid4().hex
+
+
+def _current_reader_instance_id() -> str:
+    global _READER_INSTANCE_PID, _READER_INSTANCE_ID
+    process_id = os.getpid()
+    if process_id != _READER_INSTANCE_PID:
+        _READER_INSTANCE_PID = process_id
+        _READER_INSTANCE_ID = uuid4().hex
+    return _READER_INSTANCE_ID
+
+
 _VALID_CLOSE_EVIDENCE = {
     "reader_context_closed",
     "stream_body_close_confirmed",
@@ -194,7 +209,7 @@ def acquire_file_read_lease(
             expires_at=now + timedelta(seconds=max(30, min(lease_seconds, 3600))),
             status="active",
             heartbeat_at=now,
-            reader_instance_id=_READER_INSTANCE_ID,
+            reader_instance_id=_current_reader_instance_id(),
             fencing_token=fencing_token,
         )
     )
