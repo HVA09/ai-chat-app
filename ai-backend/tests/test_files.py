@@ -391,6 +391,135 @@ def test_upload_file_to_project_and_list(client, db_session, tmp_path, monkeypat
 
 
 
+def test_project_upload_requires_project_edit_permission(
+    client, db_session, tmp_path, monkeypatch
+):
+    from app.models.project import WorkspaceProject
+    from app.models.project_member import ProjectMember, ProjectMemberRole
+    from app.models.user import User
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+    owner_token = _register_and_login(client, "project-upload-acl-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    owner = db_session.query(User).filter_by(
+        email="project-upload-acl-owner@example.com"
+    ).one()
+    workspace = owner.owned_workspaces[0]
+    project_id = client.post(
+        "/projects",
+        json={"workspace_id": workspace.id, "name": "Upload ACL"},
+        headers=owner_headers,
+    ).json()["id"]
+
+    member_token = _register_and_login(client, "project-upload-acl-viewer@example.com")
+    member = db_session.query(User).filter_by(
+        email="project-upload-acl-viewer@example.com"
+    ).one()
+    db_session.add(
+        WorkspaceMember(
+            workspace_id=workspace.id,
+            user_id=member.id,
+            role=WorkspaceRole.member,
+        )
+    )
+    db_session.add(
+        ProjectMember(
+            project_id=project_id,
+            user_id=member.id,
+            role=ProjectMemberRole.viewer,
+        )
+    )
+    db_session.commit()
+
+    storage_calls = []
+    monkeypatch.setattr(
+        files_router,
+        "put_file",
+        lambda *_args, **_kwargs: storage_calls.append("put"),
+    )
+    response = client.post(
+        "/files/upload",
+        params={"project_id": project_id},
+        files={"file": ("viewer.txt", b"viewer must not upload", "text/plain")},
+        headers={"Authorization": f"Bearer {member_token}"},
+    )
+
+    assert response.status_code == 403
+    assert storage_calls == []
+
+
+def test_project_upload_rechecks_edit_permission_after_storage_io(
+    client, db_session, tmp_path, monkeypatch
+):
+    from app.models.project_member import ProjectMember, ProjectMemberRole
+    from app.models.user import User
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+    owner_token = _register_and_login(client, "project-upload-revoke-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    owner = db_session.query(User).filter_by(
+        email="project-upload-revoke-owner@example.com"
+    ).one()
+    workspace = owner.owned_workspaces[0]
+    project_id = client.post(
+        "/projects",
+        json={"workspace_id": workspace.id, "name": "Upload revoke"},
+        headers=owner_headers,
+    ).json()["id"]
+
+    member_token = _register_and_login(client, "project-upload-revoke-editor@example.com")
+    member = db_session.query(User).filter_by(
+        email="project-upload-revoke-editor@example.com"
+    ).one()
+    db_session.add(
+        WorkspaceMember(
+            workspace_id=workspace.id,
+            user_id=member.id,
+            role=WorkspaceRole.member,
+        )
+    )
+    project_member = ProjectMember(
+        project_id=project_id,
+        user_id=member.id,
+        role=ProjectMemberRole.editor,
+    )
+    db_session.add(project_member)
+    db_session.commit()
+
+    events = []
+
+    def downgrade_during_storage(_path, _object_key, _content_type):
+        # The route has released its DB connection before object storage I/O.
+        # Simulate a committed ACL downgrade before finalization reacquires locks.
+        db_session.query(ProjectMember).filter(
+            ProjectMember.project_id == project_id,
+            ProjectMember.user_id == member.id,
+        ).update(
+            {ProjectMember.role: ProjectMemberRole.viewer},
+            synchronize_session=False,
+        )
+        db_session.commit()
+        events.append("stored")
+
+    monkeypatch.setattr(files_router, "put_file", downgrade_during_storage)
+    monkeypatch.setattr(
+        files_router,
+        "delete_stored_file",
+        lambda *_args, **_kwargs: events.append("cleanup"),
+    )
+    response = client.post(
+        "/files/upload",
+        params={"project_id": project_id},
+        files={"file": ("revoked.txt", b"permission revoked during upload", "text/plain")},
+        headers={"Authorization": f"Bearer {member_token}"},
+    )
+
+    assert response.status_code == 403
+    assert events == ["stored", "cleanup"]
+
+
 def test_project_upload_revalidates_project_after_storage_io(
     client, db_session, tmp_path, monkeypatch
 ):
