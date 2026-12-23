@@ -123,9 +123,11 @@ def acquire_file_read_lease(
     if scope is None:
         raise FileUnavailableError("File is unavailable for reading")
     workspace_id, project_id = scope
-    if project_id is not None:
-        if workspace_id is None or reader_user_id is None:
-            raise FileUnavailableError("Project attachment reader identity is unavailable")
+    if project_id is not None and (
+        workspace_id is None or reader_user_id is None
+    ):
+        raise FileUnavailableError("Project attachment reader identity is unavailable")
+    if workspace_id is not None and reader_user_id is not None:
         lock_workspaces_for_update(db, [workspace_id])
         db.expire_all()
 
