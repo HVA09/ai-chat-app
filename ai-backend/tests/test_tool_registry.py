@@ -287,7 +287,7 @@ def test_analyze_data_releases_database_before_remote_file_materialization(
     materialized_path.write_text("value\n1\n", encoding="utf-8")
 
     @contextmanager
-    def fake_leased_materialize_file(received_attachment, received_db, fallback_path):
+    def fake_leased_materialize_file(received_attachment, received_db, fallback_path, **_kwargs):
         assert received_attachment is attachment
         assert received_db is db
         assert isinstance(fallback_path, Path)
