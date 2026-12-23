@@ -321,7 +321,7 @@ def record_verified_reader_termination(
     attestation_ref: str,
     attested_by: str,
 ) -> bool:
-    """Close an unresolved lease only after an external supervisor proves termination.
+    """Close an active or unresolved lease only after an external supervisor proves termination.
 
     This is an internal recovery primitive, not an HTTP endpoint. Callers must
     independently verify the referenced process/container termination evidence
