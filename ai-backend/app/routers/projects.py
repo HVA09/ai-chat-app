@@ -62,9 +62,12 @@ from app.services.project_file_retention import (
     privatize_project_attachments,
 )
 from app.services.project_preview_artifact_registry import (
-    cleanup_preview_artifact_objects,
     expire_preview_artifacts,
     register_preview_artifact,
+)
+from app.services.storage_cleanup_outbox import (
+    dispatch_storage_cleanup,
+    enqueue_preview_artifact_cleanup,
 )
 from app.services.project_preview_artifact_registry import (
     delete_preview_artifact as delete_registered_preview_artifact,
@@ -1137,26 +1140,22 @@ def delete_project(
     membership = _get_membership(project.workspace_id, current_user, db)
     _can_manage(project, membership, db)
 
-    preview_artifacts = (
-        db.query(ProjectPreviewArtifact)
-        .filter(ProjectPreviewArtifact.project_id == project.id)
-        .all()
-    )
-    cleanup_errors = []
-    for artifact in preview_artifacts:
-        cleanup_errors.extend(cleanup_preview_artifact_objects(project.id, artifact))
-    if cleanup_errors:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="تعذر تنظيف artifacts الخاصة بالمشروع.",
-        )
-
-    # Use the same workspace-first order as account deletion before touching
-    # conversation rows; this prevents conversation/workspace lock inversion.
+    # Serialize authorization and the durable cleanup intent with the same
+    # Workspace lock used by membership changes. Never perform object-store I/O
+    # while holding this transaction's database locks.
     lock_workspaces_for_update(db, [project.workspace_id])
     project = _get_project(project_id, current_user, db)
     membership = _get_membership(project.workspace_id, current_user, db)
     _can_manage(project, membership, db)
+
+    preview_artifacts = (
+        db.query(ProjectPreviewArtifact)
+        .filter(ProjectPreviewArtifact.project_id == project.id)
+        .with_for_update()
+        .all()
+    )
+    for artifact in preview_artifacts:
+        enqueue_preview_artifact_cleanup(db, project.id, artifact)
 
     db.query(Conversation).filter(Conversation.project_id == project.id).update(
         {"project_id": None}, synchronize_session=False
@@ -1166,7 +1165,8 @@ def delete_project(
     # both live assistant links and historical version snapshots.
     privatize_project_attachments(db, project.id)
 
-    # ProjectFile, ProjectMemory, members, and preview-artifact metadata remain
-    # project-owned and follow the project's existing cascade/cleanup behavior.
+    # Preview object cleanup intents and project deletion commit atomically;
+    # the outbox worker performs idempotent storage deletion after commit.
     db.delete(project)
     db.commit()
+    dispatch_storage_cleanup()
