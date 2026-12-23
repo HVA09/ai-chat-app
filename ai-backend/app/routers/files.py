@@ -910,7 +910,10 @@ def download_file(
     try:
         body = open_file(attachment.object_key or f"users/{attachment.user_id}/{attachment.stored_filename}", path)
     except (FileNotFoundError, StorageError) as exc:
-        release_file_read_lease(read_lease_id)
+        release_file_read_lease(
+            read_lease_id,
+            close_evidence="storage_open_failed_before_stream",
+        )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود") from exc
 
     leased_body = stream_file_with_lease(
