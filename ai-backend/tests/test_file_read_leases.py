@@ -1331,10 +1331,16 @@ def test_stream_retains_lease_when_body_close_fails(monkeypatch):
             raise OSError("source close failed")
 
     releases = []
+    unresolved = []
     monkeypatch.setattr(
         file_read_leases,
         "release_file_read_lease",
         lambda lease_id: releases.append(lease_id),
+    )
+    monkeypatch.setattr(
+        file_read_leases,
+        "mark_file_read_lease_unresolved",
+        lambda lease_id, **kwargs: unresolved.append((lease_id, kwargs["reason"])),
     )
 
     stream = file_read_leases.stream_file_with_lease(
@@ -1343,6 +1349,7 @@ def test_stream_retains_lease_when_body_close_fails(monkeypatch):
 
     assert list(stream) == [b"chunk"]
     assert releases == []
+    assert unresolved == [("lease-close-failure", "stream_body_close_failed")]
 
 
 def test_materialize_context_failure_retains_reader_lease(monkeypatch, tmp_path):
@@ -1353,6 +1360,7 @@ def test_materialize_context_failure_retains_reader_lease(monkeypatch, tmp_path)
     from app.services import storage
 
     releases = []
+    unresolved = []
     monkeypatch.setattr(
         file_read_leases,
         "acquire_file_read_lease",
@@ -1365,6 +1373,11 @@ def test_materialize_context_failure_retains_reader_lease(monkeypatch, tmp_path)
         file_read_leases,
         "release_file_read_lease",
         lambda lease_id: releases.append(lease_id),
+    )
+    monkeypatch.setattr(
+        file_read_leases,
+        "mark_file_read_lease_unresolved",
+        lambda lease_id, **kwargs: unresolved.append((lease_id, kwargs["reason"])),
     )
 
     @contextmanager
@@ -1382,6 +1395,9 @@ def test_materialize_context_failure_retains_reader_lease(monkeypatch, tmp_path)
             pass
 
     assert releases == []
+    assert unresolved == [
+        ("lease-materialize-failure", "materialization_or_consumer_exit_unconfirmed")
+    ]
 
 
 def test_expired_reader_lease_is_preserved_and_blocks_destructive_cleanup(
@@ -1443,7 +1459,12 @@ def test_expired_reader_lease_is_preserved_and_blocks_destructive_cleanup(
         assert file_read_leases.has_active_user_read_leases(owner_id) is True
 
         with session_factory() as verify_db:
-            assert verify_db.get(FileAttachmentReadLease, lease_id) is not None
+            retained = verify_db.get(FileAttachmentReadLease, lease_id)
+            assert retained is not None
+            assert retained.status == "unresolved"
+            assert retained.unresolved_reason == (
+                "heartbeat_expired_without_termination_attestation"
+            )
 
         deleted = []
         monkeypatch.setattr(
@@ -1509,3 +1530,94 @@ def test_materialize_file_unlinks_temp_when_source_close_fails(monkeypatch, tmp_
 
     assert len(temp_paths) == 1
     assert not temp_paths[0].exists()
+
+
+def test_stale_fencing_token_cannot_renew_or_release(db_session, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.file_attachment_read_lease import FileAttachmentReadLease
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
+    lease_id = "fenced-reader-lease"
+    with session_factory() as setup_db:
+        setup_db.add(
+            FileAttachmentReadLease(
+                id=lease_id,
+                file_attachment_id=987654321,
+                user_id=987654321,
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                status="active",
+                fencing_token=12,
+            )
+        )
+        setup_db.commit()
+
+    assert file_read_leases.renew_file_read_lease(
+        lease_id, fencing_token=11
+    ) is False
+    file_read_leases.release_file_read_lease(lease_id, fencing_token=11)
+
+    with session_factory() as verify_db:
+        retained = verify_db.get(FileAttachmentReadLease, lease_id)
+        assert retained is not None
+        assert retained.status == "active"
+        assert retained.fencing_token == 12
+
+    with session_factory() as cleanup_db:
+        cleanup_db.query(FileAttachmentReadLease).filter(
+            FileAttachmentReadLease.id == lease_id
+        ).delete()
+        cleanup_db.commit()
+
+
+def test_release_transitions_lease_to_terminal_state_without_deleting_evidence(
+    db_session, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.file_attachment_read_lease import FileAttachmentReadLease
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
+    lease_id = "reader-lease-terminal-evidence"
+    with session_factory() as setup_db:
+        setup_db.add(
+            FileAttachmentReadLease(
+                id=lease_id,
+                file_attachment_id=987654322,
+                user_id=987654322,
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                status="active",
+                fencing_token=4,
+            )
+        )
+        setup_db.commit()
+
+    file_read_leases.release_file_read_lease(
+        lease_id, close_evidence="test_close_confirmed"
+    )
+    assert file_read_leases.has_active_file_read_leases(987654322) is False
+
+    with session_factory() as verify_db:
+        retained = verify_db.get(FileAttachmentReadLease, lease_id)
+        assert retained is not None
+        assert retained.status == "released"
+        assert retained.closed_at is not None
+        assert retained.close_evidence == "test_close_confirmed"
+
+    with session_factory() as cleanup_db:
+        cleanup_db.query(FileAttachmentReadLease).filter(
+            FileAttachmentReadLease.id == lease_id
+        ).delete()
+        cleanup_db.commit()
