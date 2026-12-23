@@ -12,6 +12,7 @@ from app.services.project_preview_artifacts import PreviewArtifactError
 from app.services.project_preview_artifacts import _object_key, PublishedPreview
 from app.services.storage import StorageError, delete_file
 from app.services.storage_profiles import get_or_create_active_storage_profile
+from app.services.storage_profiles import active_storage_profile_identity
 
 
 ACTIVE = "active"
@@ -120,6 +121,12 @@ def cleanup_preview_artifact_objects(
     artifact: ProjectPreviewArtifact,
 ) -> list[str]:
     errors: list[str] = []
+    if not artifact.storage_profile_id:
+        return ["Preview artifact storage provenance is missing"]
+    active_profile_id, _identity = active_storage_profile_identity()
+    if active_profile_id != artifact.storage_profile_id:
+        return ["Active storage backend does not match preview artifact provenance"]
+
     for path in artifact.files_manifest or []:
         try:
             delete_file(
