@@ -829,6 +829,10 @@ def test_project_reader_lease_acquisition_fails_closed_without_reader_identity(
                 cleanup_db.query(FileAttachment).filter(
                     FileAttachment.id == file_id
                 ).delete(synchronize_session=False)
+            if invalid_file_id is not None:
+                cleanup_db.query(FileAttachment).filter(
+                    FileAttachment.id == invalid_file_id
+                ).delete(synchronize_session=False)
             if workspace_id is not None:
                 cleanup_db.query(Workspace).filter(
                     Workspace.id == workspace_id
