@@ -16,6 +16,7 @@ from app.models.file_attachment import FileAttachment
 from app.models.file_attachment_read_lease import FileAttachmentReadLease
 from app.models.user import User
 from app.models.project import WorkspaceProject
+from app.models.workspace import WorkspaceMember
 from app.services.project_access import can_read_project
 from app.services.project_file_retention import lock_workspaces_for_update
 
@@ -28,16 +29,40 @@ class ActiveFileReadLeaseError(RuntimeError):
     """Physical cleanup must wait for an active reader."""
 
 
-def _require_project_reader(
+def _require_attachment_reader(
     attachment: FileAttachment,
     reader_user_id: int | None,
     db: Session,
 ) -> None:
-    """Revalidate project-scoped attachment access while its workspace is serialized."""
-    if attachment.project_id is None:
+    """Revalidate the reader against the attachment's current, canonical scope."""
+    if reader_user_id is None:
+        if attachment.project_id is not None:
+            raise FileUnavailableError("Project attachment reader identity is unavailable")
         return
-    if attachment.workspace_id is None or reader_user_id is None:
-        raise FileUnavailableError("Project attachment reader identity is unavailable")
+
+    reader = db.get(User, reader_user_id)
+    if reader is None:
+        raise FileUnavailableError("Attachment reader account is unavailable")
+
+    if attachment.project_id is None:
+        if attachment.workspace_id is None:
+            if attachment.user_id != reader_user_id:
+                raise FileUnavailableError("Private attachment is unavailable for reading")
+            return
+        membership = (
+            db.query(WorkspaceMember.id)
+            .filter(
+                WorkspaceMember.workspace_id == attachment.workspace_id,
+                WorkspaceMember.user_id == reader_user_id,
+            )
+            .first()
+        )
+        if membership is None:
+            raise FileUnavailableError("Workspace attachment is unavailable for reading")
+        return
+
+    if attachment.workspace_id is None:
+        raise FileUnavailableError("Project attachment scope is invalid")
     project = (
         db.query(WorkspaceProject)
         .filter(
@@ -47,8 +72,7 @@ def _require_project_reader(
         .populate_existing()
         .first()
     )
-    reader = db.get(User, reader_user_id)
-    if project is None or reader is None or not can_read_project(project, reader, db):
+    if project is None or not can_read_project(project, reader, db):
         raise FileUnavailableError("Project attachment is unavailable for reading")
 
 
@@ -114,7 +138,7 @@ def acquire_file_read_lease(
     )
     if attachment is None or attachment.deletion_status != "available":
         raise FileUnavailableError("File is unavailable for reading")
-    _require_project_reader(attachment, reader_user_id, db)
+    _require_attachment_reader(attachment, reader_user_id, db)
     db.add(
         FileAttachmentReadLease(
             id=lease_id,
@@ -192,54 +216,42 @@ def renew_file_read_lease(
         if scope is None:
             db.rollback()
             return False
-        file_id, project_id, workspace_id = scope
-        if project_id is not None:
-            if workspace_id is None or reader_user_id is None:
-                db.rollback()
-                return False
+        file_id, _project_id, workspace_id = scope
+        if workspace_id is not None:
+            # Workspace-only and project grants are both serialized with
+            # membership/RBAC changes; private files need only uploader scope.
             lock_workspaces_for_update(db, [workspace_id])
-            db.expire_all()
-            lease = (
-                db.query(FileAttachmentReadLease)
-                .filter(
-                    FileAttachmentReadLease.id == lease_id,
-                    FileAttachmentReadLease.expires_at > instant,
-                )
-                .populate_existing()
-                .first()
+        db.expire_all()
+        lease = (
+            db.query(FileAttachmentReadLease)
+            .filter(
+                FileAttachmentReadLease.id == lease_id,
+                FileAttachmentReadLease.expires_at > instant,
             )
-            attachment = (
-                db.query(FileAttachment)
-                .filter(
-                    FileAttachment.id == file_id,
-                    FileAttachment.project_id == project_id,
-                    FileAttachment.workspace_id == workspace_id,
-                    FileAttachment.deletion_status == "available",
-                )
-                .populate_existing()
-                .first()
+            .populate_existing()
+            .first()
+        )
+        attachment = (
+            db.query(FileAttachment)
+            .filter(
+                FileAttachment.id == file_id,
+                FileAttachment.deletion_status == "available",
             )
-            if lease is None or attachment is None:
-                db.rollback()
-                return False
-            _require_project_reader(attachment, reader_user_id, db)
-            result = db.execute(
-                update(FileAttachmentReadLease)
-                .where(
-                    FileAttachmentReadLease.id == lease_id,
-                    FileAttachmentReadLease.expires_at > instant,
-                )
-                .values(expires_at=expiry)
+            .populate_existing()
+            .first()
+        )
+        if lease is None or attachment is None:
+            db.rollback()
+            return False
+        _require_attachment_reader(attachment, reader_user_id, db)
+        result = db.execute(
+            update(FileAttachmentReadLease)
+            .where(
+                FileAttachmentReadLease.id == lease_id,
+                FileAttachmentReadLease.expires_at > instant,
             )
-        else:
-            result = db.execute(
-                update(FileAttachmentReadLease)
-                .where(
-                    FileAttachmentReadLease.id == lease_id,
-                    FileAttachmentReadLease.expires_at > instant,
-                )
-                .values(expires_at=expiry)
-            )
+            .values(expires_at=expiry)
+        )
         db.commit()
         return result.rowcount == 1
     except FileUnavailableError:
