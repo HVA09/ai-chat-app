@@ -1628,6 +1628,65 @@ def test_stale_fencing_token_cannot_renew_or_release(db_session, monkeypatch):
         cleanup_db.commit()
 
 
+def test_unresolved_lease_requires_matching_external_termination_attestation(
+    db_session, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.file_attachment_read_lease import FileAttachmentReadLease
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
+    lease_id = "reader-lease-attestation"
+    with session_factory() as setup_db:
+        setup_db.add(
+            FileAttachmentReadLease(
+                id=lease_id,
+                file_attachment_id=987654323,
+                user_id=987654323,
+                expires_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+                status="unresolved",
+                unresolved_reason="heartbeat_expired_without_termination_attestation",
+                fencing_token=9,
+            )
+        )
+        setup_db.commit()
+
+    assert file_read_leases.record_verified_reader_termination(
+        lease_id,
+        fencing_token=8,
+        attestation_ref="supervisor://worker/termination/123",
+        attested_by="security-operator",
+    ) is False
+    assert file_read_leases.record_verified_reader_termination(
+        lease_id,
+        fencing_token=9,
+        attestation_ref="supervisor://worker/termination/123",
+        attested_by="security-operator",
+    ) is True
+
+    with session_factory() as verify_db:
+        retained = verify_db.get(FileAttachmentReadLease, lease_id)
+        assert retained.status == "released"
+        assert retained.close_evidence == "process_termination_attested"
+        assert retained.termination_attestation_ref == (
+            "supervisor://worker/termination/123"
+        )
+        assert retained.termination_attested_by == "security-operator"
+        assert retained.termination_attested_at is not None
+
+    with session_factory() as cleanup_db:
+        cleanup_db.query(FileAttachmentReadLease).filter(
+            FileAttachmentReadLease.id == lease_id
+        ).delete()
+        cleanup_db.commit()
+
+
 def test_release_transitions_lease_to_terminal_state_without_deleting_evidence(
     db_session, monkeypatch
 ):
