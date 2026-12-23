@@ -43,7 +43,9 @@ class FileAttachmentReadLease(Base):
     reader_instance_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     termination_attestation_ref: Mapped[str | None] = mapped_column(String(256), nullable=True)
     termination_attested_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    termination_attested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    termination_attested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     fencing_token: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, server_default="0"
     )
