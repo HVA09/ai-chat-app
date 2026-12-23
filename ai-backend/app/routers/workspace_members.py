@@ -253,6 +253,22 @@ def update_workspace_member_role(
     if target_member.role == WorkspaceRole.owner:
         raise HTTPException(status_code=403, detail="لا يمكن تغيير دور مالك مساحة العمل")
 
+    # Serialize role downgrades/upgrades with project-scoped attachment reads.
+    lock_workspaces_for_update(db, [workspace_id])
+    db.expire_all()
+    membership = _require_manager(workspace_id, current_user, db, "members.manage")
+    target = (
+        db.query(WorkspaceMember, User)
+        .join(User, User.id == WorkspaceMember.user_id)
+        .filter(WorkspaceMember.id == member_id, WorkspaceMember.workspace_id == workspace_id)
+        .first()
+    )
+    if not target:
+        raise HTTPException(status_code=404, detail="العضو غير موجود")
+    target_member, target_user = target
+    if target_member.role == WorkspaceRole.owner:
+        raise HTTPException(status_code=403, detail="لا يمكن تغيير دور مالك مساحة العمل")
+
     previous_role = target_member.role
     target_member.role = payload.role
     db.commit()
