@@ -1565,7 +1565,7 @@ def test_non_agent_chat_stream_releases_db_connection_before_streaming_response(
                 lambda _session: events.append("release"),
             )
 
-            def fake_leased_materialize_file(_attachment, _db, _fallback_path):
+            def fake_leased_materialize_file(_attachment, _db, _fallback_path, **_kwargs):
                 file_read_leases.commit_and_release_connection(_db)
                 assert events == ["release"], (
                     "streaming data analysis must persist the reader lease before materialization"
