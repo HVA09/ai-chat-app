@@ -804,3 +804,211 @@ def test_project_reader_lease_acquisition_fails_closed_without_reader_identity(
                     synchronize_session=False
                 )
             cleanup_db.commit()
+
+
+def test_project_reader_heartbeat_serializes_with_concurrent_grant_revocation(
+    db_session, monkeypatch
+):
+    """A grant revocation must wait for an in-flight ACL-checked heartbeat."""
+    from uuid import uuid4
+
+    from sqlalchemy import text
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.file_attachment import FileAttachment
+    from app.models.file_attachment_read_lease import FileAttachmentReadLease
+    from app.models.project import WorkspaceProject
+    from app.models.project_member import ProjectMember, ProjectMemberRole
+    from app.models.user import User
+    from app.models.workspace import Workspace, WorkspaceMember, WorkspaceRole
+    from app.services.project_file_retention import lock_workspaces_for_update
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL row-lock behavior is required for this concurrency test")
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
+
+    suffix = uuid4().hex
+    owner_id = reader_id = workspace_id = project_id = file_id = None
+    lease_id = None
+    with session_factory() as setup_db:
+        owner = User(
+            email=f"project-heartbeat-owner-{suffix}@example.test",
+            hashed_password="test-only-hash",
+        )
+        reader = User(
+            email=f"project-heartbeat-reader-{suffix}@example.test",
+            hashed_password="test-only-hash",
+        )
+        setup_db.add_all([owner, reader])
+        setup_db.flush()
+        workspace = Workspace(owner_id=owner.id, name=f"Heartbeat ACL {suffix}")
+        setup_db.add(workspace)
+        setup_db.flush()
+        project = WorkspaceProject(
+            workspace_id=workspace.id,
+            owner_id=owner.id,
+            name=f"Heartbeat project {suffix}",
+            instructions="",
+        )
+        setup_db.add(project)
+        setup_db.flush()
+        setup_db.add_all([
+            WorkspaceMember(
+                workspace_id=workspace.id,
+                user_id=reader.id,
+                role=WorkspaceRole.member,
+            ),
+            ProjectMember(
+                project_id=project.id,
+                user_id=reader.id,
+                role=ProjectMemberRole.viewer,
+            ),
+        ])
+        attachment = FileAttachment(
+            user_id=owner.id,
+            workspace_id=workspace.id,
+            project_id=project.id,
+            original_filename="heartbeat.txt",
+            stored_filename=f"heartbeat-{suffix}.txt",
+            object_key=f"users/{owner.id}/heartbeat-{suffix}.txt",
+            content_type="text/plain",
+            size_bytes=12,
+        )
+        setup_db.add(attachment)
+        setup_db.commit()
+        owner_id, reader_id = owner.id, reader.id
+        workspace_id, project_id, file_id = workspace.id, project.id, attachment.id
+
+    try:
+        with session_factory() as lease_db:
+            lease_id = file_read_leases.acquire_file_read_lease(
+                file_id, lease_db, reader_user_id=reader_id
+            )
+            lease_db.commit()
+
+        acl_checked = Event()
+        allow_heartbeat_commit = Event()
+        revoke_attempted = Event()
+        heartbeat_pids = []
+        revoke_pids = []
+        heartbeat_results = []
+        heartbeat_errors = []
+        revoke_errors = []
+        original_can_read_project = file_read_leases.can_read_project
+
+        def pause_after_live_acl_check(project_row, reader_row, db):
+            allowed = original_can_read_project(project_row, reader_row, db)
+            heartbeat_pids.append(
+                db.connection().exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            )
+            acl_checked.set()
+            if not allow_heartbeat_commit.wait(10):
+                raise TimeoutError("test did not release the heartbeat transaction")
+            return allowed
+
+        monkeypatch.setattr(
+            file_read_leases, "can_read_project", pause_after_live_acl_check
+        )
+
+        def renew_heartbeat():
+            try:
+                heartbeat_results.append(
+                    file_read_leases.renew_file_read_lease(
+                        lease_id, reader_user_id=reader_id
+                    )
+                )
+            except BaseException as exc:
+                heartbeat_errors.append(exc)
+
+        def revoke_grant():
+            try:
+                with session_factory() as revoke_db:
+                    revoke_pids.append(
+                        revoke_db.connection().exec_driver_sql(
+                            "SELECT pg_backend_pid()"
+                        ).scalar_one()
+                    )
+                    revoke_attempted.set()
+                    lock_workspaces_for_update(revoke_db, [workspace_id])
+                    revoke_db.query(ProjectMember).filter(
+                        ProjectMember.project_id == project_id,
+                        ProjectMember.user_id == reader_id,
+                    ).delete(synchronize_session=False)
+                    revoke_db.commit()
+            except BaseException as exc:
+                revoke_errors.append(exc)
+
+        heartbeat_thread = Thread(target=renew_heartbeat, daemon=True)
+        revoke_thread = Thread(target=revoke_grant, daemon=True)
+        try:
+            heartbeat_thread.start()
+            assert acl_checked.wait(10), "heartbeat did not reach the live ACL check"
+            revoke_thread.start()
+            assert revoke_attempted.wait(10), "revocation did not start"
+
+            deadline = time.monotonic() + 10
+            revocation_blocked_by_heartbeat = False
+            while time.monotonic() < deadline:
+                with engine.connect() as observer:
+                    blockers = observer.execute(
+                        text("SELECT pg_blocking_pids(:pid)"),
+                        {"pid": revoke_pids[0]},
+                    ).scalar_one()
+                if heartbeat_pids[0] in blockers:
+                    revocation_blocked_by_heartbeat = True
+                    break
+                if revoke_thread.is_alive() is False:
+                    break
+                time.sleep(0.02)
+
+            assert revocation_blocked_by_heartbeat, (
+                "PostgreSQL did not show grant revocation waiting on the heartbeat's workspace lock"
+            )
+            allow_heartbeat_commit.set()
+            heartbeat_thread.join(timeout=10)
+            revoke_thread.join(timeout=10)
+            assert not heartbeat_thread.is_alive()
+            assert not revoke_thread.is_alive()
+            assert heartbeat_errors == []
+            assert revoke_errors == []
+            assert heartbeat_results == [True]
+        finally:
+            allow_heartbeat_commit.set()
+            heartbeat_thread.join(timeout=10)
+            revoke_thread.join(timeout=10)
+
+        monkeypatch.setattr(
+            file_read_leases, "can_read_project", original_can_read_project
+        )
+        assert file_read_leases.renew_file_read_lease(
+            lease_id, reader_user_id=reader_id
+        ) is False
+
+    finally:
+        with session_factory() as cleanup_db:
+            if lease_id is not None:
+                cleanup_db.query(FileAttachmentReadLease).filter(
+                    FileAttachmentReadLease.id == lease_id
+                ).delete(synchronize_session=False)
+            if file_id is not None:
+                cleanup_db.query(FileAttachment).filter(
+                    FileAttachment.id == file_id
+                ).delete(synchronize_session=False)
+            if workspace_id is not None:
+                cleanup_db.query(Workspace).filter(
+                    Workspace.id == workspace_id
+                ).delete(synchronize_session=False)
+            if owner_id is not None:
+                cleanup_db.query(User).filter(User.id == owner_id).delete(
+                    synchronize_session=False
+                )
+            if reader_id is not None:
+                cleanup_db.query(User).filter(User.id == reader_id).delete(
+                    synchronize_session=False
+                )
+            cleanup_db.commit()
