@@ -1059,12 +1059,19 @@ def delete_preview_artifact(
     project = _get_project(project_id, current_user, db)
     membership = _get_membership(project.workspace_id, current_user, db)
     _can_manage(project, membership, db)
+
+    # Serialize artifact deletion with workspace membership/role changes.
+    lock_workspaces_for_update(db, [project.workspace_id])
+    project = _get_project(project_id, current_user, db)
+    membership = _get_membership(project.workspace_id, current_user, db)
+    _can_manage(project, membership, db)
     artifact = (
         db.query(ProjectPreviewArtifact)
         .filter(
             ProjectPreviewArtifact.project_id == project.id,
             ProjectPreviewArtifact.artifact_id == artifact_id,
         )
+        .with_for_update()
         .first()
     )
     if not artifact:
