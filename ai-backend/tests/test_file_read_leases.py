@@ -1320,6 +1320,9 @@ def test_storage_cleanup_defers_until_active_reader_lease_is_released(
                 FileAttachmentReadLease.id == lease_id
             ).delete(synchronize_session=False)
             if file_id is not None:
+                cleanup_db.query(FileReadLeaseFenceCounter).filter(
+                    FileReadLeaseFenceCounter.file_attachment_id == file_id
+                ).delete(synchronize_session=False)
                 cleanup_db.query(FileAttachment).filter(
                     FileAttachment.id == file_id
                 ).delete(synchronize_session=False)
