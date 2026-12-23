@@ -602,3 +602,198 @@ def test_account_delete_wins_before_reader_lease_acquisition_on_postgres(
             ).delete()
             cleanup_db.query(User).filter(User.id == user_id).delete()
             cleanup_db.commit()
+
+
+
+def test_project_reader_lease_renewal_fails_after_project_access_revocation(
+    db_session, monkeypatch
+):
+    """Project-scoped lease admission and each heartbeat must honor live project ACL."""
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.file_attachment import FileAttachment
+    from app.models.file_attachment_read_lease import FileAttachmentReadLease
+    from app.models.project import WorkspaceProject
+    from app.models.project_member import ProjectMember, ProjectMemberRole
+    from app.models.user import User
+    from app.models.workspace import Workspace, WorkspaceMember, WorkspaceRole
+    from app.services.project_file_retention import lock_workspaces_for_update
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
+
+    owner = reader = None
+    workspace_id = file_id = None
+    lease_id = None
+    suffix = __import__("uuid").uuid4().hex
+    try:
+        with session_factory() as setup_db:
+            owner = User(
+                email=f"project-lease-owner-{suffix}@example.test",
+                hashed_password="test-only-hash",
+            )
+            reader = User(
+                email=f"project-lease-reader-{suffix}@example.test",
+                hashed_password="test-only-hash",
+            )
+            setup_db.add_all([owner, reader])
+            setup_db.flush()
+            workspace = Workspace(owner_id=owner.id, name=f"Lease ACL {suffix}")
+            setup_db.add(workspace)
+            setup_db.flush()
+            project = WorkspaceProject(
+                workspace_id=workspace.id,
+                owner_id=owner.id,
+                name=f"Lease project {suffix}",
+                instructions="",
+            )
+            setup_db.add(project)
+            setup_db.flush()
+            setup_db.add_all([
+                WorkspaceMember(
+                    workspace_id=workspace.id,
+                    user_id=reader.id,
+                    role=WorkspaceRole.member,
+                ),
+                ProjectMember(
+                    project_id=project.id,
+                    user_id=reader.id,
+                    role=ProjectMemberRole.viewer,
+                ),
+            ])
+            attachment = FileAttachment(
+                user_id=owner.id,
+                workspace_id=workspace.id,
+                project_id=project.id,
+                original_filename="project-file.txt",
+                stored_filename=f"project-file-{suffix}.txt",
+                object_key=f"users/{owner.id}/project-file-{suffix}.txt",
+                content_type="text/plain",
+                size_bytes=12,
+            )
+            setup_db.add(attachment)
+            setup_db.commit()
+            reader_id = reader.id
+            workspace_id = workspace.id
+            file_id = attachment.id
+
+        with session_factory() as lease_db:
+            lease_id = file_read_leases.acquire_file_read_lease(
+                file_id, lease_db, reader_user_id=reader_id
+            )
+            lease_db.commit()
+
+        assert file_read_leases.renew_file_read_lease(
+            lease_id, reader_user_id=reader_id
+        ) is True
+
+        with session_factory() as revoke_db:
+            lock_workspaces_for_update(revoke_db, [workspace_id])
+            revoke_db.query(ProjectMember).filter(
+                ProjectMember.project_id == project.id,
+                ProjectMember.user_id == reader_id,
+            ).delete(synchronize_session=False)
+            revoke_db.commit()
+
+        assert file_read_leases.renew_file_read_lease(
+            lease_id, reader_user_id=reader_id
+        ) is False
+
+    finally:
+        with session_factory() as cleanup_db:
+            if lease_id is not None:
+                cleanup_db.query(FileAttachmentReadLease).filter(
+                    FileAttachmentReadLease.id == lease_id
+                ).delete(synchronize_session=False)
+            if file_id is not None:
+                cleanup_db.query(FileAttachment).filter(
+                    FileAttachment.id == file_id
+                ).delete(synchronize_session=False)
+            if workspace_id is not None:
+                cleanup_db.query(Workspace).filter(
+                    Workspace.id == workspace_id
+                ).delete(synchronize_session=False)
+            if owner is not None:
+                cleanup_db.query(User).filter(User.id == owner.id).delete(
+                    synchronize_session=False
+                )
+            if reader is not None:
+                cleanup_db.query(User).filter(User.id == reader.id).delete(
+                    synchronize_session=False
+                )
+            cleanup_db.commit()
+
+
+def test_project_reader_lease_acquisition_fails_closed_without_reader_identity(
+    db_session,
+):
+    """A project attachment cannot be leased through an identity-free call path."""
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.file_attachment import FileAttachment
+    from app.models.project import WorkspaceProject
+    from app.models.user import User
+    from app.models.workspace import Workspace
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    session_factory = sessionmaker(bind=engine, autoflush=False)
+    owner = None
+    workspace_id = file_id = None
+    suffix = __import__("uuid").uuid4().hex
+    try:
+        with session_factory() as setup_db:
+            owner = User(
+                email=f"project-lease-no-reader-{suffix}@example.test",
+                hashed_password="test-only-hash",
+            )
+            setup_db.add(owner)
+            setup_db.flush()
+            workspace = Workspace(owner_id=owner.id, name=f"No reader {suffix}")
+            setup_db.add(workspace)
+            setup_db.flush()
+            project = WorkspaceProject(
+                workspace_id=workspace.id,
+                owner_id=owner.id,
+                name=f"No reader project {suffix}",
+                instructions="",
+            )
+            setup_db.add(project)
+            setup_db.flush()
+            attachment = FileAttachment(
+                user_id=owner.id,
+                workspace_id=workspace.id,
+                project_id=project.id,
+                original_filename="project-file.txt",
+                stored_filename=f"no-reader-{suffix}.txt",
+                object_key=f"users/{owner.id}/no-reader-{suffix}.txt",
+                content_type="text/plain",
+                size_bytes=12,
+            )
+            setup_db.add(attachment)
+            setup_db.commit()
+            workspace_id, file_id = workspace.id, attachment.id
+
+        with session_factory() as lease_db:
+            with pytest.raises(file_read_leases.FileUnavailableError):
+                file_read_leases.acquire_file_read_lease(file_id, lease_db)
+            lease_db.rollback()
+    finally:
+        with session_factory() as cleanup_db:
+            if file_id is not None:
+                cleanup_db.query(FileAttachment).filter(
+                    FileAttachment.id == file_id
+                ).delete(synchronize_session=False)
+            if workspace_id is not None:
+                cleanup_db.query(Workspace).filter(
+                    Workspace.id == workspace_id
+                ).delete(synchronize_session=False)
+            if owner is not None:
+                cleanup_db.query(User).filter(User.id == owner.id).delete(
+                    synchronize_session=False
+                )
+            cleanup_db.commit()
