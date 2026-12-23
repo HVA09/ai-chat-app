@@ -844,10 +844,11 @@ def test_project_reader_lease_acquisition_fails_closed_without_reader_identity(
             cleanup_db.commit()
 
 
+@pytest.mark.parametrize("revocation_kind", ["project_member", "workspace_role"])
 def test_project_reader_heartbeat_serializes_with_concurrent_grant_revocation(
-    db_session, monkeypatch
+    db_session, monkeypatch, revocation_kind
 ):
-    """A grant revocation must wait for an in-flight ACL-checked heartbeat."""
+    """Project grant revocation and workspace-role downgrade serialize with heartbeat."""
     from uuid import uuid4
 
     from sqlalchemy import text
@@ -899,14 +900,21 @@ def test_project_reader_heartbeat_serializes_with_concurrent_grant_revocation(
             WorkspaceMember(
                 workspace_id=workspace.id,
                 user_id=reader.id,
-                role=WorkspaceRole.member,
-            ),
-            ProjectMember(
-                project_id=project.id,
-                user_id=reader.id,
-                role=ProjectMemberRole.viewer,
+                role=(
+                    WorkspaceRole.admin
+                    if revocation_kind == "workspace_role"
+                    else WorkspaceRole.member
+                ),
             ),
         ])
+        if revocation_kind == "project_member":
+            setup_db.add(
+                ProjectMember(
+                    project_id=project.id,
+                    user_id=reader.id,
+                    role=ProjectMemberRole.viewer,
+                )
+            )
         attachment = FileAttachment(
             user_id=owner.id,
             workspace_id=workspace.id,
@@ -973,10 +981,17 @@ def test_project_reader_heartbeat_serializes_with_concurrent_grant_revocation(
                     )
                     revoke_attempted.set()
                     lock_workspaces_for_update(revoke_db, [workspace_id])
-                    revoke_db.query(ProjectMember).filter(
-                        ProjectMember.project_id == project_id,
-                        ProjectMember.user_id == reader_id,
-                    ).delete(synchronize_session=False)
+                    if revocation_kind == "project_member":
+                        revoke_db.query(ProjectMember).filter(
+                            ProjectMember.project_id == project_id,
+                            ProjectMember.user_id == reader_id,
+                        ).delete(synchronize_session=False)
+                    else:
+                        membership = revoke_db.query(WorkspaceMember).filter(
+                            WorkspaceMember.workspace_id == workspace_id,
+                            WorkspaceMember.user_id == reader_id,
+                        ).one()
+                        membership.role = WorkspaceRole.member
                     revoke_db.commit()
             except BaseException as exc:
                 revoke_errors.append(exc)
