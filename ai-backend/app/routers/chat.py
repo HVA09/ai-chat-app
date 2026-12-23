@@ -1205,7 +1205,9 @@ async def analyze_attached_image(
     # The conversation, history, file metadata and prompt are in memory.
     # Release the DB checkout before object storage and the remote vision provider.
     try:
-        with leased_materialize_file(attachment, db, image_path) as materialized_path:
+        with leased_materialize_file(
+            attachment, db, image_path, reader_user_id=current_user.id
+        ) as materialized_path:
             raw = materialized_path.read_bytes()
         image_data_url = (
             f"data:{attachment.content_type};base64,"
