@@ -77,21 +77,16 @@ def test_index_image_for_rag_is_explicit_and_persists_usage(client, monkeypatch,
         AsyncMock(side_effect=fake_vision_reply),
     )
 
-    def fake_index_file_chunks(db, file):
-        events.append("embeddings")
-        db.query(FileChunk).filter(FileChunk.file_id == file.id).delete(synchronize_session=False)
-        db.add(
-            FileChunk(
-                file_id=file.id,
-                chunk_index=0,
-                content=file.extracted_text or "",
-                embedding=[0.1] * 768,
-            )
-        )
-        db.flush()
-        return 1
-
-    monkeypatch.setattr(image_rag, "index_file_chunks", fake_index_file_chunks)
+    monkeypatch.setattr(
+        image_rag,
+        "prepare_file_index",
+        lambda source: (events.append("embeddings") or "prepared-index"),
+    )
+    monkeypatch.setattr(
+        image_rag,
+        "persist_file_index",
+        lambda _db, _file, _prepared: 1,
+    )
 
     response = client.post(
         f"/files/{file_id}/index-image",
@@ -162,7 +157,10 @@ def test_index_image_for_rag_materializes_remote_object(monkeypatch, tmp_path):
         ),
     )
     monkeypatch.setattr(image_rag, "get_ai_vision_reply", get_vision_reply)
-    monkeypatch.setattr(image_rag, "index_file_chunks", lambda db, attachment: 2)
+    monkeypatch.setattr(image_rag, "prepare_file_index", lambda _text: "prepared-index")
+    monkeypatch.setattr(
+        image_rag, "persist_file_index", lambda _db, _attachment, _prepared: 2
+    )
 
     class FakeDB:
         def __init__(self):
@@ -192,3 +190,75 @@ def test_index_image_for_rag_materializes_remote_object(monkeypatch, tmp_path):
     )
     assert get_vision_reply.call_args.args[1] == expected_data_url
     assert file.extracted_text == "[IMAGE DESCRIPTION] مخطط تجريبي"
+
+
+def test_image_chunks_are_not_persisted_if_project_access_is_revoked_during_embeddings(
+    monkeypatch, tmp_path
+):
+    file = SimpleNamespace(
+        id=91,
+        user_id=73,
+        stored_filename="chart.png",
+        object_key="users/73/chart.png",
+        content_type="image/png",
+        extracted_text=None,
+        project_id=12,
+        workspace_id=34,
+    )
+    materialized = tmp_path / "project-image.png"
+    materialized.write_bytes(PNG_HEADER)
+
+    @contextmanager
+    def fake_materialize(*_args, **_kwargs):
+        yield materialized
+
+    monkeypatch.setattr(image_rag, "leased_materialize_file", fake_materialize)
+    monkeypatch.setattr(
+        image_rag,
+        "get_ai_vision_reply",
+        AsyncMock(return_value=AIReply(text="وصف الصورة")),
+    )
+    monkeypatch.setattr(
+        image_rag,
+        "commit_and_release_connection",
+        lambda _db: None,
+    )
+    monkeypatch.setattr(
+        image_rag,
+        "prepare_file_index",
+        lambda _text: "prepared-index",
+    )
+    persisted = []
+    monkeypatch.setattr(
+        image_rag,
+        "persist_file_index",
+        lambda *_args: persisted.append(True),
+    )
+    validations = 0
+
+    def revoke_after_embeddings(_file, _db, _reader_user_id):
+        nonlocal validations
+        validations += 1
+        if validations == 1:
+            return file
+        raise file_read_leases.FileUnavailableError("Project attachment access was revoked")
+
+    monkeypatch.setattr(image_rag, "_revalidate_project_reader", revoke_after_embeddings)
+
+    class FakeDB:
+        def commit(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    import pytest
+
+    with pytest.raises(file_read_leases.FileUnavailableError):
+        asyncio.run(image_rag.index_image_file(file, FakeDB(), "test-model", reader_user_id=8))
+
+    assert validations == 2
+    assert persisted == []
