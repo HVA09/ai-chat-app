@@ -14,6 +14,7 @@ from app.models.file_attachment import FileAttachment
 from app.models.project import WorkspaceProject
 from app.models.user import User
 from app.services.project_access import can_read_project
+from app.services.project_file_retention import lock_workspaces_for_update
 from app.services.ai_providers.base import AIReply
 from app.services.ai_service import get_ai_vision_reply
 from app.services.embeddings import EmbeddingServiceError
@@ -44,6 +45,9 @@ def _revalidate_project_reader(
         raise FileUnavailableError("Project attachment reader identity is unavailable")
 
     expected_scope = (file.workspace_id, file.project_id)
+    # Hold the same workspace serialization lock as membership revocation
+    # through the final metadata write, not merely through the ACL read.
+    lock_workspaces_for_update(db, [file.workspace_id])
     db.expire_all()
     current = (
         db.query(FileAttachment)
