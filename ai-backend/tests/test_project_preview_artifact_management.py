@@ -289,3 +289,46 @@ def test_delete_project_commits_preview_cleanup_intents_before_dispatch(
     assert db_session.query(ProjectPreviewArtifact).filter(
         ProjectPreviewArtifact.project_id == project["id"]
     ).count() == 0
+
+
+def test_delete_project_fails_closed_for_legacy_preview_without_storage_provenance(
+    client, db_session, monkeypatch
+):
+    token = _register_and_login(client, "artifact-legacy-provenance@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    workspace = client.post(
+        "/workspaces",
+        json={"name": "Legacy Preview Workspace"},
+        headers=headers,
+    ).json()
+    project = client.post(
+        "/projects",
+        json={"workspace_id": workspace["id"], "name": "Legacy Preview"},
+        headers=headers,
+    ).json()
+    artifact = ProjectPreviewArtifact(
+        project_id=project["id"],
+        artifact_id="legacy-preview-without-profile",
+        entrypoint="dist/index.html",
+        artifact_root="dist",
+        size_bytes=10,
+        file_count=1,
+        files_manifest=["dist/index.html"],
+        status="active",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        storage_profile_id=None,
+    )
+    db_session.add(artifact)
+    db_session.commit()
+
+    dispatches = []
+    monkeypatch.setattr(
+        projects_router, "dispatch_storage_cleanup", lambda: dispatches.append("wake")
+    )
+    response = client.delete(f"/projects/{project['id']}", headers=headers)
+
+    assert response.status_code == 503
+    assert dispatches == []
+    assert db_session.query(ProjectPreviewArtifact).filter(
+        ProjectPreviewArtifact.project_id == project["id"]
+    ).count() == 1
