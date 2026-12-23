@@ -275,6 +275,55 @@ def mark_file_read_lease_unresolved(
         db.close()
 
 
+def record_verified_reader_termination(
+    lease_id: str,
+    *,
+    fencing_token: int,
+    attestation_ref: str,
+    attested_by: str,
+) -> bool:
+    """Close an unresolved lease only after an external supervisor proves termination.
+
+    This is an internal recovery primitive, not an HTTP endpoint. Callers must
+    independently verify the referenced process/container termination evidence
+    before invoking it; heartbeat expiry alone is never acceptable evidence.
+    """
+    reference = attestation_ref.strip()
+    operator = attested_by.strip()
+    if not reference or len(reference) > 256:
+        raise ValueError("A bounded termination attestation reference is required")
+    if not operator or len(operator) > 128:
+        raise ValueError("A bounded attesting operator identity is required")
+    db: Session = SessionLocal()
+    now = datetime.now(timezone.utc)
+    try:
+        result = db.execute(
+            update(FileAttachmentReadLease)
+            .where(
+                FileAttachmentReadLease.id == str(lease_id),
+                FileAttachmentReadLease.status == "unresolved",
+                FileAttachmentReadLease.fencing_token == int(fencing_token),
+            )
+            .values(
+                status="released",
+                closed_at=now,
+                close_evidence="process_termination_attested",
+                termination_attestation_ref=reference,
+                termination_attested_by=operator,
+                termination_attested_at=now,
+                unresolved_at=None,
+                unresolved_reason=None,
+            )
+        )
+        db.commit()
+        return result.rowcount == 1
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def renew_file_read_lease(
     lease_id: str,
     lease_seconds: int = 900,
