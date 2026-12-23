@@ -35,6 +35,8 @@ class ActiveFileReadLeaseError(RuntimeError):
 class ReaderLeaseHandle(str):
     """Opaque lease ID carrying the monotonic fencing generation."""
 
+    fencing_token: int
+
     def __new__(cls, lease_id: str, fencing_token: int):
         value = super().__new__(cls, lease_id)
         value.fencing_token = int(fencing_token)
@@ -199,9 +201,11 @@ def release_file_read_lease(
     fencing_token: int | None = None,
     close_evidence: str = "reader_context_closed",
 ) -> None:
+    token = _lease_fencing_token(lease_id, fencing_token)
+    if token is None:
+        raise ValueError("Reader lease release requires its fencing token")
     db: Session = SessionLocal()
     try:
-        token = _lease_fencing_token(lease_id, fencing_token)
         conditions = [
             FileAttachmentReadLease.id == str(lease_id),
             FileAttachmentReadLease.status.in_(("active", "unresolved")),
@@ -234,9 +238,11 @@ def mark_file_read_lease_unresolved(
     reason: str,
 ) -> None:
     """Retain a reader record when local closure cannot be proven."""
+    token = _lease_fencing_token(lease_id, fencing_token)
+    if token is None:
+        raise ValueError("Reader lease unresolved transition requires its fencing token")
     db: Session = SessionLocal()
     try:
-        token = _lease_fencing_token(lease_id, fencing_token)
         conditions = [
             FileAttachmentReadLease.id == str(lease_id),
             FileAttachmentReadLease.status == "active",
@@ -273,6 +279,8 @@ def renew_file_read_lease(
     instant = datetime.now(timezone.utc)
     expiry = instant + timedelta(seconds=max(30, min(lease_seconds, 3600)))
     token = _lease_fencing_token(lease_id, fencing_token)
+    if token is None:
+        return False
     lease_conditions = [
         FileAttachmentReadLease.id == str(lease_id),
         FileAttachmentReadLease.status == "active",
