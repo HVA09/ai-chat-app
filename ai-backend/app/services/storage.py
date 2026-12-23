@@ -205,9 +205,14 @@ def materialize_file(object_key: str | None, fallback_path: Path) -> Iterator[Pa
             copyfileobj(source, temporary)
         yield temp_path
     finally:
-        source.close()
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+        # Always attempt temporary-file cleanup even if closing the source
+        # raises. The caller retains its Reader Lease when this context exits
+        # exceptionally, so cleanup cannot mistake this for a completed read.
+        try:
+            source.close()
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
 
 def delete_user_objects(user_id: int) -> None:
