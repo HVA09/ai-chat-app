@@ -609,6 +609,8 @@ def test_project_reader_lease_renewal_fails_after_project_access_revocation(
     db_session, monkeypatch
 ):
     """Project-scoped lease admission and each heartbeat must honor live project ACL."""
+    from uuid import uuid4
+
     from sqlalchemy.orm import sessionmaker
 
     from app.models.file_attachment import FileAttachment
@@ -626,10 +628,10 @@ def test_project_reader_lease_renewal_fails_after_project_access_revocation(
     )
     monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
 
-    owner = reader = None
-    workspace_id = file_id = None
+    owner_id = reader_id = None
+    workspace_id = project_id = file_id = None
     lease_id = None
-    suffix = __import__("uuid").uuid4().hex
+    suffix = uuid4().hex
     try:
         with session_factory() as setup_db:
             owner = User(
@@ -677,8 +679,10 @@ def test_project_reader_lease_renewal_fails_after_project_access_revocation(
             )
             setup_db.add(attachment)
             setup_db.commit()
+            owner_id = owner.id
             reader_id = reader.id
             workspace_id = workspace.id
+            project_id = project.id
             file_id = attachment.id
 
         with session_factory() as lease_db:
@@ -694,7 +698,7 @@ def test_project_reader_lease_renewal_fails_after_project_access_revocation(
         with session_factory() as revoke_db:
             lock_workspaces_for_update(revoke_db, [workspace_id])
             revoke_db.query(ProjectMember).filter(
-                ProjectMember.project_id == project.id,
+                ProjectMember.project_id == project_id,
                 ProjectMember.user_id == reader_id,
             ).delete(synchronize_session=False)
             revoke_db.commit()
@@ -717,12 +721,12 @@ def test_project_reader_lease_renewal_fails_after_project_access_revocation(
                 cleanup_db.query(Workspace).filter(
                     Workspace.id == workspace_id
                 ).delete(synchronize_session=False)
-            if owner is not None:
-                cleanup_db.query(User).filter(User.id == owner.id).delete(
+            if owner_id is not None:
+                cleanup_db.query(User).filter(User.id == owner_id).delete(
                     synchronize_session=False
                 )
-            if reader is not None:
-                cleanup_db.query(User).filter(User.id == reader.id).delete(
+            if reader_id is not None:
+                cleanup_db.query(User).filter(User.id == reader_id).delete(
                     synchronize_session=False
                 )
             cleanup_db.commit()
@@ -732,6 +736,8 @@ def test_project_reader_lease_acquisition_fails_closed_without_reader_identity(
     db_session,
 ):
     """A project attachment cannot be leased through an identity-free call path."""
+    from uuid import uuid4
+
     from sqlalchemy.orm import sessionmaker
 
     from app.models.file_attachment import FileAttachment
@@ -742,9 +748,9 @@ def test_project_reader_lease_acquisition_fails_closed_without_reader_identity(
     bind = db_session.get_bind()
     engine = bind.engine if hasattr(bind, "engine") else bind
     session_factory = sessionmaker(bind=engine, autoflush=False)
-    owner = None
+    owner_id = None
     workspace_id = file_id = None
-    suffix = __import__("uuid").uuid4().hex
+    suffix = uuid4().hex
     try:
         with session_factory() as setup_db:
             owner = User(
@@ -776,6 +782,7 @@ def test_project_reader_lease_acquisition_fails_closed_without_reader_identity(
             )
             setup_db.add(attachment)
             setup_db.commit()
+            owner_id = owner.id
             workspace_id, file_id = workspace.id, attachment.id
 
         with session_factory() as lease_db:
@@ -792,8 +799,8 @@ def test_project_reader_lease_acquisition_fails_closed_without_reader_identity(
                 cleanup_db.query(Workspace).filter(
                     Workspace.id == workspace_id
                 ).delete(synchronize_session=False)
-            if owner is not None:
-                cleanup_db.query(User).filter(User.id == owner.id).delete(
+            if owner_id is not None:
+                cleanup_db.query(User).filter(User.id == owner_id).delete(
                     synchronize_session=False
                 )
             cleanup_db.commit()
