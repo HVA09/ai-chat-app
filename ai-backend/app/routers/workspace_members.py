@@ -15,7 +15,7 @@ from app.models.project_member import ProjectMember
 from app.models.workspace import Workspace, WorkspaceMember, WorkspaceRole
 from app.models.workspace_invitation import WorkspaceInvitation
 from app.notifications import notify
-from app.services.project_file_retention import lock_workspaces_for_update
+from app.services.project_file_retention import lock_user_for_update, lock_workspaces_for_update
 from app.schemas.workspace_members import (
     WorkspaceInvitationAccept,
     WorkspaceInvitationAcceptOut,
@@ -358,6 +358,8 @@ def accept_workspace_invitation(
 
     # Accepting an admin invitation can grant project-reader rights; serialize
     # it with every project-scoped attachment lease admission and heartbeat.
+    if not lock_user_for_update(db, current_user.id):
+        raise HTTPException(status_code=404, detail="الحساب غير متاح")
     invitation_workspace_id = invitation.workspace_id
     lock_workspaces_for_update(db, [invitation_workspace_id])
     db.expire_all()
