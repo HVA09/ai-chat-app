@@ -15,6 +15,9 @@ from app.database import SessionLocal, commit_and_release_connection
 from app.models.file_attachment import FileAttachment
 from app.models.file_attachment_read_lease import FileAttachmentReadLease
 from app.models.user import User
+from app.models.project import WorkspaceProject
+from app.services.project_access import can_read_project
+from app.services.project_file_retention import lock_workspaces_for_update
 
 
 class FileUnavailableError(RuntimeError):
@@ -25,13 +28,41 @@ class ActiveFileReadLeaseError(RuntimeError):
     """Physical cleanup must wait for an active reader."""
 
 
-def acquire_file_read_lease(file_id: int, db: Session, lease_seconds: int = 900) -> str:
-    """Acquire a bounded lease in the request transaction under the delete row lock."""
+def _require_project_reader(
+    attachment: FileAttachment,
+    reader_user_id: int | None,
+    db: Session,
+) -> None:
+    """Revalidate project-scoped attachment access while its workspace is serialized."""
+    if attachment.project_id is None:
+        return
+    if attachment.workspace_id is None or reader_user_id is None:
+        raise FileUnavailableError("Project attachment reader identity is unavailable")
+    project = (
+        db.query(WorkspaceProject)
+        .filter(
+            WorkspaceProject.id == attachment.project_id,
+            WorkspaceProject.workspace_id == attachment.workspace_id,
+        )
+        .populate_existing()
+        .first()
+    )
+    reader = db.get(User, reader_user_id)
+    if project is None or reader is None or not can_read_project(project, reader, db):
+        raise FileUnavailableError("Project attachment is unavailable for reading")
+
+
+def acquire_file_read_lease(
+    file_id: int,
+    db: Session,
+    lease_seconds: int = 900,
+    *,
+    reader_user_id: int | None = None,
+) -> str:
+    """Acquire a bounded lease under User -> Workspace -> FileAttachment locks."""
     lease_id = str(uuid4())
     # Account deletion takes the User row lock before it cascades attachment
-    # metadata. Take that same lock first so a reader cannot slip between the
-    # account-delete flush and its commit. The owner lookup is only a hint:
-    # revalidate the attachment after acquiring the owner lock.
+    # metadata. The owner lookup is only a hint; revalidate after locking.
     owner_id = (
         db.query(FileAttachment.user_id)
         .filter(FileAttachment.id == file_id)
@@ -47,6 +78,23 @@ def acquire_file_read_lease(file_id: int, db: Session, lease_seconds: int = 900)
     )
     if owner_exists is None:
         raise FileUnavailableError("File is unavailable for reading")
+
+    # Discover the workspace only after the owner lock, then serialize the
+    # authorization decision with project/workspace membership mutations.
+    scope = (
+        db.query(FileAttachment.workspace_id, FileAttachment.project_id)
+        .filter(FileAttachment.id == file_id, FileAttachment.user_id == owner_id)
+        .first()
+    )
+    if scope is None:
+        raise FileUnavailableError("File is unavailable for reading")
+    workspace_id, project_id = scope
+    if project_id is not None:
+        if workspace_id is None or reader_user_id is None:
+            raise FileUnavailableError("Project attachment reader identity is unavailable")
+        lock_workspaces_for_update(db, [workspace_id])
+        db.expire_all()
+
     attachment = (
         db.query(FileAttachment)
         .filter(FileAttachment.id == file_id, FileAttachment.user_id == owner_id)
@@ -56,6 +104,7 @@ def acquire_file_read_lease(file_id: int, db: Session, lease_seconds: int = 900)
     )
     if attachment is None or attachment.deletion_status != "available":
         raise FileUnavailableError("File is unavailable for reading")
+    _require_project_reader(attachment, reader_user_id, db)
     db.add(
         FileAttachmentReadLease(
             id=lease_id,
@@ -80,23 +129,87 @@ def release_file_read_lease(lease_id: str) -> None:
         db.close()
 
 
-def renew_file_read_lease(lease_id: str, lease_seconds: int = 900) -> bool:
-    """Renew only the matching lease while it is still valid; stale owners cannot revive it."""
+def renew_file_read_lease(
+    lease_id: str,
+    lease_seconds: int = 900,
+    *,
+    reader_user_id: int | None = None,
+) -> bool:
+    """Renew a live lease, rechecking project ACL under the workspace row lock."""
     db: Session = SessionLocal()
     instant = datetime.now(timezone.utc)
     expiry = instant + timedelta(seconds=max(30, min(lease_seconds, 3600)))
     try:
-        # A heartbeat must fail well before its 15-minute lease can expire.
-        # The engine also bounds pool checkout and PostgreSQL connection setup.
         if db.get_bind().dialect.name == "postgresql":
             db.execute(text("SET LOCAL statement_timeout = '10s'"))
-        result = db.execute(
-            update(FileAttachmentReadLease)
-            .where(FileAttachmentReadLease.id == lease_id, FileAttachmentReadLease.expires_at > instant)
-            .values(expires_at=expiry)
+
+        scope = (
+            db.query(FileAttachmentReadLease.file_attachment_id,
+                     FileAttachment.project_id,
+                     FileAttachment.workspace_id)
+            .join(FileAttachment, FileAttachment.id == FileAttachmentReadLease.file_attachment_id)
+            .filter(
+                FileAttachmentReadLease.id == lease_id,
+                FileAttachmentReadLease.expires_at > instant,
+            )
+            .first()
         )
+        if scope is None:
+            db.rollback()
+            return False
+        file_id, project_id, workspace_id = scope
+        if project_id is not None:
+            if workspace_id is None or reader_user_id is None:
+                db.rollback()
+                return False
+            lock_workspaces_for_update(db, [workspace_id])
+            db.expire_all()
+            lease = (
+                db.query(FileAttachmentReadLease)
+                .filter(
+                    FileAttachmentReadLease.id == lease_id,
+                    FileAttachmentReadLease.expires_at > instant,
+                )
+                .populate_existing()
+                .first()
+            )
+            attachment = (
+                db.query(FileAttachment)
+                .filter(
+                    FileAttachment.id == file_id,
+                    FileAttachment.project_id == project_id,
+                    FileAttachment.workspace_id == workspace_id,
+                    FileAttachment.deletion_status == "available",
+                )
+                .populate_existing()
+                .first()
+            )
+            if lease is None or attachment is None:
+                db.rollback()
+                return False
+            _require_project_reader(attachment, reader_user_id, db)
+            result = db.execute(
+                update(FileAttachmentReadLease)
+                .where(
+                    FileAttachmentReadLease.id == lease_id,
+                    FileAttachmentReadLease.expires_at > instant,
+                )
+                .values(expires_at=expiry)
+            )
+        else:
+            result = db.execute(
+                update(FileAttachmentReadLease)
+                .where(
+                    FileAttachmentReadLease.id == lease_id,
+                    FileAttachmentReadLease.expires_at > instant,
+                )
+                .values(expires_at=expiry)
+            )
         db.commit()
         return result.rowcount == 1
+    except FileUnavailableError:
+        db.rollback()
+        return False
     except Exception:
         db.rollback()
         raise
@@ -105,7 +218,13 @@ def renew_file_read_lease(lease_id: str, lease_seconds: int = 900) -> bool:
 
 
 
-def stream_file_with_lease(body, lease_id: str, heartbeat_interval: float = 30.0) -> Iterator[bytes]:
+def stream_file_with_lease(
+    body,
+    lease_id: str,
+    heartbeat_interval: float = 30.0,
+    *,
+    reader_user_id: int | None = None,
+) -> Iterator[bytes]:
     """Keep a lease alive independently of storage reads and client backpressure."""
     stopped = Event()
     lease_lost = Event()
@@ -113,7 +232,12 @@ def stream_file_with_lease(body, lease_id: str, heartbeat_interval: float = 30.0
     def heartbeat() -> None:
         while not stopped.wait(heartbeat_interval):
             try:
-                if not renew_file_read_lease(lease_id):
+                renewed = (
+                    renew_file_read_lease(lease_id)
+                    if reader_user_id is None
+                    else renew_file_read_lease(lease_id, reader_user_id=reader_user_id)
+                )
+                if not renewed:
                     lease_lost.set()
                     close = getattr(body, "close", None)
                     if callable(close):
@@ -163,9 +287,13 @@ def leased_materialize_file(
     attachment: FileAttachment,
     db: Session,
     fallback_path: Path,
+    *,
+    reader_user_id: int | None = None,
 ) -> Iterator[Path]:
     """Protect storage reads until the attachment has been materialized and consumed."""
-    lease_id = acquire_file_read_lease(attachment.id, db)
+    lease_id = acquire_file_read_lease(
+        attachment.id, db, reader_user_id=reader_user_id
+    )
     try:
         # Persist the lease before any potentially slow object-storage operation.
         commit_and_release_connection(db)
