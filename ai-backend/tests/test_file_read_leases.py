@@ -1013,7 +1013,8 @@ def test_project_reader_heartbeat_serializes_with_concurrent_grant_revocation(
         finally:
             allow_heartbeat_commit.set()
             heartbeat_thread.join(timeout=10)
-            revoke_thread.join(timeout=10)
+            if revoke_thread.ident is not None:
+                revoke_thread.join(timeout=10)
 
         monkeypatch.setattr(
             file_read_leases, "can_read_project", original_can_read_project
