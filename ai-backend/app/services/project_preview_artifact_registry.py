@@ -36,7 +36,6 @@ def register_preview_artifact(
     size_bytes: int,
     file_paths: list[str],
 ) -> None:
-    now = datetime.now(timezone.utc)
     storage_profile = get_or_create_active_storage_profile(db)
     existing = (
         db.query(ProjectPreviewArtifact)
