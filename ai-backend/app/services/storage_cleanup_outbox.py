@@ -79,9 +79,15 @@ def dispatch_storage_cleanup() -> None:
 def enqueue_preview_artifact_cleanup(db: Session, project_id: int, artifact) -> int:
     """Persist one idempotent delete-file intent per preview object in the caller transaction."""
     from app.services.project_preview_artifacts import _object_key, _safe_zip_path
-    from app.services.storage_profiles import get_or_create_active_storage_profile
 
-    profile = get_or_create_active_storage_profile(db)
+    # The backend identity must come from publication time, not today's config.
+    # Legacy artifacts without provenance fail closed rather than risk deleting
+    # a same-named object from a different active bucket/backend.
+    if not artifact.storage_profile_id:
+        raise RuntimeError(
+            "Preview artifact has no persisted storage provenance; cleanup requires reconciliation"
+        )
+
     queued = 0
     for manifest_path in artifact.files_manifest or []:
         safe_path = _safe_zip_path(manifest_path)
@@ -90,7 +96,7 @@ def enqueue_preview_artifact_cleanup(db: Session, project_id: int, artifact) -> 
             db,
             object_key,
             Path(settings.UPLOAD_DIR) / object_key,
-            storage_profile_id=profile.id,
+            storage_profile_id=artifact.storage_profile_id,
         )
         queued += 1
     return queued
