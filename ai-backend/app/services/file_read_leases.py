@@ -316,7 +316,7 @@ def record_verified_reader_termination(
             update(FileAttachmentReadLease)
             .where(
                 FileAttachmentReadLease.id == str(lease_id),
-                FileAttachmentReadLease.status == "unresolved",
+                FileAttachmentReadLease.status.in_(("active", "unresolved")),
                 FileAttachmentReadLease.fencing_token == int(fencing_token),
             )
             .values(
