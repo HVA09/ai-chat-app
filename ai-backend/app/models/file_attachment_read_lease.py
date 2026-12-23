@@ -15,6 +15,11 @@ class FileAttachmentReadLease(Base):
         Index("ix_file_attachment_read_leases_user_expiry", "user_id", "expires_at"),
         Index("ix_file_attachment_read_leases_file_status", "file_attachment_id", "status"),
         Index("ix_file_attachment_read_leases_user_status", "user_id", "status"),
+        Index(
+            "ix_file_attachment_read_leases_reader_instance_status",
+            "reader_instance_id",
+            "status",
+        ),
         CheckConstraint(
             "status IN ('active', 'unresolved', 'released')",
             name="ck_file_attachment_read_leases_status",
