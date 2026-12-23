@@ -39,12 +39,14 @@ def _revalidate_project_reader(
     reader_user_id: int | None,
 ) -> FileAttachment:
     """Do not persist provider output after project access or file scope changes."""
-    if file.project_id is None:
+    project_id = getattr(file, "project_id", None)
+    workspace_id = getattr(file, "workspace_id", None)
+    if project_id is None:
         return file
-    if file.workspace_id is None or reader_user_id is None:
+    if workspace_id is None or reader_user_id is None:
         raise FileUnavailableError("Project attachment reader identity is unavailable")
 
-    expected_scope = (file.workspace_id, file.project_id)
+    expected_scope = (workspace_id, project_id)
     # Hold the same workspace serialization lock as membership revocation
     # through the final metadata write, not merely through the ACL read.
     lock_workspaces_for_update(db, [file.workspace_id])
