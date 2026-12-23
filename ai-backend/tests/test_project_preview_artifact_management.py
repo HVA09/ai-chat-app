@@ -107,7 +107,7 @@ def test_preview_artifact_registry_supersedes_previous(db_session, client, monke
     assert all(row.status == "pending" for row in cleanup_rows)
 
 
-def test_preview_artifact_routes_are_managed_and_isolated(client, monkeypatch):
+def test_preview_artifact_routes_are_managed_and_isolated(client, db_session, monkeypatch):
     owner_token = _register_and_login(client, "artifact-owner@example.com")
     owner_headers = {"Authorization": f"Bearer {owner_token}"}
     workspace = client.post(
@@ -185,12 +185,14 @@ def test_preview_artifact_routes_are_managed_and_isolated(client, monkeypatch):
 
     from app.models.storage_cleanup_outbox import StorageCleanupOutbox
     manual_delete_intents = (
-        client.app.state.db_session.query(StorageCleanupOutbox)
+        db_session.query(StorageCleanupOutbox)
         .filter(StorageCleanupOutbox.object_key.like(
             f"previews/{project['id']}/{second_artifact_id}/%"
         ))
         .all()
-    ) if hasattr(client.app.state, "db_session") else []
+    )
+    assert len(manual_delete_intents) == 1
+    assert manual_delete_intents[0].status == "pending"
 
     assert client.get(
         f"/projects/{project['id']}/preview-artifacts",
