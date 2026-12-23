@@ -438,7 +438,9 @@ def test_lease_renewal_applies_postgres_statement_timeout(monkeypatch):
 
     monkeypatch.setattr(file_read_leases, "SessionLocal", FakeSession)
 
-    assert file_read_leases.renew_file_read_lease("lease-timeout") is True
+    assert file_read_leases.renew_file_read_lease(
+        "lease-timeout", fencing_token=7
+    ) is True
     assert calls[0] == "SET LOCAL statement_timeout = '10s'"
     assert "UPDATE file_attachment_read_leases" in calls[1]
 
@@ -1650,7 +1652,7 @@ def test_release_transitions_lease_to_terminal_state_without_deleting_evidence(
         setup_db.commit()
 
     file_read_leases.release_file_read_lease(
-        lease_id, close_evidence="test_close_confirmed"
+        lease_id, fencing_token=4, close_evidence="test_close_confirmed"
     )
     assert file_read_leases.has_active_file_read_leases(987654322) is False
 
