@@ -356,7 +356,7 @@ function StatsTab() {
               <div className="mt-3 grid grid-cols-3 gap-2 text-center">
                 <div className="rounded-xl bg-slate-50 p-3">
                   <p className="text-lg font-semibold text-slate-900">
-                    ${costBudget.spent_usd.toFixed(4)}
+                    ${costBudget.spent_usd === null ? "—" : costBudget.spent_usd.toFixed(4)}
                   </p>
                   <p className="text-xs text-slate-500">{t("admin.costBudgetSpent")}</p>
                 </div>
