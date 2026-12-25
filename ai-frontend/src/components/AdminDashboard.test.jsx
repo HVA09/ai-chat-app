@@ -224,4 +224,21 @@ describe("AdminDashboard", () => {
     dispatchSpy.mockRestore();
   });
 
+  it("renders unknown budget totals without crashing", async () => {
+    getCostBudget.mockResolvedValueOnce({
+      month_start: "2026-12-01",
+      budget_usd: 10,
+      spent_usd: null,
+      remaining_usd: null,
+      usage_percent: null,
+      over_budget: false,
+      unpriced_requests: 2,
+    });
+
+    render(<AdminDashboard currentUserId={1} onClose={vi.fn()} />);
+
+    expect(await screen.findByText("admin.costBudgetUnpriced:2")).toBeInTheDocument();
+    expect(screen.getByText("admin.costBudgetRemaining")).toBeInTheDocument();
+  });
+
 });
