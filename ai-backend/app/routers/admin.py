@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.audit import log_event
 from app.cache import cache_delete, cache_get, cache_set
 from app.config import settings as app_settings
-from app.services.ai_cost import estimate_cost_usd
+from app.services.ai_cost import estimate_aggregated_cost_usd
 from app.database import get_db
 from app.dependencies import require_admin
 from app.models.audit_log import AuditLog
@@ -345,8 +345,10 @@ def get_cost_usage(
             UsageLog.provider,
             UsageLog.model,
             func.count(UsageLog.id),
-            func.coalesce(func.sum(UsageLog.input_tokens), 0),
-            func.coalesce(func.sum(UsageLog.output_tokens), 0),
+            func.sum(UsageLog.input_tokens),
+            func.sum(UsageLog.output_tokens),
+            func.count(UsageLog.input_tokens),
+            func.count(UsageLog.output_tokens),
         )
         .filter(
             UsageLog.created_at >= since,
@@ -359,9 +361,13 @@ def get_cost_usage(
     )
 
     results = []
-    for provider, model, requests, input_tokens, output_tokens in rows:
-        input_cost, output_cost, total_cost = estimate_cost_usd(
-            provider, model, input_tokens, output_tokens
+    for (
+        provider, model, requests, input_tokens, output_tokens,
+        input_count, output_count,
+    ) in rows:
+        input_cost, output_cost, total_cost = estimate_aggregated_cost_usd(
+            provider, model, input_tokens, output_tokens,
+            requests, input_count, output_count,
         )
         results.append(
             CostUsageStat(
@@ -386,8 +392,10 @@ def _cost_totals_since(db: Session, since: datetime) -> tuple[float, int, bool]:
             UsageLog.provider,
             UsageLog.model,
             func.count(UsageLog.id),
-            func.coalesce(func.sum(UsageLog.input_tokens), 0),
-            func.coalesce(func.sum(UsageLog.output_tokens), 0),
+            func.sum(UsageLog.input_tokens),
+            func.sum(UsageLog.output_tokens),
+            func.count(UsageLog.input_tokens),
+            func.count(UsageLog.output_tokens),
         )
         .filter(
             UsageLog.created_at >= since,
@@ -401,9 +409,13 @@ def _cost_totals_since(db: Session, since: datetime) -> tuple[float, int, bool]:
     spent = 0.0
     unpriced_requests = 0
     priced_any = False
-    for provider, model, requests, input_tokens, output_tokens in rows:
-        _, _, total_cost = estimate_cost_usd(
-            provider, model, input_tokens, output_tokens
+    for (
+        provider, model, requests, input_tokens, output_tokens,
+        input_count, output_count,
+    ) in rows:
+        _, _, total_cost = estimate_aggregated_cost_usd(
+            provider, model, input_tokens, output_tokens,
+            requests, input_count, output_count,
         )
         if total_cost is None:
             unpriced_requests += requests
@@ -424,8 +436,16 @@ def get_cost_budget(
 
     budget = float(app_settings.AI_MONTHLY_BUDGET_USD or 0)
     budget_usd = budget if budget > 0 else None
-    remaining = max(budget - spent, 0.0) if budget_usd is not None else None
-    usage_percent = round((spent / budget) * 100, 1) if budget_usd is not None else None
+    remaining = (
+        max(budget - spent, 0.0)
+        if budget_usd is not None and unpriced_requests == 0
+        else None
+    )
+    usage_percent = (
+        round((spent / budget) * 100, 1)
+        if budget_usd is not None and unpriced_requests == 0
+        else None
+    )
 
     return CostBudgetStatus(
         month_start=month_start_dt.date().isoformat(),
