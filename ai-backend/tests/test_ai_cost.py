@@ -33,6 +33,7 @@ def test_loads_complete_finite_non_negative_rates(pricing):
         {"input_per_million_usd": float("inf"), "output_per_million_usd": 3},
         {"input_per_million_usd": True, "output_per_million_usd": 3},
         {"input_per_million_usd": "1", "output_per_million_usd": 3},
+        {"input_per_million_usd": 10**1000, "output_per_million_usd": 3},
     ],
 )
 def test_rejects_incomplete_or_invalid_rate_entries(monkeypatch, entry):
