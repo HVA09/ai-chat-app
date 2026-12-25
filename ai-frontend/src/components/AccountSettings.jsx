@@ -750,7 +750,7 @@ export default function AccountSettings({
           ) : setupData ? (
             <div className="space-y-3">
               <img
-                src={`data:image/png;base64,${setupData.qr_code_base64}`}
+                src={`data:image/svg+xml;base64,${setupData.qr_code_base64}`}
                 alt={t("account.qrAlt")}
                 className="mx-auto h-40 w-40 rounded-xl border border-slate-200"
               />

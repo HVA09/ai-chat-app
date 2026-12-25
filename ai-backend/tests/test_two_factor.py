@@ -1,3 +1,5 @@
+import base64
+
 import pyotp
 
 
@@ -13,7 +15,10 @@ def test_setup_returns_secret_and_qr_code(client):
     response = client.post("/auth/2fa/setup", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 200
     assert len(response.json()["secret"]) > 0
-    assert len(response.json()["qr_code_base64"]) > 0
+    qr_svg = base64.b64decode(response.json()["qr_code_base64"])
+    assert qr_svg.lstrip().startswith(b"<?xml") or b"<svg" in qr_svg[:500]
+    assert b"<svg" in qr_svg[:1000]
+    assert b"image/png" not in qr_svg[:1000]
 
 
 def test_enable_with_correct_code_succeeds(client):

@@ -6,6 +6,7 @@ import io
 
 import pyotp
 import qrcode
+from qrcode.image.svg import SvgPathImage
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
@@ -21,9 +22,9 @@ router = APIRouter(prefix="/auth/2fa", tags=["Two-Factor Authentication"])
 
 
 def _qr_code_base64(data: str) -> str:
-    img = qrcode.make(data)
+    img = qrcode.make(data, image_factory=SvgPathImage)
     buffer = io.BytesIO()
-    img.save(buffer, format="PNG")
+    img.save(buffer)
     return base64.b64encode(buffer.getvalue()).decode()
 
 
