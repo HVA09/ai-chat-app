@@ -352,8 +352,7 @@ def get_cost_usage(
         )
         .filter(
             UsageLog.created_at >= since,
-            UsageLog.provider.is_not(None),
-            UsageLog.model.is_not(None),
+            ~UsageLog.endpoint.like("/chat/tool/%"),
         )
         .group_by(UsageLog.provider, UsageLog.model)
         .order_by(func.count(UsageLog.id).desc(), UsageLog.provider.asc(), UsageLog.model.asc())
@@ -371,8 +370,8 @@ def get_cost_usage(
         )
         results.append(
             CostUsageStat(
-                provider=provider,
-                model=model,
+                provider=provider or "unknown",
+                model=model or "unknown",
                 requests=requests,
                 input_tokens=input_tokens or 0,
                 output_tokens=output_tokens or 0,
@@ -399,8 +398,7 @@ def _cost_totals_since(db: Session, since: datetime) -> tuple[float, int, bool]:
         )
         .filter(
             UsageLog.created_at >= since,
-            UsageLog.provider.is_not(None),
-            UsageLog.model.is_not(None),
+            ~UsageLog.endpoint.like("/chat/tool/%"),
         )
         .group_by(UsageLog.provider, UsageLog.model)
         .all()
