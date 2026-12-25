@@ -55,10 +55,8 @@ def test_invalid_or_unknown_token_counts_return_unknown_cost(pricing, tokens):
 
 
 def test_calculates_cost_for_valid_rates_and_token_counts(pricing):
-    assert estimate_cost_usd("test", "model", 100_000, 100_000) == (
-        0.1,
-        0.3,
-        0.4,
+    assert estimate_cost_usd("test", "model", 100_000, 100_000) == pytest.approx(
+        (0.1, 0.3, 0.4)
     )
 
 
