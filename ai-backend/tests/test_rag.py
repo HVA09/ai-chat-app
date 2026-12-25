@@ -85,7 +85,7 @@ def test_chat_uses_retrieved_rag_context(client, monkeypatch, db_session):
     monkeypatch.setattr(
         chat_router_module,
         "get_ai_reply",
-        AsyncMock(return_value=type("Reply", (), {"text": "تهيئة", "input_tokens": 1, "output_tokens": 1})()),
+        AsyncMock(return_value=type("Reply", (), {"text": "تهيئة", "input_tokens": 1, "output_tokens": 1, "provider": "openai"})()),
     )
     first = client.post("/chat", json={"message": "ابدأ محادثة"}, headers=headers)
     conversation_id = first.json()["conversation_id"]
@@ -118,7 +118,7 @@ def test_chat_uses_retrieved_rag_context(client, monkeypatch, db_session):
     )
     db_session.commit()
 
-    mock_reply = AsyncMock(return_value=type("Reply", (), {"text": "رد", "input_tokens": 1, "output_tokens": 1})())
+    mock_reply = AsyncMock(return_value=type("Reply", (), {"text": "رد", "input_tokens": 1, "output_tokens": 1, "provider": "openai"})())
     monkeypatch.setattr(chat_router_module, "get_ai_reply", mock_reply)
     monkeypatch.setattr(
         chat_router_module,
