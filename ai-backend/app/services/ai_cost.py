@@ -64,6 +64,26 @@ def get_model_pricing(provider: str | None, model: str | None) -> dict[str, floa
     return pricing.get(f"{provider.strip().lower()}:{model.strip().lower()}")
 
 
+def estimate_aggregated_cost_usd(
+    provider: str | None,
+    model: str | None,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    usage_count: int,
+    input_token_count: int,
+    output_token_count: int,
+) -> tuple[float | None, float | None, float | None]:
+    """Estimate a grouped total only when every usage row has both token counts."""
+    if (
+        not isinstance(usage_count, int)
+        or isinstance(usage_count, bool)
+        or usage_count <= 0
+        or input_token_count != usage_count
+        or output_token_count != usage_count
+    ):
+        return None, None, None
+    return estimate_cost_usd(provider, model, input_tokens, output_tokens)
+
 def estimate_cost_usd(
     provider: str | None,
     model: str | None,
