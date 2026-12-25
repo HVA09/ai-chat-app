@@ -1609,6 +1609,7 @@ async def chat(
             workspace_id=conversation.workspace_id,
             endpoint="/chat",
             model=conversation.ai_model,
+            provider=reply.provider,
             input_tokens=reply.input_tokens,
             output_tokens=reply.output_tokens,
         )
