@@ -446,8 +446,8 @@ def test_cost_usage_analytics_marks_unknown_pricing(client, db_session, monkeypa
         UsageLog(
             user_id=user_id,
             endpoint="/chat",
-            provider="unknown-provider",
-            model="unknown-model",
+            provider=None,
+            model=None,
             input_tokens=100,
             output_tokens=200,
         )
