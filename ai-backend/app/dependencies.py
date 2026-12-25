@@ -260,6 +260,7 @@ def enforce_workspace_monthly_cost_budget(
         .filter(
             UsageLog.workspace_id == workspace_id,
             UsageLog.created_at >= month_start,
+            ~UsageLog.endpoint.like("/chat/tool/%"),
         )
         .group_by(UsageLog.provider, UsageLog.model)
         .all()
