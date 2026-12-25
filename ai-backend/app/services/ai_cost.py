@@ -9,11 +9,26 @@
 }
 
 لا نضع أسعارًا افتراضية لمزوّدات خارجية حتى لا نعرض تقديرات مالية غير مؤكدة.
+أي سجل سعر ناقص أو غير صالح يُعامل كسعر غير متاح، وليس كسعر مجاني.
 """
 import json
+import math
 from typing import Any
 
 from app.config import settings
+
+
+_RATE_FIELDS = ("input_per_million_usd", "output_per_million_usd")
+
+
+def _valid_rate(value: Any) -> bool:
+    """Accept finite, non-negative JSON numbers; reject booleans and coercions."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
 
 
 def _load_pricing() -> dict[str, dict[str, float]]:
@@ -29,15 +44,15 @@ def _load_pricing() -> dict[str, dict[str, float]]:
 
     pricing: dict[str, dict[str, float]] = {}
     for key, value in parsed.items():
-        if not isinstance(key, str) or not isinstance(value, dict):
+        if not isinstance(key, str) or not key.strip() or not isinstance(value, dict):
             continue
-        try:
-            pricing[key.strip().lower()] = {
-                "input_per_million_usd": float(value.get("input_per_million_usd", 0) or 0),
-                "output_per_million_usd": float(value.get("output_per_million_usd", 0) or 0),
-            }
-        except (TypeError, ValueError):
+        # Both rates must be explicitly present and valid. Missing values must
+        # never silently become zero, because that would understate COGS.
+        if any(field not in value or not _valid_rate(value[field]) for field in _RATE_FIELDS):
             continue
+        pricing[key.strip().lower()] = {
+            field: float(value[field]) for field in _RATE_FIELDS
+        }
     return pricing
 
 
@@ -58,6 +73,17 @@ def estimate_cost_usd(
     if rates is None:
         return None, None, None
 
-    input_cost = (max(input_tokens or 0, 0) / 1_000_000) * rates["input_per_million_usd"]
-    output_cost = (max(output_tokens or 0, 0) / 1_000_000) * rates["output_per_million_usd"]
-    return input_cost, output_cost, input_cost + output_cost
+    # Unknown or invalid token counts cannot produce a defensible cost estimate.
+    token_counts = (input_tokens, output_tokens)
+    if any(
+        not isinstance(count, int) or isinstance(count, bool) or count < 0
+        for count in token_counts
+    ):
+        return None, None, None
+
+    input_cost = (input_tokens / 1_000_000) * rates["input_per_million_usd"]
+    output_cost = (output_tokens / 1_000_000) * rates["output_per_million_usd"]
+    total_cost = input_cost + output_cost
+    if not all(math.isfinite(cost) for cost in (input_cost, output_cost, total_cost)):
+        return None, None, None
+    return input_cost, output_cost, total_cost
