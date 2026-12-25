@@ -225,7 +225,7 @@ describe("AdminDashboard", () => {
   });
 
   it("renders unknown budget totals without crashing", async () => {
-    getCostBudget.mockResolvedValueOnce({
+    getCostBudget.mockResolvedValue({
       month_start: "2026-12-01",
       budget_usd: 10,
       spent_usd: null,
