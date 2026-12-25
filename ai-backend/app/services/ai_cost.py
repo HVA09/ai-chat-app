@@ -23,12 +23,13 @@ _RATE_FIELDS = ("input_per_million_usd", "output_per_million_usd")
 
 def _valid_rate(value: Any) -> bool:
     """Accept finite, non-negative JSON numbers; reject booleans and coercions."""
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value >= 0
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        normalized = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+    return math.isfinite(normalized) and normalized >= 0
 
 
 def _load_pricing() -> dict[str, dict[str, float]]:
@@ -80,10 +81,12 @@ def estimate_cost_usd(
         for count in token_counts
     ):
         return None, None, None
-
-    input_cost = (input_tokens / 1_000_000) * rates["input_per_million_usd"]
-    output_cost = (output_tokens / 1_000_000) * rates["output_per_million_usd"]
-    total_cost = input_cost + output_cost
+    try:
+        input_cost = (input_tokens / 1_000_000) * rates["input_per_million_usd"]
+        output_cost = (output_tokens / 1_000_000) * rates["output_per_million_usd"]
+        total_cost = input_cost + output_cost
+    except OverflowError:
+        return None, None, None
     if not all(math.isfinite(cost) for cost in (input_cost, output_cost, total_cost)):
         return None, None, None
     return input_cost, output_cost, total_cost
