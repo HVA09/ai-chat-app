@@ -208,9 +208,6 @@ def enforce_ai_cost_budget(
             )
         spent += total_cost
 
-    if not priced_any:
-        return current_user
-
     if spent >= budget:
         remaining = max(budget - spent, 0.0)
         logger.warning(
@@ -284,7 +281,7 @@ def enforce_workspace_monthly_cost_budget(
             )
         spent += total_cost
 
-    if priced_any and spent >= budget:
+    if rows and spent >= budget:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=(
