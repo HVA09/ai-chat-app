@@ -184,7 +184,10 @@ def enforce_ai_cost_budget(
             func.count(UsageLog.input_tokens),
             func.count(UsageLog.output_tokens),
         )
-        .filter(UsageLog.created_at >= month_start)
+        .filter(
+            UsageLog.created_at >= month_start,
+            ~UsageLog.endpoint.like("/chat/tool/%"),
+        )
         .group_by(UsageLog.provider, UsageLog.model)
         .all()
     )
