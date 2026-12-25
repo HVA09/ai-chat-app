@@ -67,3 +67,31 @@ def test_zero_rates_are_valid_only_when_explicit(monkeypatch):
         '{"test:model":{"input_per_million_usd":0,"output_per_million_usd":0}}',
     )
     assert estimate_cost_usd("test", "model", 0, 0) == (0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    "usage_count,input_count,output_count",
+    [
+        (2, 1, 2),
+        (2, 2, 1),
+        (2, 0, 0),
+        (0, 0, 0),
+    ],
+)
+def test_aggregated_cost_rejects_missing_token_counts(
+    pricing, usage_count, input_count, output_count
+):
+    from app.services.ai_cost import estimate_aggregated_cost_usd
+
+    assert estimate_aggregated_cost_usd(
+        "test", "model", 100, 200,
+        usage_count, input_count, output_count,
+    ) == (None, None, None)
+
+
+def test_aggregated_cost_accepts_complete_usage_group(pricing):
+    from app.services.ai_cost import estimate_aggregated_cost_usd
+
+    assert estimate_aggregated_cost_usd(
+        "test", "model", 100_000, 100_000, 2, 2, 2
+    ) == pytest.approx((0.1, 0.3, 0.4))
