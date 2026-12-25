@@ -64,7 +64,7 @@ vi.mock("../lib/errors", () => ({
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
     t: (key, values) =>
-      values?.days ? `${key}:${values.days}` : key,
+      values?.days ? `${key}:${values.days}` : values?.count ? `${key}:${values.count}` : key,
   }),
 }));
 
