@@ -23,7 +23,7 @@ class WorkspaceUsageOut(BaseModel):
     total_tokens: int
     month_start: datetime
     monthly_budget_usd: float | None
-    month_spent_usd: float
+    month_spent_usd: float | None
     monthly_budget_remaining_usd: float | None
     pricing_configured: bool
     members: list[WorkspaceUsageMemberOut]
