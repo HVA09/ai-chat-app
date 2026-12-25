@@ -656,3 +656,49 @@ def test_admin_delete_rolls_back_audit_and_cleanup_outbox_when_commit_fails(
         .count()
         == 0
     )
+
+def test_cost_analytics_preserves_missing_token_usage_as_unknown(client, db_session, monkeypatch):
+    import json
+    from app.models.usage_log import UsageLog
+
+    admin_token = _register_and_login(client, "budget-missing-token-admin@example.com", admin=True)
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    user_id = client.get("/users/me", headers=headers).json()["id"]
+
+    monkeypatch.setattr(app_settings, "AI_MONTHLY_BUDGET_USD", 5.0)
+    monkeypatch.setattr(
+        app_settings,
+        "AI_PRICING_JSON",
+        json.dumps(
+            {
+                "gemini:gemini-2.5-flash": {
+                    "input_per_million_usd": 1.0,
+                    "output_per_million_usd": 2.0,
+                }
+            }
+        ),
+    )
+    db_session.add(
+        UsageLog(
+            user_id=user_id,
+            endpoint="/chat",
+            provider="gemini",
+            model="gemini-2.5-flash",
+            input_tokens=None,
+            output_tokens=200,
+        )
+    )
+    db_session.commit()
+
+    cost_response = client.get("/admin/analytics/cost?days=30", headers=headers)
+    assert cost_response.status_code == 200
+    cost_row = cost_response.json()[0]
+    assert cost_row["pricing_configured"] is False
+    assert cost_row["total_cost_usd"] is None
+
+    budget_response = client.get("/admin/analytics/budget", headers=headers)
+    assert budget_response.status_code == 200
+    budget_data = budget_response.json()
+    assert budget_data["unpriced_requests"] == 1
+    assert budget_data["remaining_usd"] is None
+    assert budget_data["usage_percent"] is None
