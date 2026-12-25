@@ -368,7 +368,7 @@ function StatsTab() {
                 </div>
                 <div className="rounded-xl bg-slate-50 p-3">
                   <p className="text-lg font-semibold text-slate-900">
-                    ${costBudget.remaining_usd.toFixed(4)}
+                    ${costBudget.remaining_usd === null ? "—" : costBudget.remaining_usd.toFixed(4)}
                   </p>
                   <p className="text-xs text-slate-500">{t("admin.costBudgetRemaining")}</p>
                 </div>
@@ -377,12 +377,12 @@ function StatsTab() {
               <div className="mt-3">
                 <div className="mb-1 flex items-center justify-between text-xs text-slate-500">
                   <span>{t("admin.costBudgetUsage")}</span>
-                  <span>{costBudget.usage_percent.toFixed(1)}%</span>
+                  <span>{costBudget.usage_percent === null ? "—" : `${costBudget.usage_percent.toFixed(1)}%`}</span>
                 </div>
                 <div className="h-2 overflow-hidden rounded-full bg-slate-100">
                   <div
                     className="h-full rounded-full bg-slate-900"
-                    style={{ width: `${Math.min(costBudget.usage_percent, 100)}%` }}
+                    style={{ width: `${Math.min(costBudget.usage_percent ?? 0, 100)}%` }}
                   />
                 </div>
               </div>
