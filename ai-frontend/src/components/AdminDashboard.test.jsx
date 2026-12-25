@@ -237,8 +237,9 @@ describe("AdminDashboard", () => {
 
     render(<AdminDashboard currentUserId={1} onClose={vi.fn()} />);
 
-    expect(await screen.findByText("admin.costBudgetUnpriced:2")).toBeInTheDocument();
+    expect(await screen.findByText("admin.costBudgetSpent")).toBeInTheDocument();
     expect(screen.getByText("admin.costBudgetRemaining")).toBeInTheDocument();
+    expect(screen.getAllByText("$—")).toHaveLength(2);
   });
 
 });
