@@ -263,3 +263,25 @@ def test_stream_without_terminal_marker_is_not_treated_as_completed(monkeypatch)
 
     with pytest.raises(AIStreamIncompleteError):
         asyncio.run(collect())
+
+
+def test_openai_stream_without_usage_keeps_terminal_state_but_no_token_counts(monkeypatch):
+    from app.services.ai_providers import openai_provider
+
+    _install_stream_client(
+        monkeypatch,
+        openai_provider,
+        [
+            'data: {"choices":[{"delta":{"content":"hello"}}]}',
+            "data: [DONE]",
+        ],
+    )
+    provider = OpenAICompatibleProvider("test-key", "https://example.test/v1", "test-model")
+
+    async def collect():
+        return [event async for event in provider.stream_reply("hello")]
+
+    events = asyncio.run(collect())
+    assert [event.text for event in events if event.text] == ["hello"]
+    assert all(event.usage is None for event in events)
+    assert AIStreamEvent(terminal=True) in events

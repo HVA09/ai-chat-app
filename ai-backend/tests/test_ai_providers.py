@@ -560,3 +560,33 @@ def test_shared_prompt_keeps_untrusted_reference_text_out_of_system_role():
     assert prepared[2] == history[2]
     assert history == original
 
+
+
+def test_stream_chat_marks_missing_provider_usage_unknown(client, monkeypatch, db_session):
+    async def fake_stream(
+        message,
+        history=None,
+        model=None,
+        on_provider_selected=None,
+        **kwargs,
+    ):
+        if on_provider_selected is not None:
+            on_provider_selected("openai", "gpt-no-usage")
+        yield "answer"
+
+    monkeypatch.setattr(chat_router_module, "stream_ai_reply", fake_stream)
+    token = _register_and_login(client, "stream-no-usage@example.com")
+    response = client.post(
+        "/chat/stream",
+        json={"message": "hello"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+    assert "event: done" in response.text
+    usage = db_session.query(UsageLog).filter_by(endpoint="/chat/stream").one()
+    assert usage.provider == "openai"
+    assert usage.model == "gpt-no-usage"
+    assert usage.input_tokens is None
+    assert usage.output_tokens is None
+    assert usage.completion_status == "unknown"
