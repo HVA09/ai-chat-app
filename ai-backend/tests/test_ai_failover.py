@@ -6,7 +6,7 @@ import pytest
 
 from app.config import settings as app_settings
 from app.services import ai_service
-from app.services.ai_providers.base import AIReply
+from app.services.ai_providers.base import AIReply, AIStreamEvent
 
 
 class FakeProvider:
@@ -24,7 +24,8 @@ class FakeProvider:
         if self.error:
             raise self.error
         for chunk in self.chunks:
-            yield chunk
+            yield AIStreamEvent(text=chunk)
+        yield AIStreamEvent(terminal=True)
 
 
 def _http_error(status_code: int) -> httpx.HTTPStatusError:
@@ -107,7 +108,7 @@ def test_stream_ai_reply_does_not_switch_after_partial_output(monkeypatch):
     fallback = FakeProvider(chunks=["B"])
 
     async def broken_stream(message, history=None):
-        yield "A"
+        yield AIStreamEvent(text="A")
         raise _http_error(503)
 
     primary.stream_reply = broken_stream
@@ -241,11 +242,13 @@ def test_stream_ai_reply_times_out_primary_first_chunk_and_uses_fallback(monkeyp
 
     async def delayed_primary_stream(message, history=None):
         await asyncio.sleep(0.25)
-        yield "primary"
+        yield AIStreamEvent(text="primary")
+        yield AIStreamEvent(terminal=True)
 
     async def delayed_fallback_stream(message, history=None):
         await asyncio.sleep(0.05)
-        yield "fallback"
+        yield AIStreamEvent(text="fallback")
+        yield AIStreamEvent(terminal=True)
 
     primary.stream_reply = delayed_primary_stream
     fallback.stream_reply = delayed_fallback_stream
@@ -274,7 +277,8 @@ def test_stream_ai_reply_bounds_primary_first_chunk_when_no_fallback(monkeypatch
 
     async def delayed_primary_stream(message, history=None):
         await asyncio.sleep(0.4)
-        yield "too late"
+        yield AIStreamEvent(text="too late")
+        yield AIStreamEvent(terminal=True)
 
     primary.stream_reply = delayed_primary_stream
 
