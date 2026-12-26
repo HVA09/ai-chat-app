@@ -501,7 +501,7 @@ def test_gemini_stream_uses_native_system_instruction_guardrails(monkeypatch):
         monkeypatch,
         gemini_provider,
         [
-            'data: {"candidates":[{"content":{"parts":[{"text":"streamed"}]}}]}',
+            'data: {"candidates":[{"content":{"parts":[{"text":"streamed"}]},"finishReason":"STOP"}]}',
         ],
     )
     provider = GeminiProvider(api_key="fake", model="gemini-test")
@@ -512,8 +512,9 @@ def test_gemini_stream_uses_native_system_instruction_guardrails(monkeypatch):
 
     async def collect():
         return [
-            part
-            async for part in provider.stream_reply("Current question", history)
+            event.text
+            async for event in provider.stream_reply("Current question", history)
+            if event.text
         ]
 
     assert asyncio.run(collect()) == ["streamed"]

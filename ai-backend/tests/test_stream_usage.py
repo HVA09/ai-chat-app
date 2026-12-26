@@ -1,11 +1,15 @@
-"""Provider streaming usage parsing and failover attribution tests."""
+"""Typed provider streaming event and usage attribution tests."""
 
 import asyncio
 
 import httpx
 import pytest
 
-from app.services.ai_providers.base import AIStreamEvent, AIStreamUsage, normalize_stream_usage
+from app.services.ai_providers.base import (
+    AIStreamEvent,
+    AIStreamUsage,
+    normalize_stream_usage,
+)
 from app.services.ai_providers.anthropic_provider import AnthropicProvider
 from app.services.ai_providers.gemini_provider import GeminiProvider
 from app.services.ai_providers.openai_provider import OpenAICompatibleProvider
@@ -49,7 +53,7 @@ def _install_stream_client(monkeypatch, provider_module, lines):
     return captured
 
 
-def test_openai_compatible_stream_parses_terminal_usage_and_requests_it(monkeypatch):
+def test_openai_compatible_stream_emits_usage_and_terminal_events(monkeypatch):
     from app.services.ai_providers import openai_provider
 
     captured = _install_stream_client(
@@ -62,20 +66,18 @@ def test_openai_compatible_stream_parses_terminal_usage_and_requests_it(monkeypa
         ],
     )
     provider = OpenAICompatibleProvider("test-key", "https://example.test/v1", "test-model")
-    usage = []
 
     async def collect():
-        return [
-            event.text
-            async for event in provider.stream_reply("hello")
-            if event.text
-        ]
+        return [event async for event in provider.stream_reply("hello")]
 
-    assert asyncio.run(collect()) == ["hello"]
+    events = asyncio.run(collect())
+    assert [event.text for event in events if event.text] == ["hello"]
+    assert AIStreamEvent(usage=AIStreamUsage(13, 8)) in events
+    assert AIStreamEvent(terminal=True) in events
     assert captured["payload"]["stream_options"] == {"include_usage": True}
 
 
-def test_anthropic_stream_combines_message_start_and_delta_usage(monkeypatch):
+def test_anthropic_stream_emits_input_output_usage_and_terminal_events(monkeypatch):
     from app.services.ai_providers import anthropic_provider
 
     _install_stream_client(
@@ -85,44 +87,40 @@ def test_anthropic_stream_combines_message_start_and_delta_usage(monkeypatch):
             'data: {"type":"message_start","message":{"usage":{"input_tokens":21}}}',
             'data: {"type":"content_block_delta","delta":{"text":"hello"}}',
             'data: {"type":"message_delta","usage":{"output_tokens":5}}',
+            'data: {"type":"message_stop"}',
         ],
     )
     provider = AnthropicProvider("test-key", "claude-test")
-    usage = []
 
     async def collect():
-        return [
-            event.text
-            async for event in provider.stream_reply("hello")
-            if event.text
-        ]
+        return [event async for event in provider.stream_reply("hello")]
 
-    assert asyncio.run(collect()) == ["hello"]
-    assert True
+    events = asyncio.run(collect())
+    assert [event.text for event in events if event.text] == ["hello"]
+    assert AIStreamEvent(usage=AIStreamUsage(21, None)) in events
+    assert AIStreamEvent(usage=AIStreamUsage(None, 5)) in events
+    assert AIStreamEvent(terminal=True) in events
 
 
-def test_native_gemini_stream_parses_usage_metadata(monkeypatch):
+def test_native_gemini_stream_emits_usage_and_terminal_events(monkeypatch):
     from app.services.ai_providers import gemini_provider
 
     _install_stream_client(
         monkeypatch,
         gemini_provider,
         [
-            'data: {"candidates":[{"content":{"parts":[{"text":"hello"}]}}],"usageMetadata":{"promptTokenCount":17,"candidatesTokenCount":4}}'
+            'data: {"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":17,"candidatesTokenCount":4}}'
         ],
     )
     provider = GeminiProvider("test-key", "gemini-test")
-    usage = []
 
     async def collect():
-        return [
-            event.text
-            async for event in provider.stream_reply("hello")
-            if event.text
-        ]
+        return [event async for event in provider.stream_reply("hello")]
 
-    assert asyncio.run(collect()) == ["hello"]
-    assert True
+    events = asyncio.run(collect())
+    assert [event.text for event in events if event.text] == ["hello"]
+    assert AIStreamEvent(usage=AIStreamUsage(17, 4)) in events
+    assert AIStreamEvent(terminal=True) in events
 
 
 @pytest.mark.parametrize(
@@ -139,29 +137,26 @@ def test_stream_usage_preserves_valid_side_when_other_side_is_malformed():
     )
 
 
-def test_stream_failover_attributes_usage_to_the_provider_that_emitted_output(monkeypatch):
+def test_stream_failover_attributes_usage_to_the_provider_that_completed_output(monkeypatch):
     from app.config import settings
     from app.services import ai_service
 
     class FakeProvider:
-        def __init__(self, fail=False):
+        def __init__(self, fail=False, model="model"):
             self.fail = fail
+            self.model = model
 
-        def stream_reply(self, message, history=None, on_usage=None):
+        def stream_reply(self, message, history=None):
             async def generate():
                 if self.fail:
                     raise httpx.ReadTimeout("primary timed out")
-                if self.fail:
-                    return
                 yield AIStreamEvent(usage=AIStreamUsage(input_tokens=6, output_tokens=2))
                 yield AIStreamEvent(text="fallback")
                 yield AIStreamEvent(terminal=True)
             return generate()
 
-    primary = FakeProvider(fail=True)
-    primary.model = "primary-model"
-    fallback = FakeProvider()
-    fallback.model = "fallback-model"
+    primary = FakeProvider(fail=True, model="primary-model")
+    fallback = FakeProvider(model="fallback-model")
     monkeypatch.setattr(ai_service, "get_provider", lambda model=None: primary)
     monkeypatch.setattr(ai_service, "_get_fallback_provider", lambda model=None: fallback)
     monkeypatch.setattr(ai_service, "capture_ai_generation", lambda *args, **kwargs: None)
@@ -207,21 +202,17 @@ def test_gemini_openai_compatible_endpoint_uses_terminal_usage_parser(monkeypatc
         [
             'data: {"choices":[{"delta":{"content":"gemini"}}]}',
             'data: {"choices":[],"usage":{"prompt_tokens":22,"completion_tokens":6}}',
+            "data: [DONE]",
         ],
     )
     provider = get_provider()
-    usage_events = []
 
     async def collect():
-        return [
-            chunk
-            async for chunk in provider.stream_reply(
-                "hello",
-                on_usage=usage_events.append,
-            )
-        ]
+        return [event async for event in provider.stream_reply("hello")]
 
+    events = asyncio.run(collect())
     assert provider.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
-    assert asyncio.run(collect()) == ["gemini"]
+    assert [event.text for event in events if event.text] == ["gemini"]
+    assert AIStreamEvent(usage=AIStreamUsage(22, 6)) in events
+    assert AIStreamEvent(terminal=True) in events
     assert captured["payload"]["stream_options"] == {"include_usage": True}
-    assert usage_events == [AIStreamUsage(input_tokens=22, output_tokens=6)]
