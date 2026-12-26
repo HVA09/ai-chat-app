@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 import httpx
 
 from app.config import settings
-from app.services.ai_providers.base import AIProvider, AIReply
+from app.services.ai_providers.base import AIProvider, AIReply, report_stream_usage
 from app.services.ai_providers.instructions import SYSTEM_PROMPT
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -62,7 +62,10 @@ class GeminiProvider(AIProvider):
         )
 
     async def stream_reply(
-        self, message: str, history: list[dict[str, str]] | None = None
+        self,
+        message: str,
+        history: list[dict[str, str]] | None = None,
+        on_usage=None,
     ) -> AsyncIterator[str]:
         url = (
             f"{GEMINI_BASE_URL}/models/{self.model}:streamGenerateContent"
@@ -82,9 +85,16 @@ class GeminiProvider(AIProvider):
                     if not line.startswith("data: "):
                         continue
                     chunk = json.loads(line[len("data: ") :])
+                    usage = chunk.get("usageMetadata")
+                    if isinstance(usage, dict):
+                        report_stream_usage(
+                            on_usage,
+                            usage.get("promptTokenCount"),
+                            usage.get("candidatesTokenCount"),
+                        )
                     try:
                         text = chunk["candidates"][0]["content"]["parts"][0]["text"]
-                    except (KeyError, IndexError):
+                    except (KeyError, IndexError, TypeError):
                         continue
                     if text:
                         yield text

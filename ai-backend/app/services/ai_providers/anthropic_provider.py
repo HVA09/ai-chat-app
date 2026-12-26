@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 import httpx
 
 from app.config import settings
-from app.services.ai_providers.base import AIProvider, AIReply
+from app.services.ai_providers.base import AIProvider, AIReply, report_stream_usage
 from app.services.ai_providers.instructions import SYSTEM_PROMPT
 
 ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
@@ -67,7 +67,10 @@ class AnthropicProvider(AIProvider):
         )
 
     async def stream_reply(
-        self, message: str, history: list[dict[str, str]] | None = None
+        self,
+        message: str,
+        history: list[dict[str, str]] | None = None,
+        on_usage=None,
     ) -> AsyncIterator[str]:
         async with httpx.AsyncClient(timeout=60.0) as client:
             async with client.stream(
@@ -87,7 +90,14 @@ class AnthropicProvider(AIProvider):
                     if not line.startswith("data: "):
                         continue
                     event = json.loads(line[len("data: ") :])
-                    if event.get("type") == "content_block_delta":
+                    event_type = event.get("type")
+                    if event_type == "message_start":
+                        usage = (event.get("message") or {}).get("usage") or {}
+                        report_stream_usage(on_usage, usage.get("input_tokens"), None)
+                    elif event_type == "message_delta":
+                        usage = event.get("usage") or {}
+                        report_stream_usage(on_usage, None, usage.get("output_tokens"))
+                    elif event_type == "content_block_delta":
                         text = event.get("delta", {}).get("text")
                         if text:
                             yield text
