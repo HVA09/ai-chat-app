@@ -64,7 +64,7 @@ def test_gemini_maps_assistant_role_to_model():
 def test_stream_chat_returns_sse_events(client, monkeypatch, db_session):
     async def fake_stream(message, history=None, model=None, on_provider_selected=None, on_usage=None, **kwargs):
         if on_provider_selected is not None:
-            on_provider_selected("gemini", model or "gemini-test")
+            on_provider_selected("gemini", "gemini-stream-model")
         if on_usage is not None:
             on_usage(AIStreamUsage(input_tokens=12, output_tokens=7))
         for chunk in ["مرحبا", " بك"]:
@@ -80,7 +80,7 @@ def test_stream_chat_returns_sse_events(client, monkeypatch, db_session):
     assert "event: done" in body
     usage = db_session.query(UsageLog).filter_by(endpoint="/chat/stream").one()
     assert usage.provider == "gemini"
-    assert usage.model is not None
+    assert usage.model == "gemini-stream-model"
     assert usage.input_tokens == 12
     assert usage.output_tokens == 7
     assert usage.completion_status == "completed"

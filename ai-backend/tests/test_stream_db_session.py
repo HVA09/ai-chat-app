@@ -87,6 +87,7 @@ def test_regenerate_releases_read_transaction_before_ai_stream(
     ]
     usage = db_session.query(UsageLog).filter_by(endpoint="/chat/regenerate/stream").one()
     assert usage.provider == "anthropic"
+    assert usage.model == "claude-test"
     assert usage.input_tokens == 31
     assert usage.output_tokens == 9
     assert usage.completion_status == "completed"
@@ -135,6 +136,7 @@ def test_edit_releases_read_transaction_before_ai_stream(
     ]
     usage = db_session.query(UsageLog).filter_by(endpoint="/chat/edit/stream").one()
     assert usage.provider == "gemini"
+    assert usage.model == "gemini-test"
     assert usage.input_tokens == 28
     assert usage.output_tokens == 11
     assert usage.completion_status == "completed"

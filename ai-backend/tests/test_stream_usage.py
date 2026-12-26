@@ -188,3 +188,41 @@ def test_stream_failover_attributes_usage_to_the_provider_that_emitted_output(mo
     assert asyncio.run(collect()) == ["fallback"]
     assert selected == [("primary", "primary-model"), ("fallback", "fallback-model")]
     assert usage == [AIStreamUsage(input_tokens=6, output_tokens=2)]
+
+
+def test_gemini_openai_compatible_endpoint_uses_terminal_usage_parser(monkeypatch):
+    from app.config import settings
+    from app.services.ai_providers.factory import get_provider
+    from app.services.ai_providers import openai_provider
+
+    monkeypatch.setattr(settings, "AI_PROVIDER", "gemini")
+    monkeypatch.setattr(
+        settings,
+        "AI_API_BASE_URL",
+        "https://generativelanguage.googleapis.com/v1beta/openai/",
+    )
+    monkeypatch.setattr(settings, "AI_MODEL", "gemini-2.5-flash")
+    captured = _install_stream_client(
+        monkeypatch,
+        openai_provider,
+        [
+            'data: {"choices":[{"delta":{"content":"gemini"}}]}',
+            'data: {"choices":[],"usage":{"prompt_tokens":22,"completion_tokens":6}}',
+        ],
+    )
+    provider = get_provider()
+    usage_events = []
+
+    async def collect():
+        return [
+            chunk
+            async for chunk in provider.stream_reply(
+                "hello",
+                on_usage=usage_events.append,
+            )
+        ]
+
+    assert provider.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+    assert asyncio.run(collect()) == ["gemini"]
+    assert captured["payload"]["stream_options"] == {"include_usage": True}
+    assert usage_events == [AIStreamUsage(input_tokens=22, output_tokens=6)]

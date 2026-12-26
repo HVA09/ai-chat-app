@@ -20,7 +20,7 @@ class DisconnectingRequest:
 
 async def fake_stream(*args, on_provider_selected=None, on_usage=None, **kwargs):
     if on_provider_selected is not None:
-        on_provider_selected("anthropic", "claude-test")
+        on_provider_selected("anthropic", "claude-partial-model")
     if on_usage is not None:
         on_usage(AIStreamUsage(input_tokens=19, output_tokens=None))
     yield "first"
@@ -84,6 +84,7 @@ def test_stream_stops_and_does_not_persist_partial_response(client, db_session, 
         .one()
     )
     assert usage.provider == "anthropic"
+    assert usage.model == "claude-partial-model"
     assert usage.input_tokens == 19
     assert usage.output_tokens is None
     assert usage.completion_status == "partial"
