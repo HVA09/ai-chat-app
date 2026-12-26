@@ -2389,7 +2389,6 @@ async def regenerate_chat_stream(
         selected_model: str | None = ai_model
         stream_usage = AIStreamUsage()
         stream_started_at = time.perf_counter()
-        stream_endpoint = "/chat/regenerate/stream" if conversation_id else "/chat/edit/stream"
 
         def _on_provider_selected(provider_name: str, model_name: str) -> None:
             nonlocal selected_provider, selected_model, stream_usage
@@ -2400,7 +2399,7 @@ async def regenerate_chat_stream(
                     db,
                     user_id=user_id,
                     workspace_id=workspace_id,
-                    endpoint=stream_endpoint,
+                    endpoint="/chat/regenerate/stream",
                     model=selected_model,
                     provider=selected_provider,
                     latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
@@ -2612,7 +2611,7 @@ async def edit_chat_stream(
                     db,
                     user_id=user_id,
                     workspace_id=workspace_id,
-                    endpoint=stream_endpoint,
+                    endpoint="/chat/edit/stream",
                     model=selected_model,
                     provider=selected_provider,
                     latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
