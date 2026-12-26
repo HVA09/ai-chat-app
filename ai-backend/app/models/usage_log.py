@@ -4,7 +4,7 @@
 """
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
@@ -14,6 +14,10 @@ from app.database import Base
 class UsageLog(Base):
     __tablename__ = "usage_logs"
     __table_args__ = (
+        CheckConstraint(
+            "completion_status IN ('completed', 'partial', 'unknown')",
+            name="ck_usage_logs_completion_status",
+        ),
         # يخدم enforce_daily_ai_limit — يشتغل على كل طلب /chat، أهم استعلام بالنظام أداءً
         Index("ix_usage_logs_user_id_created_at", "user_id", "created_at"),
         Index("ix_usage_logs_workspace_id_created_at", "workspace_id", "created_at"),
@@ -39,6 +43,9 @@ class UsageLog(Base):
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="unknown", server_default="unknown"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     user = relationship("User", back_populates="usage_logs")
