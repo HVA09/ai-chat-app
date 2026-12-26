@@ -1,7 +1,7 @@
 """Persist the storage backend identity used by each preview artifact.
 
-Revision ID: 0093_preview_artifact_storage_provenance
-Revises: 0092_reader_lease_recovery_fencing
+Revision ID: 0094_preview_artifact_storage_provenance
+Revises: 0093_reader_lease_recovery_fencing
 """
 from typing import Sequence, Union
 
