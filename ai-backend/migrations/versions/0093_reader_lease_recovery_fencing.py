@@ -10,7 +10,7 @@ import sqlalchemy as sa
 
 
 revision: str = "0093_reader_lease_recovery_fencing"
-down_revision: Union[str, None] = "0091_posthog_analytics_consent"
+down_revision: Union[str, None] = "0092_usage_log_completion_status"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

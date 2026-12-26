@@ -45,7 +45,6 @@ from app.schemas.chat import (
 )
 from app.services.ai_agent import AgentModeError, extract_agent_request, run_agent
 from app.services.ai_providers.base import AIStreamUsage
-from app.services.ai_providers.base import AIStreamUsage
 from app.services.ai_service import get_ai_reply, get_ai_vision_reply, stream_ai_reply
 from app.services.embeddings import EmbeddingServiceError
 from app.services.rag import (
