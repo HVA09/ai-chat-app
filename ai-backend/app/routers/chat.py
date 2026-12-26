@@ -2048,13 +2048,15 @@ async def chat_stream(
 
     # FastAPI يُبقي اعتماديات الطلب حية حتى ينتهي مولّد StreamingResponse
     selected_provider: str | None = None
+    selected_model: str | None = conversation.ai_model
     stream_started_at = time.perf_counter()
 
-    def _on_provider_selected(provider_name: str) -> None:
-        nonlocal selected_provider, stream_usage
-        if selected_provider != provider_name:
+    def _on_provider_selected(provider_name: str, model_name: str) -> None:
+        nonlocal selected_provider, selected_model, stream_usage
+        if selected_provider != provider_name or selected_model != model_name:
             stream_usage = AIStreamUsage()
         selected_provider = provider_name
+        selected_model = model_name
 
     stream_usage = AIStreamUsage()
 
@@ -2129,7 +2131,7 @@ async def chat_stream(
                     user_id=current_user.id,
                     workspace_id=conversation.workspace_id,
                     endpoint="/chat/stream",
-                    model=conversation.ai_model,
+                    model=selected_model,
                     provider=selected_provider,
                     latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                     usage=stream_usage,
@@ -2142,7 +2144,7 @@ async def chat_stream(
                 user_id=current_user.id,
                 workspace_id=conversation.workspace_id,
                 endpoint="/chat/stream",
-                model=conversation.ai_model,
+                model=selected_model,
                 provider=selected_provider,
                 latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                 usage=stream_usage,
@@ -2163,7 +2165,7 @@ async def chat_stream(
                     user_id=current_user.id,
                     workspace_id=conversation.workspace_id,
                     endpoint="/chat/stream",
-                    model=conversation.ai_model,
+                    model=selected_model,
                     provider=selected_provider,
                     latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                     input_tokens=stream_usage.input_tokens,
@@ -2180,7 +2182,7 @@ async def chat_stream(
                 user_id=current_user.id,
                 workspace_id=conversation.workspace_id,
                 endpoint="/chat/stream",
-                model=conversation.ai_model,
+                model=selected_model,
                 provider=selected_provider,
                 latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                 usage=stream_usage,
@@ -2348,14 +2350,16 @@ async def regenerate_chat_stream(
         yield f"event: sources\ndata: {json.dumps(sources, ensure_ascii=False)}\n\n"
         full_reply = ""
         selected_provider: str | None = None
+        selected_model: str | None = ai_model
         stream_usage = AIStreamUsage()
         stream_started_at = time.perf_counter()
 
-        def _on_provider_selected(provider_name: str) -> None:
-            nonlocal selected_provider, stream_usage
-            if selected_provider != provider_name:
+        def _on_provider_selected(provider_name: str, model_name: str) -> None:
+            nonlocal selected_provider, selected_model, stream_usage
+            if selected_provider != provider_name or selected_model != model_name:
                 stream_usage = AIStreamUsage()
             selected_provider = provider_name
+            selected_model = model_name
 
         def _on_stream_usage(update: AIStreamUsage) -> None:
             nonlocal stream_usage
@@ -2420,7 +2424,7 @@ async def regenerate_chat_stream(
                     user_id=user_id,
                     workspace_id=workspace_id,
                     endpoint="/chat/regenerate/stream",
-                    model=ai_model,
+                    model=selected_model,
                     provider=selected_provider,
                     latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                     usage=stream_usage,
@@ -2433,7 +2437,7 @@ async def regenerate_chat_stream(
                 user_id=user_id,
                 workspace_id=workspace_id,
                 endpoint="/chat/regenerate/stream",
-                model=ai_model,
+                model=selected_model,
                 provider=selected_provider,
                 latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                 usage=stream_usage,
@@ -2458,7 +2462,7 @@ async def regenerate_chat_stream(
                     user_id=user_id,
                     workspace_id=workspace_id,
                     endpoint="/chat/regenerate/stream",
-                    model=ai_model,
+                    model=selected_model,
                     provider=selected_provider,
                     latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                     input_tokens=stream_usage.input_tokens,
@@ -2475,7 +2479,7 @@ async def regenerate_chat_stream(
                 user_id=user_id,
                 workspace_id=workspace_id,
                 endpoint="/chat/regenerate/stream",
-                model=ai_model,
+                model=selected_model,
                 provider=selected_provider,
                 latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                 usage=stream_usage,
@@ -2544,14 +2548,16 @@ async def edit_chat_stream(
         yield f"event: sources\ndata: {json.dumps(sources, ensure_ascii=False)}\n\n"
         full_reply = ""
         selected_provider: str | None = None
+        selected_model: str | None = ai_model
         stream_usage = AIStreamUsage()
         stream_started_at = time.perf_counter()
 
-        def _on_provider_selected(provider_name: str) -> None:
-            nonlocal selected_provider, stream_usage
-            if selected_provider != provider_name:
+        def _on_provider_selected(provider_name: str, model_name: str) -> None:
+            nonlocal selected_provider, selected_model, stream_usage
+            if selected_provider != provider_name or selected_model != model_name:
                 stream_usage = AIStreamUsage()
             selected_provider = provider_name
+            selected_model = model_name
 
         def _on_stream_usage(update: AIStreamUsage) -> None:
             nonlocal stream_usage
@@ -2616,7 +2622,7 @@ async def edit_chat_stream(
                     user_id=user_id,
                     workspace_id=workspace_id,
                     endpoint="/chat/edit/stream",
-                    model=ai_model,
+                    model=selected_model,
                     provider=selected_provider,
                     latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                     usage=stream_usage,
@@ -2629,7 +2635,7 @@ async def edit_chat_stream(
                 user_id=user_id,
                 workspace_id=workspace_id,
                 endpoint="/chat/edit/stream",
-                model=ai_model,
+                model=selected_model,
                 provider=selected_provider,
                 latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                 usage=stream_usage,
@@ -2666,7 +2672,7 @@ async def edit_chat_stream(
                     user_id=user_id,
                     workspace_id=workspace_id,
                     endpoint="/chat/edit/stream",
-                    model=ai_model,
+                    model=selected_model,
                     provider=selected_provider,
                     latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                     input_tokens=stream_usage.input_tokens,
@@ -2683,7 +2689,7 @@ async def edit_chat_stream(
                 user_id=user_id,
                 workspace_id=workspace_id,
                 endpoint="/chat/edit/stream",
-                model=ai_model,
+                model=selected_model,
                 provider=selected_provider,
                 latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                 usage=stream_usage,

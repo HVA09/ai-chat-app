@@ -160,7 +160,9 @@ def test_stream_failover_attributes_usage_to_the_provider_that_emitted_output(mo
             return generate()
 
     primary = FakeProvider(fail=True)
+    primary.model = "primary-model"
     fallback = FakeProvider()
+    fallback.model = "fallback-model"
     monkeypatch.setattr(ai_service, "get_provider", lambda model=None: primary)
     monkeypatch.setattr(ai_service, "_get_fallback_provider", lambda model=None: fallback)
     monkeypatch.setattr(ai_service, "capture_ai_generation", lambda *args, **kwargs: None)
@@ -176,11 +178,13 @@ def test_stream_failover_attributes_usage_to_the_provider_that_emitted_output(mo
             chunk
             async for chunk in ai_service.stream_ai_reply(
                 "hello",
-                on_provider_selected=selected.append,
+                on_provider_selected=lambda provider_name, model_name: selected.append(
+                    (provider_name, model_name)
+                ),
                 on_usage=usage.append,
             )
         ]
 
     assert asyncio.run(collect()) == ["fallback"]
-    assert selected == ["primary", "fallback"]
+    assert selected == [("primary", "primary-model"), ("fallback", "fallback-model")]
     assert usage == [AIStreamUsage(input_tokens=6, output_tokens=2)]

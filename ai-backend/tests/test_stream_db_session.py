@@ -61,7 +61,7 @@ def test_regenerate_releases_read_transaction_before_ai_stream(
     async def fake_stream(*_args, on_provider_selected=None, on_usage=None, **_kwargs):
         assert rollback_calls, "DB transaction must be released before AI streaming starts"
         if on_provider_selected is not None:
-            on_provider_selected("anthropic")
+            on_provider_selected("anthropic", "claude-test")
         if on_usage is not None:
             on_usage(AIStreamUsage(input_tokens=31, output_tokens=9))
         yield "Regenerated answer"
@@ -108,7 +108,7 @@ def test_edit_releases_read_transaction_before_ai_stream(
     async def fake_stream(*_args, on_provider_selected=None, on_usage=None, **_kwargs):
         assert rollback_calls, "DB transaction must be released before AI streaming starts"
         if on_provider_selected is not None:
-            on_provider_selected("gemini")
+            on_provider_selected("gemini", "gemini-test")
         if on_usage is not None:
             on_usage(AIStreamUsage(input_tokens=28, output_tokens=11))
         yield "Edited answer"

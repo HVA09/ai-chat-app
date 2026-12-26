@@ -20,7 +20,7 @@ class DisconnectingRequest:
 
 async def fake_stream(*args, on_provider_selected=None, on_usage=None, **kwargs):
     if on_provider_selected is not None:
-        on_provider_selected("anthropic")
+        on_provider_selected("anthropic", "claude-test")
     if on_usage is not None:
         on_usage(AIStreamUsage(input_tokens=19, output_tokens=None))
     yield "first"

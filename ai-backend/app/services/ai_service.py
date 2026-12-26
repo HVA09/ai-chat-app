@@ -201,7 +201,7 @@ async def stream_ai_reply(
     message: str,
     history: list[dict[str, str]] | None = None,
     model: str | None = None,
-    on_provider_selected: Callable[[str], None] | None = None,
+    on_provider_selected: Callable[[str, str], None] | None = None,
     distinct_id: str | None = None,
     session_id: str | None = None,
     on_usage: Callable[[AIStreamUsage], None] | None = None,
@@ -231,7 +231,10 @@ async def stream_ai_reply(
 
     try:
         if on_provider_selected is not None:
-            on_provider_selected(primary_provider_name)
+            on_provider_selected(
+                primary_provider_name,
+                getattr(provider, "model", None) or model or settings.AI_MODEL,
+            )
         async for chunk in _stream_provider_with_idle_timeouts(
             provider,
             message,
@@ -290,7 +293,13 @@ async def stream_ai_reply(
     )
     try:
         if on_provider_selected is not None:
-            on_provider_selected(fallback_provider_name)
+            on_provider_selected(
+                fallback_provider_name,
+                getattr(fallback, "model", None)
+                or settings.AI_FALLBACK_MODEL
+                or model
+                or settings.AI_MODEL,
+            )
         async for chunk in _stream_provider_with_idle_timeouts(
             fallback,
             message,
