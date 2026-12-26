@@ -22,6 +22,8 @@ class AIStreamUsage:
 
     input_tokens: int | None = None
     output_tokens: int | None = None
+    provider: str | None = None
+    model: str | None = None
 
 
 @dataclass(frozen=True)

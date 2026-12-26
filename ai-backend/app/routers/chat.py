@@ -101,6 +101,8 @@ def _merge_stream_usage(current: AIStreamUsage, update: AIStreamUsage) -> AIStre
         output_tokens=(
             update.output_tokens if update.output_tokens is not None else current.output_tokens
         ),
+        provider=update.provider if update.provider is not None else current.provider,
+        model=update.model if update.model is not None else current.model,
     )
 
 
@@ -2073,7 +2075,19 @@ async def chat_stream(
 
     def _on_provider_selected(provider_name: str, model_name: str) -> None:
         nonlocal selected_provider, selected_model, stream_usage
-        if selected_provider != provider_name or selected_model != model_name:
+        if selected_provider is not None and (
+            selected_provider != provider_name or selected_model != model_name
+        ):
+            _persist_interrupted_stream_usage(
+                db,
+                user_id=current_user.id,
+                workspace_id=conversation.workspace_id,
+                endpoint="/chat/stream",
+                model=selected_model,
+                provider=selected_provider,
+                latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                usage=stream_usage,
+            )
             stream_usage = AIStreamUsage()
         selected_provider = provider_name
         selected_model = model_name
@@ -2375,10 +2389,23 @@ async def regenerate_chat_stream(
         selected_model: str | None = ai_model
         stream_usage = AIStreamUsage()
         stream_started_at = time.perf_counter()
+        stream_endpoint = "/chat/regenerate/stream" if conversation_id else "/chat/edit/stream"
 
         def _on_provider_selected(provider_name: str, model_name: str) -> None:
             nonlocal selected_provider, selected_model, stream_usage
-            if selected_provider != provider_name or selected_model != model_name:
+            if selected_provider is not None and (
+                selected_provider != provider_name or selected_model != model_name
+            ):
+                _persist_interrupted_stream_usage(
+                    db,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                    endpoint=stream_endpoint,
+                    model=selected_model,
+                    provider=selected_provider,
+                    latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                    usage=stream_usage,
+                )
                 stream_usage = AIStreamUsage()
             selected_provider = provider_name
             selected_model = model_name
@@ -2578,7 +2605,19 @@ async def edit_chat_stream(
 
         def _on_provider_selected(provider_name: str, model_name: str) -> None:
             nonlocal selected_provider, selected_model, stream_usage
-            if selected_provider != provider_name or selected_model != model_name:
+            if selected_provider is not None and (
+                selected_provider != provider_name or selected_model != model_name
+            ):
+                _persist_interrupted_stream_usage(
+                    db,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                    endpoint=stream_endpoint,
+                    model=selected_model,
+                    provider=selected_provider,
+                    latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                    usage=stream_usage,
+                )
                 stream_usage = AIStreamUsage()
             selected_provider = provider_name
             selected_model = model_name

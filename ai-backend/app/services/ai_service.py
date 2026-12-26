@@ -158,6 +158,8 @@ async def _stream_provider_with_idle_timeouts(
     history: list[dict[str, str]] | None,
     first_chunk_timeout: float,
     subsequent_chunk_timeout: float,
+    provider_name: str,
+    model_name: str,
     on_usage: Callable[[AIStreamUsage], None] | None = None,
 ) -> AsyncIterator[str]:
     """Bound every provider wait below the route watchdog, preserving a failover window.
@@ -177,7 +179,14 @@ async def _stream_provider_with_idle_timeouts(
             if not isinstance(event, AIStreamEvent):
                 raise TypeError("Provider stream yielded an invalid event type.")
             if event.usage is not None and on_usage is not None:
-                on_usage(event.usage)
+                on_usage(
+                    AIStreamUsage(
+                        input_tokens=event.usage.input_tokens,
+                        output_tokens=event.usage.output_tokens,
+                        provider=provider_name,
+                        model=model_name,
+                    )
+                )
             if event.terminal:
                 saw_terminal = True
             if event.text:
@@ -240,17 +249,17 @@ async def stream_ai_reply(
     )
 
     try:
+        primary_model_name = getattr(provider, "model", None) or model or settings.AI_MODEL
         if on_provider_selected is not None:
-            on_provider_selected(
-                primary_provider_name,
-                getattr(provider, "model", None) or model or settings.AI_MODEL,
-            )
+            on_provider_selected(primary_provider_name, primary_model_name)
         async for chunk in _stream_provider_with_idle_timeouts(
             provider,
             message,
             history,
             first_chunk_timeout,
             subsequent_chunk_timeout,
+            provider_name=primary_provider_name,
+            model_name=primary_model_name,
             on_usage=on_usage,
         ):
             emitted = True
@@ -302,20 +311,22 @@ async def stream_ai_reply(
         fallback_provider_name,
     )
     try:
+        fallback_model_name = (
+            getattr(fallback, "model", None)
+            or settings.AI_FALLBACK_MODEL
+            or model
+            or settings.AI_MODEL
+        )
         if on_provider_selected is not None:
-            on_provider_selected(
-                fallback_provider_name,
-                getattr(fallback, "model", None)
-                or settings.AI_FALLBACK_MODEL
-                or model
-                or settings.AI_MODEL,
-            )
+            on_provider_selected(fallback_provider_name, fallback_model_name)
         async for chunk in _stream_provider_with_idle_timeouts(
             fallback,
             message,
             history,
             first_chunk_timeout,
             subsequent_chunk_timeout,
+            provider_name=fallback_provider_name,
+            model_name=fallback_model_name,
             on_usage=on_usage,
         ):
             output_chars += len(chunk)
