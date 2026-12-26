@@ -15,7 +15,7 @@ from app.models.project_member import ProjectMember
 from app.models.workspace import Workspace, WorkspaceMember, WorkspaceRole
 from app.models.workspace_invitation import WorkspaceInvitation
 from app.notifications import notify
-from app.services.project_file_retention import lock_workspaces_for_update
+from app.services.project_file_retention import lock_user_for_update, lock_workspaces_for_update
 from app.schemas.workspace_members import (
     WorkspaceInvitationAccept,
     WorkspaceInvitationAcceptOut,
@@ -212,6 +212,9 @@ def revoke_workspace_invitation(
     db: Session = Depends(get_db),
 ):
     _require_manager(workspace_id, current_user, db)
+    lock_workspaces_for_update(db, [workspace_id])
+    db.expire_all()
+    _require_manager(workspace_id, current_user, db)
     invitation = db.query(WorkspaceInvitation).filter(
         WorkspaceInvitation.id == invitation_id,
         WorkspaceInvitation.workspace_id == workspace_id,
@@ -241,6 +244,22 @@ def update_workspace_member_role(
 ):
     membership = _require_manager(workspace_id, current_user, db, "members.manage")
 
+    target = (
+        db.query(WorkspaceMember, User)
+        .join(User, User.id == WorkspaceMember.user_id)
+        .filter(WorkspaceMember.id == member_id, WorkspaceMember.workspace_id == workspace_id)
+        .first()
+    )
+    if not target:
+        raise HTTPException(status_code=404, detail="العضو غير موجود")
+    target_member, target_user = target
+    if target_member.role == WorkspaceRole.owner:
+        raise HTTPException(status_code=403, detail="لا يمكن تغيير دور مالك مساحة العمل")
+
+    # Serialize role downgrades/upgrades with project-scoped attachment reads.
+    lock_workspaces_for_update(db, [workspace_id])
+    db.expire_all()
+    membership = _require_manager(workspace_id, current_user, db, "members.manage")
     target = (
         db.query(WorkspaceMember, User)
         .join(User, User.id == WorkspaceMember.user_id)
@@ -334,6 +353,24 @@ def accept_workspace_invitation(
         raise HTTPException(status_code=404, detail="الدعوة غير موجودة أو تم إلغاؤها")
     if invitation.expires_at <= now:
         raise HTTPException(status_code=410, detail="انتهت صلاحية الدعوة")
+    if invitation.invited_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="هذه الدعوة مرتبطة بحساب آخر")
+
+    # Accepting an admin invitation can grant project-reader rights; serialize
+    # it with every project-scoped attachment lease admission and heartbeat.
+    if not lock_user_for_update(db, current_user.id):
+        raise HTTPException(status_code=404, detail="الحساب غير متاح")
+    invitation_workspace_id = invitation.workspace_id
+    lock_workspaces_for_update(db, [invitation_workspace_id])
+    db.expire_all()
+    invitation = db.query(WorkspaceInvitation).filter(
+        WorkspaceInvitation.token_hash == _hash_token(payload.token),
+        WorkspaceInvitation.accepted_at.is_(None),
+        WorkspaceInvitation.revoked_at.is_(None),
+        WorkspaceInvitation.expires_at > now,
+    ).first()
+    if not invitation:
+        raise HTTPException(status_code=404, detail="الدعوة غير موجودة أو تم إلغاؤها")
     if invitation.invited_user_id != current_user.id:
         raise HTTPException(status_code=403, detail="هذه الدعوة مرتبطة بحساب آخر")
 

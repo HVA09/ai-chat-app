@@ -280,7 +280,12 @@ async def _analyze_data(arguments: dict[str, Any], context: ToolContext) -> Tool
             / attachment.stored_filename
         )
         try:
-            with leased_materialize_file(attachment, context.db, fallback_path) as path:
+            with leased_materialize_file(
+                attachment,
+                context.db,
+                fallback_path,
+                reader_user_id=context.current_user.id,
+            ) as path:
                 data_file = DataFile(
                     path=path,
                     original_filename=attachment.original_filename,

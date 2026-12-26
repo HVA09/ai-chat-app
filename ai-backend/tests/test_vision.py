@@ -161,7 +161,7 @@ def test_analyze_attached_image_works_without_local_upload_copy(client, monkeypa
     materialize_calls = []
 
     @contextmanager
-    def fake_leased_materialize(attachment, _db, fallback_path):
+    def fake_leased_materialize(attachment, _db, fallback_path, **_kwargs):
         materialize_calls.append((attachment.object_key, fallback_path))
         # Simulate a Render redeploy: the ephemeral local copy no longer exists.
         fallback_path.unlink(missing_ok=True)

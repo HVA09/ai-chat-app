@@ -74,3 +74,29 @@ def dispatch_storage_cleanup() -> None:
             process_storage_cleanup_outbox.delay()
     except Exception:
         logger.exception("Could not dispatch storage cleanup worker; outbox remains pending")
+
+
+def enqueue_preview_artifact_cleanup(db: Session, project_id: int, artifact) -> int:
+    """Persist one idempotent delete-file intent per preview object in the caller transaction."""
+    from app.services.project_preview_artifacts import _object_key, _safe_zip_path
+
+    # The backend identity must come from publication time, not today's config.
+    # Legacy artifacts without provenance fail closed rather than risk deleting
+    # a same-named object from a different active bucket/backend.
+    if not artifact.storage_profile_id:
+        raise RuntimeError(
+            "Preview artifact has no persisted storage provenance; cleanup requires reconciliation"
+        )
+
+    queued = 0
+    for manifest_path in artifact.files_manifest or []:
+        safe_path = _safe_zip_path(manifest_path)
+        object_key = _object_key(project_id, artifact.artifact_id, safe_path)
+        enqueue_file_storage_cleanup(
+            db,
+            object_key,
+            Path(settings.UPLOAD_DIR) / object_key,
+            storage_profile_id=artifact.storage_profile_id,
+        )
+        queued += 1
+    return queued

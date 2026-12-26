@@ -50,9 +50,9 @@ def test_preview_artifact_registry_supersedes_previous(db_session, client, monke
         headers=headers,
     ).json()
 
-    from app.services import project_preview_artifact_registry as registry
+    from app.services import storage_cleanup_outbox
 
-    monkeypatch.setattr(registry, "cleanup_preview_artifact_objects", lambda *args, **kwargs: None)
+    monkeypatch.setattr(storage_cleanup_outbox, "dispatch_storage_cleanup", lambda: None)
 
     first = PublishedPreview(
         artifact_id="artifact-one",
@@ -95,8 +95,19 @@ def test_preview_artifact_registry_supersedes_previous(db_session, client, monke
     assert [row.artifact_id for row in rows] == ["artifact-one", "artifact-two"]
     assert [row.status for row in rows] == ["superseded", "active"]
 
+    from app.models.storage_cleanup_outbox import StorageCleanupOutbox
+    cleanup_rows = (
+        db_session.query(StorageCleanupOutbox)
+        .filter(StorageCleanupOutbox.object_key.like(f"previews/{project['id']}/artifact-one/%"))
+        .all()
+    )
+    assert [row.object_key for row in cleanup_rows] == [
+        f"previews/{project['id']}/artifact-one/dist/index.html"
+    ]
+    assert all(row.status == "pending" for row in cleanup_rows)
 
-def test_preview_artifact_routes_are_managed_and_isolated(client, monkeypatch):
+
+def test_preview_artifact_routes_are_managed_and_isolated(client, db_session, monkeypatch):
     owner_token = _register_and_login(client, "artifact-owner@example.com")
     owner_headers = {"Authorization": f"Bearer {owner_token}"}
     workspace = client.post(
@@ -171,6 +182,18 @@ def test_preview_artifact_routes_are_managed_and_isolated(client, monkeypatch):
         headers=owner_headers,
     )
     assert deleted.status_code == 204
+
+    from app.models.storage_cleanup_outbox import StorageCleanupOutbox
+    manual_delete_intents = (
+        db_session.query(StorageCleanupOutbox)
+        .filter(StorageCleanupOutbox.object_key.like(
+            f"previews/{project['id']}/{second_artifact_id}/%"
+        ))
+        .all()
+    )
+    assert len(manual_delete_intents) == 1
+    assert manual_delete_intents[0].status == "pending"
+
     assert client.get(
         f"/projects/{project['id']}/preview-artifacts",
         headers=owner_headers,
@@ -194,9 +217,12 @@ def test_preview_artifact_expires_and_is_cleaned(client, db_session, monkeypatch
         headers=headers,
     ).json()
 
+    from app.services.storage_profiles import get_or_create_active_storage_profile
+    storage_profile = get_or_create_active_storage_profile(db_session)
     expired = ProjectPreviewArtifact(
         project_id=project["id"],
         artifact_id="expired-artifact",
+        storage_profile_id=storage_profile.id,
         entrypoint="dist/index.html",
         artifact_root="dist",
         size_bytes=10,
@@ -208,12 +234,12 @@ def test_preview_artifact_expires_and_is_cleaned(client, db_session, monkeypatch
     db_session.add(expired)
     db_session.commit()
 
-    cleaned = []
-    from app.services import project_preview_artifact_registry as registry
+    dispatches = []
+    from app.services import storage_cleanup_outbox
     monkeypatch.setattr(
-        registry,
-        "cleanup_preview_artifact_objects",
-        lambda project_id, artifact: cleaned.append((project_id, artifact.artifact_id)),
+        storage_cleanup_outbox,
+        "dispatch_storage_cleanup",
+        lambda: dispatches.append("wake"),
     )
     response = client.get(
         f"/projects/{project['id']}/preview-artifacts",
@@ -221,7 +247,126 @@ def test_preview_artifact_expires_and_is_cleaned(client, db_session, monkeypatch
     )
     assert response.status_code == 200
     assert response.json()[0]["status"] == "expired"
-    assert cleaned == [(project["id"], "expired-artifact")]
+    assert dispatches == ["wake"]
+
+    from app.models.storage_cleanup_outbox import StorageCleanupOutbox
+    cleanup_rows = (
+        db_session.query(StorageCleanupOutbox)
+        .filter(StorageCleanupOutbox.object_key == (
+            f"previews/{project['id']}/expired-artifact/dist/index.html"
+        ))
+        .all()
+    )
+    assert len(cleanup_rows) == 1
+    assert cleanup_rows[0].status == "pending"
+    assert cleanup_rows[0].storage_profile_id == storage_profile.id
 
     row = db_session.get(ProjectPreviewArtifact, expired.id)
     assert row.status == "expired"
+
+
+def test_delete_project_commits_preview_cleanup_intents_before_dispatch(
+    client, db_session, monkeypatch
+):
+    from app.models.storage_cleanup_outbox import StorageCleanupOutbox
+
+    token = _register_and_login(client, "artifact-delete-outbox@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    workspace = client.post(
+        "/workspaces",
+        json={"name": "Artifact Delete Outbox"},
+        headers=headers,
+    ).json()
+    project = client.post(
+        "/projects",
+        json={"workspace_id": workspace["id"], "name": "Delete Preview"},
+        headers=headers,
+    ).json()
+
+    published = PublishedPreview(
+        artifact_id="preview-delete-001",
+        token="v1.test",
+        expires_at=int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp()),
+        entrypoint="dist/index.html",
+        file_paths=("dist/index.html", "dist/assets/app.js"),
+        size_bytes=32,
+    )
+    register_preview_artifact(
+        db_session,
+        project["id"],
+        published,
+        published.size_bytes,
+        list(published.file_paths),
+    )
+    db_session.commit()
+
+    dispatches = []
+    monkeypatch.setattr(
+        projects_router, "dispatch_storage_cleanup", lambda: dispatches.append("wake")
+    )
+
+    response = client.delete(f"/projects/{project['id']}", headers=headers)
+    assert response.status_code == 204
+    assert dispatches == ["wake"]
+
+    rows = (
+        db_session.query(StorageCleanupOutbox)
+        .filter(StorageCleanupOutbox.operation == "delete_file")
+        .order_by(StorageCleanupOutbox.object_key.asc())
+        .all()
+    )
+    expected_prefix = f"previews/{project['id']}/{published.artifact_id}/"
+    preview_rows = [row for row in rows if (row.object_key or "").startswith(expected_prefix)]
+    assert [row.object_key for row in preview_rows] == [
+        f"{expected_prefix}dist/assets/app.js",
+        f"{expected_prefix}dist/index.html",
+    ]
+    assert all(row.status == "pending" for row in preview_rows)
+    assert all(row.storage_profile_id for row in preview_rows)
+    assert all(row.fallback_path.startswith("previews/") for row in preview_rows)
+    assert db_session.query(ProjectPreviewArtifact).filter(
+        ProjectPreviewArtifact.project_id == project["id"]
+    ).count() == 0
+
+
+def test_delete_project_fails_closed_for_legacy_preview_without_storage_provenance(
+    client, db_session, monkeypatch
+):
+    token = _register_and_login(client, "artifact-legacy-provenance@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    workspace = client.post(
+        "/workspaces",
+        json={"name": "Legacy Preview Workspace"},
+        headers=headers,
+    ).json()
+    project = client.post(
+        "/projects",
+        json={"workspace_id": workspace["id"], "name": "Legacy Preview"},
+        headers=headers,
+    ).json()
+    artifact = ProjectPreviewArtifact(
+        project_id=project["id"],
+        artifact_id="legacy-preview-without-profile",
+        entrypoint="dist/index.html",
+        artifact_root="dist",
+        size_bytes=10,
+        file_count=1,
+        files_manifest=["dist/index.html"],
+        status="active",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        storage_profile_id=None,
+    )
+    db_session.add(artifact)
+    db_session.commit()
+
+    dispatches = []
+    monkeypatch.setattr(
+        projects_router, "dispatch_storage_cleanup", lambda: dispatches.append("wake")
+    )
+    response = client.delete(f"/projects/{project['id']}", headers=headers)
+
+    assert response.status_code == 503
+    assert dispatches == []
+    assert db_session.query(ProjectPreviewArtifact).filter(
+        ProjectPreviewArtifact.project_id == project["id"]
+    ).count() == 1

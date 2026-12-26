@@ -46,8 +46,14 @@ from app.services.storage_cleanup_outbox import (
     record_file_cleanup_failure,
 )
 from app.services.storage_profiles import get_or_create_active_storage_profile
-from app.services.file_read_leases import acquire_file_read_lease, release_file_read_lease, stream_file_with_lease, FileUnavailableError
-from app.services.project_access import can_edit_project
+from app.services.file_read_leases import (
+    FileUnavailableError,
+    acquire_file_read_lease,
+    advance_file_read_fence,
+    release_file_read_lease,
+    stream_file_with_lease,
+)
+from app.services.project_access import can_edit_project, can_read_project
 from app.services.project_file_retention import lock_user_for_update, lock_workspaces_for_update
 from app.services.upload_cleanup_intents import (
     enqueue_upload_cleanup_intent,
@@ -218,6 +224,22 @@ def _get_accessible_file(
     if file.deletion_status == "deletion_pending" and not include_deletion_pending:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود")
 
+    if file.project_id is not None:
+        if file.workspace_id is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود")
+        project = (
+            db.query(WorkspaceProject)
+            .filter(
+                WorkspaceProject.id == file.project_id,
+                WorkspaceProject.workspace_id == file.workspace_id,
+            )
+            .populate_existing()
+            .first()
+        )
+        if project is None or not can_read_project(project, current_user, db):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود")
+        return file
+
     if file.workspace_id is None:
         if file.user_id != current_user.id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود")
@@ -324,6 +346,11 @@ async def upload_file(
     project = None
     if project_id is not None:
         project = _get_accessible_project(project_id, current_user, db)
+        if not can_edit_project(project, current_user, db):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="لا تملك صلاحية تعديل ملفات هذا المشروع.",
+            )
         if workspace_id is not None and workspace_id != project.workspace_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -573,6 +600,16 @@ async def upload_file(
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="المشروع غير موجود",
+                )
+            # Project ACL may have changed while the request was writing to
+            # external storage. The workspace lock serializes this final check
+            # with ProjectMember and workspace-RBAC mutations.
+            if not can_edit_project(current_project, current_user, db):
+                db.rollback()
+                cleanup_unfinalized_upload()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="لم تعد تملك صلاحية تعديل ملفات هذا المشروع.",
                 )
 
     storage_profile = get_or_create_active_storage_profile(db)
@@ -869,7 +906,9 @@ def download_file(
     # The lease is acquired under the attachment row lock. Deletion marks the
     # row pending under the same lock, so exactly one operation wins this race.
     try:
-        read_lease_id = acquire_file_read_lease(file_id, db)
+        read_lease_id = acquire_file_read_lease(
+            file_id, db, reader_user_id=current_user.id
+        )
     except FileUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود") from exc
 
@@ -877,10 +916,15 @@ def download_file(
     try:
         body = open_file(attachment.object_key or f"users/{attachment.user_id}/{attachment.stored_filename}", path)
     except (FileNotFoundError, StorageError) as exc:
-        release_file_read_lease(read_lease_id)
+        release_file_read_lease(
+            read_lease_id,
+            close_evidence="storage_open_failed_before_stream",
+        )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود") from exc
 
-    leased_body = stream_file_with_lease(body, read_lease_id)
+    leased_body = stream_file_with_lease(
+        body, read_lease_id, reader_user_id=current_user.id
+    )
 
     return LeaseAwareStreamingResponse(
         leased_body,
@@ -931,12 +975,28 @@ def reindex_file_for_rag(
             detail="تعذر إنشاء embeddings للملف؛ احتفظنا بالفهرس السابق دون تغيير.",
         ) from exc
 
-    # Discard pre-provider identity-map snapshots. ACL rows and RBAC
-    # relationships may have changed while the external embeddings call ran.
-    db.expire_all()
+    # Read the lock target without locking the attachment first. Project and
+    # workspace membership mutations serialize on Workspace, so acquire that
+    # lock before FileAttachment to keep one global lock order.
+    workspace_id = (
+        db.query(FileAttachment.workspace_id)
+        .filter(FileAttachment.id == file_id)
+        .scalar()
+    )
+    if workspace_id is None and db.query(FileAttachment.id).filter(
+        FileAttachment.id == file_id
+    ).first() is None:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="الملف غير موجود",
+        )
+    if workspace_id is not None:
+        lock_workspaces_for_update(db, [workspace_id])
 
-    # Lock and refresh the row after provider I/O. Recheck both access and
-    # source text so a revoked editor or changed file cannot commit stale chunks.
+    # Discard pre-provider and pre-lock identity-map snapshots. Re-read and
+    # lock the attachment only after Workspace, then recheck ACL and source.
+    db.expire_all()
     latest = (
         db.query(FileAttachment)
         .populate_existing()
@@ -944,11 +1004,11 @@ def reindex_file_for_rag(
         .filter(FileAttachment.id == file_id)
         .first()
     )
-    if latest is None:
+    if latest is None or latest.workspace_id != workspace_id:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="الملف غير موجود",
+            detail="الملف غير موجود أو تغير نطاقه أثناء إعادة الفهرسة",
         )
 
     try:
@@ -1028,7 +1088,15 @@ async def index_image_for_rag(
     # connection before remote object storage and the vision provider.
     commit_and_release_connection(db)
     try:
-        reply, indexed_chunks = await index_image_file(attachment, db, model)
+        reply, indexed_chunks = await index_image_file(
+            attachment, db, model, reader_user_id=current_user.id
+        )
+    except FileUnavailableError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="الملف غير موجود أو لم تعد لديك صلاحية الوصول إليه",
+        ) from exc
     except (FileNotFoundError, ValueError) as exc:
         db.rollback()
         raise HTTPException(
@@ -1143,6 +1211,9 @@ def delete_file(
             file_attachment_id=attachment.id,
         )
         attachment.deletion_status = "deletion_pending"
+        # Advance the resource epoch in the same transaction as the durable
+        # delete intent. Existing reader heartbeats are fenced after commit.
+        advance_file_read_fence(db, attachment.id)
         db.add(
             AuditLog(
                 user_id=current_user.id,

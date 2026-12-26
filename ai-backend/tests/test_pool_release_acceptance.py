@@ -20,7 +20,7 @@ from app.models.file_attachment import FileAttachment
 from app.models.file_chunk import FileChunk
 from app.models.usage_log import UsageLog
 from app.models.user import User
-from app.models.workspace import Workspace
+from app.models.workspace import Workspace, WorkspaceMember, WorkspaceRole
 from app.routers import chat as chat_router_module
 from app.services.ai_providers.base import AIReply
 from app.services import image_rag, rag, storage
@@ -62,6 +62,13 @@ def _create_scenario(session_factory):
         workspace = Workspace(owner_id=user.id, name=f"Pool acceptance {suffix}")
         db.add(workspace)
         db.flush()
+        db.add(
+            WorkspaceMember(
+                workspace_id=workspace.id,
+                user_id=user.id,
+                role=WorkspaceRole.owner,
+            )
+        )
 
         conversation = Conversation(
             user_id=user.id,
@@ -452,6 +459,7 @@ def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
                         attachment,
                         db,
                         "pool-acceptance-model",
+                        reader_user_id=scenario["user_id"],
                     )
                 )
             finally:
