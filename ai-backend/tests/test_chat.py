@@ -718,7 +718,7 @@ def test_delete_user_message_removes_its_assistant_reply_and_preserves_later_tur
 def test_stream_idle_timeout_does_not_persist_partial_reply(client, monkeypatch, db_session):
     async def fake_stream(message, history=None, model=None, on_provider_selected=None, **kwargs):
         if on_provider_selected:
-            on_provider_selected("gemini")
+            on_provider_selected("gemini", model or "gemini-test")
         yield "الجزء الأول"
         await asyncio.sleep(0.05)
         yield "الجزء الثاني"

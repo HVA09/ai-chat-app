@@ -158,7 +158,7 @@ def test_chat_stream_releases_single_postgres_pool_slot_during_blocked_provider_
                 await allow_provider_to_finish.wait()
                 on_provider_selected = kwargs.get("on_provider_selected")
                 if callable(on_provider_selected):
-                    on_provider_selected("isolated-test-provider")
+                    on_provider_selected("isolated-test-provider", "isolated-test-model")
                 yield "pool-slot-available"
 
             monkeypatch.setattr(
