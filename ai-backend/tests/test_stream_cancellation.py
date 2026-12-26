@@ -196,3 +196,44 @@ def test_stream_provider_error_persists_actual_partial_usage_without_assistant(
         .all()
     )
     assert assistants == []
+
+
+def test_pre_output_fallback_preserves_partial_primary_and_completed_fallback_usage(
+    client, db_session, monkeypatch
+):
+    user = _create_stream_user(client, db_session, "stream-fallback-usage@example.com")
+
+    async def fallback_stream(*args, on_provider_selected=None, on_usage=None, **kwargs):
+        if on_provider_selected is not None:
+            on_provider_selected("openai", "gpt-primary")
+        if on_usage is not None:
+            on_usage(AIStreamUsage(input_tokens=4, output_tokens=None))
+        if on_provider_selected is not None:
+            on_provider_selected("anthropic", "claude-fallback")
+        if on_usage is not None:
+            on_usage(AIStreamUsage(input_tokens=7, output_tokens=3))
+        yield "fallback response"
+
+    monkeypatch.setattr(chat_router_module, "stream_ai_reply", fallback_stream)
+    response, body = _run_stream(user, db_session, ConnectedRequest())
+
+    assert response.media_type == "text/event-stream"
+    assert "event: done" in body
+    usage_rows = (
+        db_session.query(UsageLog)
+        .filter(UsageLog.endpoint == "/chat/stream")
+        .order_by(UsageLog.id.asc())
+        .all()
+    )
+    assert len(usage_rows) == 2
+    primary, fallback = usage_rows
+    assert primary.provider == "openai"
+    assert primary.model == "gpt-primary"
+    assert primary.input_tokens == 4
+    assert primary.output_tokens is None
+    assert primary.completion_status == "partial"
+    assert fallback.provider == "anthropic"
+    assert fallback.model == "claude-fallback"
+    assert fallback.input_tokens == 7
+    assert fallback.output_tokens == 3
+    assert fallback.completion_status == "completed"

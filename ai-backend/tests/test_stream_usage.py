@@ -150,6 +150,9 @@ def test_stream_failover_attributes_usage_to_the_provider_that_completed_output(
         def stream_reply(self, message, history=None):
             async def generate():
                 if self.fail:
+                    yield AIStreamEvent(
+                        usage=AIStreamUsage(input_tokens=2, output_tokens=None)
+                    )
                     raise httpx.ReadTimeout("primary timed out")
                 yield AIStreamEvent(usage=AIStreamUsage(input_tokens=6, output_tokens=2))
                 yield AIStreamEvent(text="fallback")
@@ -182,7 +185,20 @@ def test_stream_failover_attributes_usage_to_the_provider_that_completed_output(
 
     assert asyncio.run(collect()) == ["fallback"]
     assert selected == [("primary", "primary-model"), ("fallback", "fallback-model")]
-    assert usage == [AIStreamUsage(input_tokens=6, output_tokens=2)]
+    assert usage == [
+        AIStreamUsage(
+            input_tokens=2,
+            output_tokens=None,
+            provider="primary",
+            model="primary-model",
+        ),
+        AIStreamUsage(
+            input_tokens=6,
+            output_tokens=2,
+            provider="fallback",
+            model="fallback-model",
+        ),
+    ]
 
 
 def test_gemini_openai_compatible_endpoint_uses_terminal_usage_parser(monkeypatch):
