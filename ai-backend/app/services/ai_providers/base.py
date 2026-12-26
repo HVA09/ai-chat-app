@@ -71,8 +71,10 @@ class AIProvider(ABC):
 
     @abstractmethod
     def stream_reply(
-        self, message: str, history: list[dict[str, str]] | None = None
+        self,
+        message: str,
+        history: list[dict[str, str]] | None = None,
+        on_usage: Callable[[AIStreamUsage], None] | None = None,
     ) -> AsyncIterator[str]:
-        """يرجّع الرد على شكل أجزاء نصية تدريجيًا (streaming) — بدون عدد توكنز
-        (تتبّعه أثناء البث يختلف بصيغة لكل مزوّد، خارج نطاق هذي المرحلة)"""
+        """Yield text chunks and forward provider-reported usage updates when available."""
         raise NotImplementedError

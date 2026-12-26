@@ -3,12 +3,12 @@
 وأي مزوّد يوفر نفس الصيغة (DeepSeek مثلًا)
 """
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
 import httpx
 
 from app.config import settings
-from app.services.ai_providers.base import AIProvider, AIReply, AIToolCall, AIToolReply, report_stream_usage
+from app.services.ai_providers.base import AIStreamUsage, AIProvider, AIReply, AIToolCall, AIToolReply, report_stream_usage
 from app.services.ai_providers.instructions import with_system_prompt
 
 
@@ -138,7 +138,7 @@ class OpenAICompatibleProvider(AIProvider):
         self,
         message: str,
         history: list[dict[str, str]] | None = None,
-        on_usage=None,
+        on_usage: Callable[[AIStreamUsage], None] | None = None,
     ) -> AsyncIterator[str]:
         async with httpx.AsyncClient(timeout=60.0) as client:
             async with client.stream(

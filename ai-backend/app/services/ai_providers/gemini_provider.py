@@ -3,12 +3,12 @@
 ودور المساعد اسمه "model" مو "assistant"
 """
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
 import httpx
 
 from app.config import settings
-from app.services.ai_providers.base import AIProvider, AIReply, report_stream_usage
+from app.services.ai_providers.base import AIStreamUsage, AIProvider, AIReply, report_stream_usage
 from app.services.ai_providers.instructions import SYSTEM_PROMPT
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -65,7 +65,7 @@ class GeminiProvider(AIProvider):
         self,
         message: str,
         history: list[dict[str, str]] | None = None,
-        on_usage=None,
+        on_usage: Callable[[AIStreamUsage], None] | None = None,
     ) -> AsyncIterator[str]:
         url = (
             f"{GEMINI_BASE_URL}/models/{self.model}:streamGenerateContent"

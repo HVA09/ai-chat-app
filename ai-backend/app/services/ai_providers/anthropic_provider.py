@@ -3,12 +3,12 @@
 والرد يجي بصيغة content بدل choices
 """
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
 import httpx
 
 from app.config import settings
-from app.services.ai_providers.base import AIProvider, AIReply, report_stream_usage
+from app.services.ai_providers.base import AIStreamUsage, AIProvider, AIReply, report_stream_usage
 from app.services.ai_providers.instructions import SYSTEM_PROMPT
 
 ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
@@ -70,7 +70,7 @@ class AnthropicProvider(AIProvider):
         self,
         message: str,
         history: list[dict[str, str]] | None = None,
-        on_usage=None,
+        on_usage: Callable[[AIStreamUsage], None] | None = None,
     ) -> AsyncIterator[str]:
         async with httpx.AsyncClient(timeout=60.0) as client:
             async with client.stream(
