@@ -7,6 +7,7 @@ import pytest
 
 from app.services.ai_providers.base import (
     AIStreamEvent,
+    AIStreamIncompleteError,
     AIStreamUsage,
     normalize_stream_usage,
 )
@@ -216,3 +217,33 @@ def test_gemini_openai_compatible_endpoint_uses_terminal_usage_parser(monkeypatc
     assert AIStreamEvent(usage=AIStreamUsage(22, 6)) in events
     assert AIStreamEvent(terminal=True) in events
     assert captured["payload"]["stream_options"] == {"include_usage": True}
+
+
+def test_stream_without_terminal_marker_is_not_treated_as_completed(monkeypatch):
+    from app.config import settings
+    from app.services import ai_service
+
+    class TruncatedProvider:
+        model = "test-model"
+
+        def stream_reply(self, message, history=None):
+            async def generate():
+                yield AIStreamEvent(text="partial")
+            return generate()
+
+    provider = TruncatedProvider()
+    monkeypatch.setattr(ai_service, "get_provider", lambda model=None: provider)
+    monkeypatch.setattr(ai_service, "_get_fallback_provider", lambda model=None: None)
+    monkeypatch.setattr(ai_service, "capture_ai_generation_error", lambda *args, **kwargs: None)
+    monkeypatch.setattr(settings, "AI_PROVIDER", "test")
+    monkeypatch.setattr(settings, "AI_FALLBACK_PROVIDER", "")
+    monkeypatch.setattr(settings, "AI_STREAM_IDLE_TIMEOUT_SECONDS", 5.0)
+
+    async def collect():
+        return [
+            chunk
+            async for chunk in ai_service.stream_ai_reply("hello")
+        ]
+
+    with pytest.raises(AIStreamIncompleteError):
+        asyncio.run(collect())
