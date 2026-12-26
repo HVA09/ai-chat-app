@@ -246,3 +246,56 @@ def test_workspace_monthly_budget_blocks_ai_requests(client, db_session, monkeyp
     assert blocked.status_code == 429
     assert "ميزانية AI الشهرية لمساحة العمل" in blocked.json()["detail"]
     chat_router_module.get_ai_reply.assert_not_awaited()
+
+
+def test_workspace_monthly_budget_fails_closed_for_unknown_stream_usage(
+    client, db_session, monkeypatch
+):
+    monkeypatch.setattr(
+        app_settings,
+        "AI_PRICING_JSON",
+        '{"test:test-model":{"input_per_million_usd":1,"output_per_million_usd":3}}',
+    )
+    monkeypatch.setattr(
+        chat_router_module,
+        "get_ai_reply",
+        AsyncMock(return_value=AIReply(text="must not reach provider")),
+    )
+
+    token = _register_and_login(client, "workspace-unknown-stream@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    workspace = client.post(
+        "/workspaces",
+        json={"name": "Unknown Stream Budget"},
+        headers=headers,
+    ).json()
+    response = client.patch(
+        f"/workspaces/{workspace['id']}/budget",
+        json={"monthly_ai_budget_usd": 5.0},
+        headers=headers,
+    )
+    assert response.status_code == 200
+
+    user = client.get("/users/me", headers=headers).json()
+    db_session.add(
+        UsageLog(
+            user_id=user["id"],
+            workspace_id=workspace["id"],
+            endpoint="/chat/stream",
+            provider="test",
+            model="test-model",
+            input_tokens=None,
+            output_tokens=None,
+            completion_status="unknown",
+        )
+    )
+    db_session.commit()
+
+    blocked = client.post(
+        "/chat",
+        json={"message": "request after unknown streamed usage", "workspace_id": workspace["id"]},
+        headers=headers,
+    )
+    assert blocked.status_code == 503
+    assert "بيانات استخدام أو أسعار غير مكتملة" in blocked.json()["detail"]
+    chat_router_module.get_ai_reply.assert_not_awaited()
