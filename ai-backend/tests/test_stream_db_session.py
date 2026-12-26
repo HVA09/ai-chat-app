@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock
 from sqlalchemy.orm import Session
 
 from app.models.conversation import Message
+from app.models.usage_log import UsageLog
+from app.services.ai_providers.base import AIStreamUsage
 from app.routers import chat as chat_router_module
 from app.services.ai_providers.base import AIReply
 
@@ -56,8 +58,12 @@ def test_regenerate_releases_read_transaction_before_ai_stream(
     )
     rollback_calls = _track_session_rollback(monkeypatch)
 
-    async def fake_stream(*_args, **_kwargs):
+    async def fake_stream(*_args, on_provider_selected=None, on_usage=None, **_kwargs):
         assert rollback_calls, "DB transaction must be released before AI streaming starts"
+        if on_provider_selected is not None:
+            on_provider_selected("anthropic")
+        if on_usage is not None:
+            on_usage(AIStreamUsage(input_tokens=31, output_tokens=9))
         yield "Regenerated answer"
 
     monkeypatch.setattr(chat_router_module, "stream_ai_reply", fake_stream)
@@ -79,6 +85,11 @@ def test_regenerate_releases_read_transaction_before_ai_stream(
         "Original question",
         "Regenerated answer",
     ]
+    usage = db_session.query(UsageLog).filter_by(endpoint="/chat/regenerate/stream").one()
+    assert usage.provider == "anthropic"
+    assert usage.input_tokens == 31
+    assert usage.output_tokens == 9
+    assert usage.completion_status == "completed"
 
 
 def test_edit_releases_read_transaction_before_ai_stream(
@@ -94,8 +105,12 @@ def test_edit_releases_read_transaction_before_ai_stream(
     )
     rollback_calls = _track_session_rollback(monkeypatch)
 
-    async def fake_stream(*_args, **_kwargs):
+    async def fake_stream(*_args, on_provider_selected=None, on_usage=None, **_kwargs):
         assert rollback_calls, "DB transaction must be released before AI streaming starts"
+        if on_provider_selected is not None:
+            on_provider_selected("gemini")
+        if on_usage is not None:
+            on_usage(AIStreamUsage(input_tokens=28, output_tokens=11))
         yield "Edited answer"
 
     monkeypatch.setattr(chat_router_module, "stream_ai_reply", fake_stream)
@@ -118,3 +133,8 @@ def test_edit_releases_read_transaction_before_ai_stream(
         "Edited question",
         "Edited answer",
     ]
+    usage = db_session.query(UsageLog).filter_by(endpoint="/chat/edit/stream").one()
+    assert usage.provider == "gemini"
+    assert usage.input_tokens == 28
+    assert usage.output_tokens == 11
+    assert usage.completion_status == "completed"
