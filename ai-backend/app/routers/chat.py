@@ -81,6 +81,18 @@ def _release_db_connection_before_streaming(db: Session) -> None:
     commit_and_release_connection(db)
 
 
+def _usage_completion_status(
+    input_tokens: int | None,
+    output_tokens: int | None,
+) -> str:
+    """Only label a stream completed when both provider token counts are known."""
+    return (
+        "completed"
+        if input_tokens is not None and output_tokens is not None
+        else "unknown"
+    )
+
+
 def _merge_stream_usage(current: AIStreamUsage, update: AIStreamUsage) -> AIStreamUsage:
     return AIStreamUsage(
         input_tokens=(
@@ -296,7 +308,9 @@ async def compare_ai_models(
                 output_tokens=reply.output_tokens,
                 provider=reply.provider,
                 latency_ms=reply.latency_ms,
-                completion_status="completed",
+                completion_status=_usage_completion_status(
+                        stream_usage.input_tokens, stream_usage.output_tokens
+                    ),
             )
         )
         db.commit()
@@ -1346,7 +1360,9 @@ async def analyze_attached_image(
             output_tokens=reply.output_tokens,
             provider=reply.provider,
             latency_ms=reply.latency_ms,
-            completion_status="completed",
+            completion_status=_usage_completion_status(
+                        stream_usage.input_tokens, stream_usage.output_tokens
+                    ),
         )
     )
     db.commit()
@@ -1668,7 +1684,9 @@ async def chat(
             provider=reply.provider,
             input_tokens=reply.input_tokens,
             output_tokens=reply.output_tokens,
-            completion_status="completed",
+            completion_status=_usage_completion_status(
+                        stream_usage.input_tokens, stream_usage.output_tokens
+                    ),
         )
     )
     db.commit()
@@ -1794,7 +1812,9 @@ async def chat_stream(
                             endpoint="/chat/agent",
                             input_tokens=input_tokens,
                             output_tokens=output_tokens,
-                            completion_status="completed",
+                            completion_status=_usage_completion_status(
+                        stream_usage.input_tokens, stream_usage.output_tokens
+                    ),
                         )
                     )
                     db.commit()
@@ -2170,7 +2190,9 @@ async def chat_stream(
                     latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                     input_tokens=stream_usage.input_tokens,
                     output_tokens=stream_usage.output_tokens,
-                    completion_status="completed",
+                    completion_status=_usage_completion_status(
+                        stream_usage.input_tokens, stream_usage.output_tokens
+                    ),
                 )
             )
             db.commit()
@@ -2467,7 +2489,9 @@ async def regenerate_chat_stream(
                     latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                     input_tokens=stream_usage.input_tokens,
                     output_tokens=stream_usage.output_tokens,
-                    completion_status="completed",
+                    completion_status=_usage_completion_status(
+                        stream_usage.input_tokens, stream_usage.output_tokens
+                    ),
                 )
             )
             db.commit()
@@ -2677,7 +2701,9 @@ async def edit_chat_stream(
                     latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
                     input_tokens=stream_usage.input_tokens,
                     output_tokens=stream_usage.output_tokens,
-                    completion_status="completed",
+                    completion_status=_usage_completion_status(
+                        stream_usage.input_tokens, stream_usage.output_tokens
+                    ),
                 )
             )
             db.commit()
