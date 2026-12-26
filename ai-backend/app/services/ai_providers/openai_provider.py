@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 import httpx
 
 from app.config import settings
-from app.services.ai_providers.base import AIProvider, AIReply, AIToolCall, AIToolReply
+from app.services.ai_providers.base import AIStreamEvent, normalize_stream_usage, AIProvider, AIReply, AIToolCall, AIToolReply
 from app.services.ai_providers.instructions import with_system_prompt
 
 
@@ -135,8 +135,10 @@ class OpenAICompatibleProvider(AIProvider):
         )
 
     async def stream_reply(
-        self, message: str, history: list[dict[str, str]] | None = None
-    ) -> AsyncIterator[str]:
+        self,
+        message: str,
+        history: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[AIStreamEvent]:
         async with httpx.AsyncClient(timeout=60.0) as client:
             async with client.stream(
                 "POST",
@@ -146,6 +148,7 @@ class OpenAICompatibleProvider(AIProvider):
                     "model": self.model,
                     "messages": self._messages(message, history),
                     "stream": True,
+                    "stream_options": {"include_usage": True},
                 },
             ) as response:
                 response.raise_for_status()
@@ -154,8 +157,20 @@ class OpenAICompatibleProvider(AIProvider):
                         continue
                     data = line[len("data: ") :]
                     if data.strip() == "[DONE]":
+                        yield AIStreamEvent(terminal=True)
                         break
                     chunk = json.loads(data)
-                    delta = chunk["choices"][0]["delta"].get("content")
+                    usage = chunk.get("usage")
+                    if isinstance(usage, dict):
+                        normalized_usage = normalize_stream_usage(
+                            usage.get("prompt_tokens"),
+                            usage.get("completion_tokens"),
+                        )
+                        if normalized_usage is not None:
+                            yield AIStreamEvent(usage=normalized_usage)
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = (choices[0].get("delta") or {}).get("content")
                     if delta:
-                        yield delta
+                        yield AIStreamEvent(text=delta)

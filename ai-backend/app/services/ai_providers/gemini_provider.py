@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 import httpx
 
 from app.config import settings
-from app.services.ai_providers.base import AIProvider, AIReply
+from app.services.ai_providers.base import AIStreamEvent, normalize_stream_usage, AIProvider, AIReply
 from app.services.ai_providers.instructions import SYSTEM_PROMPT
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -62,8 +62,10 @@ class GeminiProvider(AIProvider):
         )
 
     async def stream_reply(
-        self, message: str, history: list[dict[str, str]] | None = None
-    ) -> AsyncIterator[str]:
+        self,
+        message: str,
+        history: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[AIStreamEvent]:
         url = (
             f"{GEMINI_BASE_URL}/models/{self.model}:streamGenerateContent"
             f"?key={self.api_key}&alt=sse"
@@ -82,9 +84,21 @@ class GeminiProvider(AIProvider):
                     if not line.startswith("data: "):
                         continue
                     chunk = json.loads(line[len("data: ") :])
+                    usage = chunk.get("usageMetadata")
+                    if isinstance(usage, dict):
+                        normalized_usage = normalize_stream_usage(
+                            usage.get("promptTokenCount"),
+                            usage.get("candidatesTokenCount"),
+                        )
+                        if normalized_usage is not None:
+                            yield AIStreamEvent(usage=normalized_usage)
                     try:
-                        text = chunk["candidates"][0]["content"]["parts"][0]["text"]
-                    except (KeyError, IndexError):
-                        continue
+                        candidate = chunk["candidates"][0]
+                        text = candidate["content"]["parts"][0]["text"]
+                    except (KeyError, IndexError, TypeError):
+                        candidate = None
+                        text = None
                     if text:
-                        yield text
+                        yield AIStreamEvent(text=text)
+                    if candidate and candidate.get("finishReason"):
+                        yield AIStreamEvent(terminal=True)

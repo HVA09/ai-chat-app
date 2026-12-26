@@ -13,7 +13,7 @@ from app.config import settings
 from app.logging_config import get_logger
 from app.services.posthog_analytics import capture_ai_generation, capture_ai_generation_error
 
-from app.services.ai_providers.base import AIReply
+from app.services.ai_providers.base import AIReply, AIStreamEvent, AIStreamIncompleteError, AIStreamUsage
 from app.services.ai_providers.openai_provider import OpenAICompatibleProvider
 from app.services.ai_providers.factory import get_provider
 
@@ -158,6 +158,9 @@ async def _stream_provider_with_idle_timeouts(
     history: list[dict[str, str]] | None,
     first_chunk_timeout: float,
     subsequent_chunk_timeout: float,
+    provider_name: str,
+    model_name: str,
+    on_usage: Callable[[AIStreamUsage], None] | None = None,
 ) -> AsyncIterator[str]:
     """Bound every provider wait below the route watchdog, preserving a failover window.
 
@@ -166,14 +169,31 @@ async def _stream_provider_with_idle_timeouts(
     """
     iterator = provider.stream_reply(message, history).__aiter__()
     timeout = first_chunk_timeout
+    saw_terminal = False
     try:
         while True:
             try:
-                chunk = await asyncio.wait_for(iterator.__anext__(), timeout=timeout)
+                event = await asyncio.wait_for(iterator.__anext__(), timeout=timeout)
             except StopAsyncIteration:
-                return
-            yield chunk
+                break
+            if not isinstance(event, AIStreamEvent):
+                raise TypeError("Provider stream yielded an invalid event type.")
+            if event.usage is not None and on_usage is not None:
+                on_usage(
+                    AIStreamUsage(
+                        input_tokens=event.usage.input_tokens,
+                        output_tokens=event.usage.output_tokens,
+                        provider=provider_name,
+                        model=model_name,
+                    )
+                )
+            if event.terminal:
+                saw_terminal = True
+            if event.text:
+                yield event.text
             timeout = subsequent_chunk_timeout
+        if not saw_terminal:
+            raise AIStreamIncompleteError("Provider stream ended without a terminal marker.")
     finally:
         close_iterator = getattr(iterator, "aclose", None)
         if close_iterator is not None:
@@ -200,11 +220,12 @@ async def stream_ai_reply(
     message: str,
     history: list[dict[str, str]] | None = None,
     model: str | None = None,
-    on_provider_selected: Callable[[str], None] | None = None,
+    on_provider_selected: Callable[[str, str], None] | None = None,
     distinct_id: str | None = None,
     session_id: str | None = None,
+    on_usage: Callable[[AIStreamUsage], None] | None = None,
 ) -> AsyncIterator[str]:
-    """رد يُبَث تدريجيًا؛ تنتهي مهلة المزوّد قبل مهلة SSE كي يعمل التحويل الاحتياطي."""
+    """Stream provider text and forward typed usage updates without estimating tokens."""
     provider = get_provider(model)
     primary_provider_name = settings.AI_PROVIDER.strip().lower()
     stream_started_at = time.perf_counter()
@@ -228,18 +249,21 @@ async def stream_ai_reply(
     )
 
     try:
+        primary_model_name = getattr(provider, "model", None) or model or settings.AI_MODEL
+        if on_provider_selected is not None:
+            on_provider_selected(primary_provider_name, primary_model_name)
         async for chunk in _stream_provider_with_idle_timeouts(
             provider,
             message,
             history,
             first_chunk_timeout,
             subsequent_chunk_timeout,
+            provider_name=primary_provider_name,
+            model_name=primary_model_name,
+            on_usage=on_usage,
         ):
             emitted = True
             output_chars += len(chunk)
-            if on_provider_selected is not None:
-                on_provider_selected(primary_provider_name)
-                on_provider_selected = None
             yield chunk
         capture_ai_generation(distinct_id, session_id, model or settings.AI_MODEL, primary_provider_name, max(0, round((time.perf_counter() - stream_started_at) * 1000)), None, None, is_stream=True, output_chars=output_chars)
         logger.info(
@@ -287,17 +311,25 @@ async def stream_ai_reply(
         fallback_provider_name,
     )
     try:
+        fallback_model_name = (
+            getattr(fallback, "model", None)
+            or settings.AI_FALLBACK_MODEL
+            or model
+            or settings.AI_MODEL
+        )
+        if on_provider_selected is not None:
+            on_provider_selected(fallback_provider_name, fallback_model_name)
         async for chunk in _stream_provider_with_idle_timeouts(
             fallback,
             message,
             history,
             first_chunk_timeout,
             subsequent_chunk_timeout,
+            provider_name=fallback_provider_name,
+            model_name=fallback_model_name,
+            on_usage=on_usage,
         ):
             output_chars += len(chunk)
-            if on_provider_selected is not None:
-                on_provider_selected(fallback_provider_name)
-                on_provider_selected = None
             yield chunk
         capture_ai_generation(distinct_id, session_id, model or settings.AI_MODEL, fallback_provider_name, max(0, round((time.perf_counter() - stream_started_at) * 1000)), None, None, is_stream=True, output_chars=output_chars)
         logger.info(

@@ -44,6 +44,8 @@ from app.schemas.chat import (
     VisionResponse,
 )
 from app.services.ai_agent import AgentModeError, extract_agent_request, run_agent
+from app.services.ai_providers.base import AIStreamUsage
+from app.services.ai_providers.base import AIStreamUsage
 from app.services.ai_service import get_ai_reply, get_ai_vision_reply, stream_ai_reply
 from app.services.embeddings import EmbeddingServiceError
 from app.services.rag import (
@@ -77,6 +79,72 @@ def _release_db_connection_before_streaming(db: Session) -> None:
     behavior. Later database writes acquire a connection only when persistence is needed.
     """
     commit_and_release_connection(db)
+
+
+def _usage_completion_status(
+    input_tokens: int | None,
+    output_tokens: int | None,
+) -> str:
+    """Only label a stream completed when both provider token counts are known."""
+    return (
+        "completed"
+        if input_tokens is not None and output_tokens is not None
+        else "unknown"
+    )
+
+
+def _merge_stream_usage(current: AIStreamUsage, update: AIStreamUsage) -> AIStreamUsage:
+    return AIStreamUsage(
+        input_tokens=(
+            update.input_tokens if update.input_tokens is not None else current.input_tokens
+        ),
+        output_tokens=(
+            update.output_tokens if update.output_tokens is not None else current.output_tokens
+        ),
+        provider=update.provider if update.provider is not None else current.provider,
+        model=update.model if update.model is not None else current.model,
+    )
+
+
+def _persist_interrupted_stream_usage(
+    db: Session,
+    *,
+    user_id: int,
+    workspace_id: int | None,
+    endpoint: str,
+    model: str | None,
+    provider: str | None,
+    latency_ms: int,
+    usage: AIStreamUsage,
+) -> None:
+    """Persist provider-reported partial usage without creating an assistant message."""
+    if provider is None and usage.input_tokens is None and usage.output_tokens is None:
+        return
+    completion_status = (
+        "partial"
+        if usage.input_tokens is not None or usage.output_tokens is not None
+        else "unknown"
+    )
+    try:
+        db.add(
+            UsageLog(
+                user_id=user_id,
+                workspace_id=workspace_id,
+                endpoint=endpoint,
+                model=model,
+                provider=provider,
+                latency_ms=latency_ms,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                completion_status=completion_status,
+            )
+        )
+        db.commit()
+    except Exception:
+        logger.exception("تعذر حفظ استخدام البث المنقطع endpoint=%s", endpoint)
+        db.rollback()
+
+
 
 MAX_HISTORY_MESSAGES = 20  # يحدّ من نمو الاستعلام وتكلفة/زمن استدعاء AI بمحادثة طويلة جدًا
 MAX_SUMMARY_CONTEXT_CHARS = 8_000
@@ -242,6 +310,9 @@ async def compare_ai_models(
                 output_tokens=reply.output_tokens,
                 provider=reply.provider,
                 latency_ms=reply.latency_ms,
+                completion_status=_usage_completion_status(
+                        reply.input_tokens, reply.output_tokens
+                    ),
             )
         )
         db.commit()
@@ -1291,6 +1362,9 @@ async def analyze_attached_image(
             output_tokens=reply.output_tokens,
             provider=reply.provider,
             latency_ms=reply.latency_ms,
+            completion_status=_usage_completion_status(
+                        reply.input_tokens, reply.output_tokens
+                    ),
         )
     )
     db.commit()
@@ -1609,8 +1683,12 @@ async def chat(
             workspace_id=conversation.workspace_id,
             endpoint="/chat",
             model=conversation.ai_model,
+            provider=reply.provider,
             input_tokens=reply.input_tokens,
             output_tokens=reply.output_tokens,
+            completion_status=_usage_completion_status(
+                        reply.input_tokens, reply.output_tokens
+                    ),
         )
     )
     db.commit()
@@ -1736,6 +1814,9 @@ async def chat_stream(
                             endpoint="/chat/agent",
                             input_tokens=input_tokens,
                             output_tokens=output_tokens,
+                            completion_status=_usage_completion_status(
+                        input_tokens, output_tokens
+                    ),
                         )
                     )
                     db.commit()
@@ -1989,11 +2070,33 @@ async def chat_stream(
 
     # FastAPI يُبقي اعتماديات الطلب حية حتى ينتهي مولّد StreamingResponse
     selected_provider: str | None = None
+    selected_model: str | None = conversation.ai_model
     stream_started_at = time.perf_counter()
 
-    def _on_provider_selected(provider_name: str) -> None:
-        nonlocal selected_provider
+    def _on_provider_selected(provider_name: str, model_name: str) -> None:
+        nonlocal selected_provider, selected_model, stream_usage
+        if selected_provider is not None and (
+            selected_provider != provider_name or selected_model != model_name
+        ):
+            _persist_interrupted_stream_usage(
+                db,
+                user_id=current_user.id,
+                workspace_id=conversation.workspace_id,
+                endpoint="/chat/stream",
+                model=selected_model,
+                provider=selected_provider,
+                latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                usage=stream_usage,
+            )
+            stream_usage = AIStreamUsage()
         selected_provider = provider_name
+        selected_model = model_name
+
+    stream_usage = AIStreamUsage()
+
+    def _on_stream_usage(update: AIStreamUsage) -> None:
+        nonlocal stream_usage
+        stream_usage = _merge_stream_usage(stream_usage, update)
 
     async def event_generator():
         yield f"event: conversation\ndata: {conversation.id}\n\n"
@@ -2006,7 +2109,9 @@ async def chat_stream(
             on_provider_selected=_on_provider_selected,
             distinct_id=str(current_user.id),
             session_id=str(conversation.id),
+            on_usage=_on_stream_usage,
         ).__aiter__()
+        stream_completed = False
         try:
             while True:
                 try:
@@ -2015,6 +2120,7 @@ async def chat_stream(
                         timeout=settings.AI_STREAM_IDLE_TIMEOUT_SECONDS,
                     )
                 except StopAsyncIteration:
+                    stream_completed = True
                     break
                 except TimeoutError:
                     logger.warning(
@@ -2053,9 +2159,30 @@ async def chat_stream(
                     await close_iterator()
                 except Exception:
                     logger.debug("تعذر إغلاق مولد البث لمحادثة %s", conversation.id, exc_info=True)
+            if not stream_completed:
+                _persist_interrupted_stream_usage(
+                    db,
+                    user_id=current_user.id,
+                    workspace_id=conversation.workspace_id,
+                    endpoint="/chat/stream",
+                    model=selected_model,
+                    provider=selected_provider,
+                    latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                    usage=stream_usage,
+                )
 
         if await request.is_disconnected():
             logger.info("العميل أغلق بث المحادثة %s قبل حفظ الرد", conversation.id)
+            _persist_interrupted_stream_usage(
+                db,
+                user_id=current_user.id,
+                workspace_id=conversation.workspace_id,
+                endpoint="/chat/stream",
+                model=selected_model,
+                provider=selected_provider,
+                latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                usage=stream_usage,
+            )
             return
 
         try:
@@ -2072,15 +2199,30 @@ async def chat_stream(
                     user_id=current_user.id,
                     workspace_id=conversation.workspace_id,
                     endpoint="/chat/stream",
-                    model=conversation.ai_model,
+                    model=selected_model,
                     provider=selected_provider,
                     latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                    input_tokens=stream_usage.input_tokens,
+                    output_tokens=stream_usage.output_tokens,
+                    completion_status=_usage_completion_status(
+                        stream_usage.input_tokens, stream_usage.output_tokens
+                    ),
                 )
             )
             db.commit()
         except Exception:
             logger.exception("فشل حفظ رد البث لمحادثة %s", conversation.id)
             db.rollback()
+            _persist_interrupted_stream_usage(
+                db,
+                user_id=current_user.id,
+                workspace_id=conversation.workspace_id,
+                endpoint="/chat/stream",
+                model=selected_model,
+                provider=selected_provider,
+                latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                usage=stream_usage,
+            )
             yield "event: error\ndata: تعذر حفظ الرد\n\n"
             return
 
@@ -2243,7 +2385,44 @@ async def regenerate_chat_stream(
         yield f"event: conversation\ndata: {conversation_id}\n\n"
         yield f"event: sources\ndata: {json.dumps(sources, ensure_ascii=False)}\n\n"
         full_reply = ""
-        stream_iterator = stream_ai_reply(ai_message, history, ai_model, distinct_id=str(user_id), session_id=str(conversation_id)).__aiter__()
+        selected_provider: str | None = None
+        selected_model: str | None = ai_model
+        stream_usage = AIStreamUsage()
+        stream_started_at = time.perf_counter()
+
+        def _on_provider_selected(provider_name: str, model_name: str) -> None:
+            nonlocal selected_provider, selected_model, stream_usage
+            if selected_provider is not None and (
+                selected_provider != provider_name or selected_model != model_name
+            ):
+                _persist_interrupted_stream_usage(
+                    db,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                    endpoint="/chat/regenerate/stream",
+                    model=selected_model,
+                    provider=selected_provider,
+                    latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                    usage=stream_usage,
+                )
+                stream_usage = AIStreamUsage()
+            selected_provider = provider_name
+            selected_model = model_name
+
+        def _on_stream_usage(update: AIStreamUsage) -> None:
+            nonlocal stream_usage
+            stream_usage = _merge_stream_usage(stream_usage, update)
+
+        stream_iterator = stream_ai_reply(
+            ai_message,
+            history,
+            ai_model,
+            on_provider_selected=_on_provider_selected,
+            distinct_id=str(user_id),
+            session_id=str(conversation_id),
+            on_usage=_on_stream_usage,
+        ).__aiter__()
+        stream_completed = False
         try:
             while True:
                 try:
@@ -2252,6 +2431,7 @@ async def regenerate_chat_stream(
                         timeout=settings.AI_STREAM_IDLE_TIMEOUT_SECONDS,
                     )
                 except StopAsyncIteration:
+                    stream_completed = True
                     break
                 except TimeoutError:
                     logger.warning(
@@ -2286,9 +2466,30 @@ async def regenerate_chat_stream(
                     await close_iterator()
                 except Exception:
                     logger.debug("تعذر إغلاق مولد إعادة التوليد لمحادثة %s", conversation_log_id, exc_info=True)
+            if not stream_completed:
+                _persist_interrupted_stream_usage(
+                    db,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                    endpoint="/chat/regenerate/stream",
+                    model=selected_model,
+                    provider=selected_provider,
+                    latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                    usage=stream_usage,
+                )
 
         if await request.is_disconnected():
             logger.info("العميل أغلق إعادة توليد المحادثة %s قبل حفظ الرد", conversation_log_id)
+            _persist_interrupted_stream_usage(
+                db,
+                user_id=user_id,
+                workspace_id=workspace_id,
+                endpoint="/chat/regenerate/stream",
+                model=selected_model,
+                provider=selected_provider,
+                latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                usage=stream_usage,
+            )
             return
 
         try:
@@ -2309,12 +2510,30 @@ async def regenerate_chat_stream(
                     user_id=user_id,
                     workspace_id=workspace_id,
                     endpoint="/chat/regenerate/stream",
+                    model=selected_model,
+                    provider=selected_provider,
+                    latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                    input_tokens=stream_usage.input_tokens,
+                    output_tokens=stream_usage.output_tokens,
+                    completion_status=_usage_completion_status(
+                        stream_usage.input_tokens, stream_usage.output_tokens
+                    ),
                 )
             )
             db.commit()
         except Exception:
             logger.exception("فشل حفظ الرد المعاد توليده لمحادثة %s", conversation_log_id)
             db.rollback()
+            _persist_interrupted_stream_usage(
+                db,
+                user_id=user_id,
+                workspace_id=workspace_id,
+                endpoint="/chat/regenerate/stream",
+                model=selected_model,
+                provider=selected_provider,
+                latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                usage=stream_usage,
+            )
             yield "event: error\ndata: تعذر حفظ الرد الجديد\n\n"
             return
 
@@ -2378,7 +2597,44 @@ async def edit_chat_stream(
         yield f"event: conversation\ndata: {conversation_id}\n\n"
         yield f"event: sources\ndata: {json.dumps(sources, ensure_ascii=False)}\n\n"
         full_reply = ""
-        stream_iterator = stream_ai_reply(ai_message, history, ai_model, distinct_id=str(user_id), session_id=str(conversation_id)).__aiter__()
+        selected_provider: str | None = None
+        selected_model: str | None = ai_model
+        stream_usage = AIStreamUsage()
+        stream_started_at = time.perf_counter()
+
+        def _on_provider_selected(provider_name: str, model_name: str) -> None:
+            nonlocal selected_provider, selected_model, stream_usage
+            if selected_provider is not None and (
+                selected_provider != provider_name or selected_model != model_name
+            ):
+                _persist_interrupted_stream_usage(
+                    db,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                    endpoint="/chat/edit/stream",
+                    model=selected_model,
+                    provider=selected_provider,
+                    latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                    usage=stream_usage,
+                )
+                stream_usage = AIStreamUsage()
+            selected_provider = provider_name
+            selected_model = model_name
+
+        def _on_stream_usage(update: AIStreamUsage) -> None:
+            nonlocal stream_usage
+            stream_usage = _merge_stream_usage(stream_usage, update)
+
+        stream_iterator = stream_ai_reply(
+            ai_message,
+            history,
+            ai_model,
+            on_provider_selected=_on_provider_selected,
+            distinct_id=str(user_id),
+            session_id=str(conversation_id),
+            on_usage=_on_stream_usage,
+        ).__aiter__()
+        stream_completed = False
         try:
             while True:
                 try:
@@ -2387,6 +2643,7 @@ async def edit_chat_stream(
                         timeout=settings.AI_STREAM_IDLE_TIMEOUT_SECONDS,
                     )
                 except StopAsyncIteration:
+                    stream_completed = True
                     break
                 except TimeoutError:
                     logger.warning(
@@ -2421,9 +2678,30 @@ async def edit_chat_stream(
                     await close_iterator()
                 except Exception:
                     logger.debug("تعذر إغلاق مولد تعديل الرسالة لمحادثة %s", conversation_log_id, exc_info=True)
+            if not stream_completed:
+                _persist_interrupted_stream_usage(
+                    db,
+                    user_id=user_id,
+                    workspace_id=workspace_id,
+                    endpoint="/chat/edit/stream",
+                    model=selected_model,
+                    provider=selected_provider,
+                    latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                    usage=stream_usage,
+                )
 
         if await request.is_disconnected():
             logger.info("العميل أغلق تعديل المحادثة %s قبل حفظ الرد", conversation_log_id)
+            _persist_interrupted_stream_usage(
+                db,
+                user_id=user_id,
+                workspace_id=workspace_id,
+                endpoint="/chat/edit/stream",
+                model=selected_model,
+                provider=selected_provider,
+                latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                usage=stream_usage,
+            )
             return
 
         try:
@@ -2456,13 +2734,30 @@ async def edit_chat_stream(
                     user_id=user_id,
                     workspace_id=workspace_id,
                     endpoint="/chat/edit/stream",
-                    model=ai_model,
+                    model=selected_model,
+                    provider=selected_provider,
+                    latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                    input_tokens=stream_usage.input_tokens,
+                    output_tokens=stream_usage.output_tokens,
+                    completion_status=_usage_completion_status(
+                        stream_usage.input_tokens, stream_usage.output_tokens
+                    ),
                 )
             )
             db.commit()
         except Exception:
             logger.exception("فشل حفظ الرسالة المعدلة لمحادثة %s", conversation_log_id)
             db.rollback()
+            _persist_interrupted_stream_usage(
+                db,
+                user_id=user_id,
+                workspace_id=workspace_id,
+                endpoint="/chat/edit/stream",
+                model=selected_model,
+                provider=selected_provider,
+                latency_ms=max(0, round((time.perf_counter() - stream_started_at) * 1000)),
+                usage=stream_usage,
+            )
             yield "event: error\ndata: تعذر حفظ التعديل\n\n"
             return
 

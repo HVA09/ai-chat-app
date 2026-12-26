@@ -81,7 +81,7 @@ def test_workspace_daily_limit_blocks_ai_requests_but_ignores_other_workspaces(
     monkeypatch.setattr(
         chat_router_module,
         "get_ai_reply",
-        AsyncMock(return_value=AIReply(text="لن يجب أن يصل الطلب إلى المزود")),
+        AsyncMock(return_value=AIReply(text="لن يجب أن يصل الطلب إلى المزود", provider="test")),
     )
 
     token = _register_and_login(client, "quota-enforcement@example.com")
@@ -161,6 +161,14 @@ def test_workspace_daily_limit_blocks_ai_requests_but_ignores_other_workspaces(
     )
     assert allowed.status_code == 200
     assert chat_router_module.get_ai_reply.await_count == 1
+    logged_chat = (
+        db_session.query(UsageLog)
+        .filter(UsageLog.endpoint == "/chat", UsageLog.workspace_id == other_workspace["id"])
+        .order_by(UsageLog.id.desc())
+        .first()
+    )
+    assert logged_chat is not None
+    assert logged_chat.provider == "test"
 
 
 def test_workspace_daily_limit_rejects_invalid_values(client):
@@ -190,7 +198,7 @@ def test_workspace_monthly_budget_blocks_ai_requests(client, db_session, monkeyp
     monkeypatch.setattr(
         chat_router_module,
         "get_ai_reply",
-        AsyncMock(return_value=AIReply(text="لن يصل", input_tokens=1000, output_tokens=1000)),
+        AsyncMock(return_value=AIReply(text="لن يصل", provider="test", input_tokens=1000, output_tokens=1000)),
     )
 
     token = _register_and_login(client, "quota-budget@example.com")
@@ -209,17 +217,24 @@ def test_workspace_monthly_budget_blocks_ai_requests(client, db_session, monkeyp
     assert response.status_code == 200
 
     user = client.get("/users/me", headers=headers).json()
-    db_session.add(
-        UsageLog(
-            user_id=user["id"],
-            workspace_id=workspace["id"],
-            endpoint="/chat",
-            provider="test",
-            model="test-model",
-            input_tokens=10_000,
-            output_tokens=10_000,
-            created_at=datetime.now(timezone.utc) - timedelta(hours=1),
-        )
+    db_session.add_all(
+        [
+            UsageLog(
+                user_id=user["id"],
+                workspace_id=workspace["id"],
+                endpoint="/chat/tool/calculator",
+            ),
+            UsageLog(
+                user_id=user["id"],
+                workspace_id=workspace["id"],
+                endpoint="/chat",
+                provider="test",
+                model="test-model",
+                input_tokens=10_000,
+                output_tokens=10_000,
+                created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+            ),
+        ]
     )
     db_session.commit()
 
@@ -230,4 +245,57 @@ def test_workspace_monthly_budget_blocks_ai_requests(client, db_session, monkeyp
     )
     assert blocked.status_code == 429
     assert "ميزانية AI الشهرية لمساحة العمل" in blocked.json()["detail"]
+    chat_router_module.get_ai_reply.assert_not_awaited()
+
+
+def test_workspace_monthly_budget_fails_closed_for_unknown_stream_usage(
+    client, db_session, monkeypatch
+):
+    monkeypatch.setattr(
+        app_settings,
+        "AI_PRICING_JSON",
+        '{"test:test-model":{"input_per_million_usd":1,"output_per_million_usd":3}}',
+    )
+    monkeypatch.setattr(
+        chat_router_module,
+        "get_ai_reply",
+        AsyncMock(return_value=AIReply(text="must not reach provider")),
+    )
+
+    token = _register_and_login(client, "workspace-unknown-stream@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    workspace = client.post(
+        "/workspaces",
+        json={"name": "Unknown Stream Budget"},
+        headers=headers,
+    ).json()
+    response = client.patch(
+        f"/workspaces/{workspace['id']}/budget",
+        json={"monthly_ai_budget_usd": 5.0},
+        headers=headers,
+    )
+    assert response.status_code == 200
+
+    user = client.get("/users/me", headers=headers).json()
+    db_session.add(
+        UsageLog(
+            user_id=user["id"],
+            workspace_id=workspace["id"],
+            endpoint="/chat/stream",
+            provider="test",
+            model="test-model",
+            input_tokens=None,
+            output_tokens=None,
+            completion_status="unknown",
+        )
+    )
+    db_session.commit()
+
+    blocked = client.post(
+        "/chat",
+        json={"message": "request after unknown streamed usage", "workspace_id": workspace["id"]},
+        headers=headers,
+    )
+    assert blocked.status_code == 503
+    assert "بيانات استخدام أو أسعار غير مكتملة" in blocked.json()["detail"]
     chat_router_module.get_ai_reply.assert_not_awaited()

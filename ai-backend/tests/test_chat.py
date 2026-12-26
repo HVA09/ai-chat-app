@@ -718,7 +718,7 @@ def test_delete_user_message_removes_its_assistant_reply_and_preserves_later_tur
 def test_stream_idle_timeout_does_not_persist_partial_reply(client, monkeypatch, db_session):
     async def fake_stream(message, history=None, model=None, on_provider_selected=None, **kwargs):
         if on_provider_selected:
-            on_provider_selected("gemini")
+            on_provider_selected("gemini", model or "gemini-test")
         yield "الجزء الأول"
         await asyncio.sleep(0.05)
         yield "الجزء الثاني"
@@ -2310,3 +2310,53 @@ def test_vision_neutralizes_prompt_delimiters_before_provider_call(
     assert "USER REQUEST:" not in prompt.upper()
     assert "USER REQUEST∶" in prompt.upper()
     assert "［END USER MEMORY］" in prompt
+
+
+def test_monthly_ai_cost_budget_fails_closed_for_unknown_stream_usage(
+    client, db_session, monkeypatch
+):
+    import json
+
+    from app.models.usage_log import UsageLog
+
+    mock_reply = AsyncMock(return_value=AIReply(text="لن يجب أن يصل هنا"))
+    monkeypatch.setattr(chat_router_module, "get_ai_reply", mock_reply)
+    monkeypatch.setattr(app_settings, "AI_MONTHLY_BUDGET_USD", 5.0)
+    monkeypatch.setattr(
+        app_settings,
+        "AI_PRICING_JSON",
+        json.dumps(
+            {
+                "gemini:gemini-2.5-flash": {
+                    "input_per_million_usd": 1.0,
+                    "output_per_million_usd": 2.0,
+                }
+            }
+        ),
+    )
+
+    token = _register_and_login(client, "budget-unknown-stream@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    user_id = client.get("/users/me", headers=headers).json()["id"]
+    db_session.add(
+        UsageLog(
+            user_id=user_id,
+            endpoint="/chat/stream",
+            provider="gemini",
+            model="gemini-2.5-flash",
+            input_tokens=None,
+            output_tokens=None,
+            completion_status="unknown",
+        )
+    )
+    db_session.commit()
+
+    response = client.post(
+        "/chat",
+        json={"message": "request after unknown streamed usage"},
+        headers=headers,
+    )
+
+    assert response.status_code == 503
+    assert "بيانات استخدام أو أسعار غير مكتملة" in response.json()["detail"]
+    mock_reply.assert_not_awaited()

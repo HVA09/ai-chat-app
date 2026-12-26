@@ -5,6 +5,8 @@ import pytest
 
 from app.config import settings as app_settings
 from app.routers import chat as chat_router_module
+from app.models.usage_log import UsageLog
+from app.services.ai_providers.base import AIStreamUsage
 from app.services.ai_providers.anthropic_provider import AnthropicProvider
 from app.services.ai_providers.factory import get_provider
 from app.services.ai_providers.gemini_provider import GeminiProvider
@@ -59,10 +61,12 @@ def test_gemini_maps_assistant_role_to_model():
     assert contents[2]["parts"][0]["text"] == "كيف حالك"
 
 
-def test_stream_chat_returns_sse_events(client, monkeypatch):
-    async def fake_stream(message, history=None, model=None, on_provider_selected=None, **kwargs):
+def test_stream_chat_returns_sse_events(client, monkeypatch, db_session):
+    async def fake_stream(message, history=None, model=None, on_provider_selected=None, on_usage=None, **kwargs):
         if on_provider_selected is not None:
-            on_provider_selected("gemini")
+            on_provider_selected("gemini", "gemini-stream-model")
+        if on_usage is not None:
+            on_usage(AIStreamUsage(input_tokens=12, output_tokens=7))
         for chunk in ["مرحبا", " بك"]:
             yield chunk
     monkeypatch.setattr(chat_router_module, "stream_ai_reply", fake_stream)
@@ -74,6 +78,12 @@ def test_stream_chat_returns_sse_events(client, monkeypatch):
     assert "event: chunk" in body
     assert "مرحبا" in body
     assert "event: done" in body
+    usage = db_session.query(UsageLog).filter_by(endpoint="/chat/stream").one()
+    assert usage.provider == "gemini"
+    assert usage.model == "gemini-stream-model"
+    assert usage.input_tokens == 12
+    assert usage.output_tokens == 7
+    assert usage.completion_status == "completed"
 
 
 def test_stream_chat_requires_authentication(client):
@@ -435,8 +445,9 @@ def test_openai_compatible_stream_includes_system_guardrails(monkeypatch):
 
     async def collect():
         return [
-            part
-            async for part in provider.stream_reply("Current question", history)
+            event.text
+            async for event in provider.stream_reply("Current question", history)
+            if event.text
         ]
 
     assert asyncio.run(collect()) == ["streamed"]
@@ -469,8 +480,9 @@ def test_anthropic_stream_uses_native_system_guardrails(monkeypatch):
 
     async def collect():
         return [
-            part
-            async for part in provider.stream_reply("Current question", history)
+            event.text
+            async for event in provider.stream_reply("Current question", history)
+            if event.text
         ]
 
     assert asyncio.run(collect()) == ["streamed"]
@@ -489,7 +501,7 @@ def test_gemini_stream_uses_native_system_instruction_guardrails(monkeypatch):
         monkeypatch,
         gemini_provider,
         [
-            'data: {"candidates":[{"content":{"parts":[{"text":"streamed"}]}}]}',
+            'data: {"candidates":[{"content":{"parts":[{"text":"streamed"}]},"finishReason":"STOP"}]}',
         ],
     )
     provider = GeminiProvider(api_key="fake", model="gemini-test")
@@ -500,8 +512,9 @@ def test_gemini_stream_uses_native_system_instruction_guardrails(monkeypatch):
 
     async def collect():
         return [
-            part
-            async for part in provider.stream_reply("Current question", history)
+            event.text
+            async for event in provider.stream_reply("Current question", history)
+            if event.text
         ]
 
     assert asyncio.run(collect()) == ["streamed"]
@@ -547,3 +560,33 @@ def test_shared_prompt_keeps_untrusted_reference_text_out_of_system_role():
     assert prepared[2] == history[2]
     assert history == original
 
+
+
+def test_stream_chat_marks_missing_provider_usage_unknown(client, monkeypatch, db_session):
+    async def fake_stream(
+        message,
+        history=None,
+        model=None,
+        on_provider_selected=None,
+        **kwargs,
+    ):
+        if on_provider_selected is not None:
+            on_provider_selected("openai", "gpt-no-usage")
+        yield "answer"
+
+    monkeypatch.setattr(chat_router_module, "stream_ai_reply", fake_stream)
+    token = _register_and_login(client, "stream-no-usage@example.com")
+    response = client.post(
+        "/chat/stream",
+        json={"message": "hello"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+    assert "event: done" in response.text
+    usage = db_session.query(UsageLog).filter_by(endpoint="/chat/stream").one()
+    assert usage.provider == "openai"
+    assert usage.model == "gpt-no-usage"
+    assert usage.input_tokens is None
+    assert usage.output_tokens is None
+    assert usage.completion_status == "unknown"
