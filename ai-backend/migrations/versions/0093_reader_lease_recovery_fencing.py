@@ -1,7 +1,7 @@
 """Add durable reader lifecycle state and per-file fencing generations.
 
-Revision ID: 0092_reader_lease_recovery_fencing
-Revises: 0091_posthog_analytics_consent
+Revision ID: 0093_reader_lease_recovery_fencing
+Revises: 0092_usage_log_completion_status
 """
 from typing import Sequence, Union
 
