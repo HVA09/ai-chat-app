@@ -92,6 +92,8 @@ def test_stream_stops_and_does_not_persist_partial_response(client, db_session, 
 
 
 class ConnectedRequest:
+    headers = {}
+
     async def is_disconnected(self):
         return False
 
@@ -142,7 +144,7 @@ def test_stream_timeout_persists_unknown_usage_without_assistant_message(
     response, body = _run_stream(user, db_session, ConnectedRequest())
 
     assert response.media_type == "text/event-stream"
-    assert "event: chunk\\ndata: first" in body
+    assert "event: chunk\ndata: first" in body
     assert "event: error" in body
     usage = db_session.query(UsageLog).filter_by(endpoint="/chat/stream").one()
     assert usage.provider == "openai"

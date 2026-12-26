@@ -46,14 +46,19 @@ def normalize_stream_usage(
     """Accept only non-negative integer token counts; preserve unknown values as NULL."""
 
     def normalize(value: object) -> int | None:
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        if value is None:
             return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("Malformed token count")
         return value
 
-    usage = AIStreamUsage(
-        input_tokens=normalize(input_tokens),
-        output_tokens=normalize(output_tokens),
-    )
+    try:
+        usage = AIStreamUsage(
+            input_tokens=normalize(input_tokens),
+            output_tokens=normalize(output_tokens),
+        )
+    except ValueError:
+        return None
     if usage.input_tokens is None and usage.output_tokens is None:
         return None
     return usage

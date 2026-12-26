@@ -132,8 +132,8 @@ def test_stream_usage_rejects_malformed_counts(input_tokens, output_tokens):
     assert normalize_stream_usage(input_tokens, output_tokens) is None
 
 
-def test_stream_usage_preserves_valid_side_when_other_side_is_malformed():
-    assert normalize_stream_usage(12, "unknown") == AIStreamUsage(
+def test_stream_usage_preserves_valid_side_when_other_side_is_missing():
+    assert normalize_stream_usage(12, None) == AIStreamUsage(
         input_tokens=12, output_tokens=None
     )
 
