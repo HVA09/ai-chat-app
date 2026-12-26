@@ -309,7 +309,7 @@ async def compare_ai_models(
                 provider=reply.provider,
                 latency_ms=reply.latency_ms,
                 completion_status=_usage_completion_status(
-                        stream_usage.input_tokens, stream_usage.output_tokens
+                        reply.input_tokens, reply.output_tokens
                     ),
             )
         )
@@ -1361,7 +1361,7 @@ async def analyze_attached_image(
             provider=reply.provider,
             latency_ms=reply.latency_ms,
             completion_status=_usage_completion_status(
-                        stream_usage.input_tokens, stream_usage.output_tokens
+                        reply.input_tokens, reply.output_tokens
                     ),
         )
     )
@@ -1685,7 +1685,7 @@ async def chat(
             input_tokens=reply.input_tokens,
             output_tokens=reply.output_tokens,
             completion_status=_usage_completion_status(
-                        stream_usage.input_tokens, stream_usage.output_tokens
+                        reply.input_tokens, reply.output_tokens
                     ),
         )
     )
@@ -1813,7 +1813,7 @@ async def chat_stream(
                             input_tokens=input_tokens,
                             output_tokens=output_tokens,
                             completion_status=_usage_completion_status(
-                        stream_usage.input_tokens, stream_usage.output_tokens
+                        input_tokens, output_tokens
                     ),
                         )
                     )
