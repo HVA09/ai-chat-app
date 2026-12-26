@@ -13,7 +13,7 @@ from app.config import settings
 from app.logging_config import get_logger
 from app.services.posthog_analytics import capture_ai_generation, capture_ai_generation_error
 
-from app.services.ai_providers.base import AIReply, AIStreamUsage
+from app.services.ai_providers.base import AIReply, AIStreamEvent, AIStreamIncompleteError, AIStreamUsage
 from app.services.ai_providers.openai_provider import OpenAICompatibleProvider
 from app.services.ai_providers.factory import get_provider
 
@@ -165,16 +165,26 @@ async def _stream_provider_with_idle_timeouts(
     The first chunk gets only its provider-attempt budget. Later chunks get nearly the
     full route idle budget because failover is intentionally disabled after output.
     """
-    iterator = provider.stream_reply(message, history, on_usage=on_usage).__aiter__()
+    iterator = provider.stream_reply(message, history).__aiter__()
     timeout = first_chunk_timeout
+    saw_terminal = False
     try:
         while True:
             try:
-                chunk = await asyncio.wait_for(iterator.__anext__(), timeout=timeout)
+                event = await asyncio.wait_for(iterator.__anext__(), timeout=timeout)
             except StopAsyncIteration:
-                return
-            yield chunk
+                break
+            if not isinstance(event, AIStreamEvent):
+                raise TypeError("Provider stream yielded an invalid event type.")
+            if event.usage is not None and on_usage is not None:
+                on_usage(event.usage)
+            if event.terminal:
+                saw_terminal = True
+            if event.text:
+                yield event.text
             timeout = subsequent_chunk_timeout
+        if not saw_terminal:
+            raise AIStreamIncompleteError("Provider stream ended without a terminal marker.")
     finally:
         close_iterator = getattr(iterator, "aclose", None)
         if close_iterator is not None:

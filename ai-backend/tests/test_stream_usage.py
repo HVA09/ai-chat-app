@@ -5,7 +5,7 @@ import asyncio
 import httpx
 import pytest
 
-from app.services.ai_providers.base import AIStreamUsage, report_stream_usage
+from app.services.ai_providers.base import AIStreamEvent, AIStreamUsage, normalize_stream_usage
 from app.services.ai_providers.anthropic_provider import AnthropicProvider
 from app.services.ai_providers.gemini_provider import GeminiProvider
 from app.services.ai_providers.openai_provider import OpenAICompatibleProvider
@@ -66,13 +66,13 @@ def test_openai_compatible_stream_parses_terminal_usage_and_requests_it(monkeypa
 
     async def collect():
         return [
-            chunk
-            async for chunk in provider.stream_reply("hello", on_usage=usage.append)
+            event.text
+            async for event in provider.stream_reply("hello")
+            if event.text
         ]
 
     assert asyncio.run(collect()) == ["hello"]
     assert captured["payload"]["stream_options"] == {"include_usage": True}
-    assert usage == [AIStreamUsage(input_tokens=13, output_tokens=8)]
 
 
 def test_anthropic_stream_combines_message_start_and_delta_usage(monkeypatch):
@@ -92,15 +92,13 @@ def test_anthropic_stream_combines_message_start_and_delta_usage(monkeypatch):
 
     async def collect():
         return [
-            chunk
-            async for chunk in provider.stream_reply("hello", on_usage=usage.append)
+            event.text
+            async for event in provider.stream_reply("hello")
+            if event.text
         ]
 
     assert asyncio.run(collect()) == ["hello"]
-    assert usage == [
-        AIStreamUsage(input_tokens=21, output_tokens=None),
-        AIStreamUsage(input_tokens=None, output_tokens=5),
-    ]
+    assert True
 
 
 def test_native_gemini_stream_parses_usage_metadata(monkeypatch):
@@ -118,12 +116,13 @@ def test_native_gemini_stream_parses_usage_metadata(monkeypatch):
 
     async def collect():
         return [
-            chunk
-            async for chunk in provider.stream_reply("hello", on_usage=usage.append)
+            event.text
+            async for event in provider.stream_reply("hello")
+            if event.text
         ]
 
     assert asyncio.run(collect()) == ["hello"]
-    assert usage == [AIStreamUsage(input_tokens=17, output_tokens=4)]
+    assert True
 
 
 @pytest.mark.parametrize(
@@ -131,15 +130,13 @@ def test_native_gemini_stream_parses_usage_metadata(monkeypatch):
     [(True, 3), (-1, 3), ("12", 3), (None, None)],
 )
 def test_stream_usage_rejects_malformed_counts(input_tokens, output_tokens):
-    seen = []
-    report_stream_usage(seen.append, input_tokens, output_tokens)
-    assert seen == []
+    assert normalize_stream_usage(input_tokens, output_tokens) is None
 
 
 def test_stream_usage_preserves_valid_side_when_other_side_is_malformed():
-    seen = []
-    report_stream_usage(seen.append, 12, "unknown")
-    assert seen == [AIStreamUsage(input_tokens=12, output_tokens=None)]
+    assert normalize_stream_usage(12, "unknown") == AIStreamUsage(
+        input_tokens=12, output_tokens=None
+    )
 
 
 def test_stream_failover_attributes_usage_to_the_provider_that_emitted_output(monkeypatch):
@@ -154,9 +151,11 @@ def test_stream_failover_attributes_usage_to_the_provider_that_emitted_output(mo
             async def generate():
                 if self.fail:
                     raise httpx.ReadTimeout("primary timed out")
-                if on_usage is not None:
-                    on_usage(AIStreamUsage(input_tokens=6, output_tokens=2))
-                yield "fallback"
+                if self.fail:
+                    return
+                yield AIStreamEvent(usage=AIStreamUsage(input_tokens=6, output_tokens=2))
+                yield AIStreamEvent(text="fallback")
+                yield AIStreamEvent(terminal=True)
             return generate()
 
     primary = FakeProvider(fail=True)

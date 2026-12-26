@@ -3,7 +3,7 @@
 يطبّق نفس الواجهة عشان routers/chat.py ما يهتم بأي مزوّد يشتغل خلفها
 """
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 
@@ -24,14 +24,24 @@ class AIStreamUsage:
     output_tokens: int | None = None
 
 
-def report_stream_usage(
-    callback: Callable[[AIStreamUsage], None] | None,
+@dataclass(frozen=True)
+class AIStreamEvent:
+    """Typed provider stream event: text delta, usage update, or terminal marker."""
+
+    text: str | None = None
+    usage: AIStreamUsage | None = None
+    terminal: bool = False
+
+
+class AIStreamIncompleteError(RuntimeError):
+    """Raised when a provider stream ends without an explicit terminal marker."""
+
+
+def normalize_stream_usage(
     input_tokens: object = None,
     output_tokens: object = None,
-) -> None:
-    """Forward only non-negative integer usage values; never coerce unknown data."""
-    if callback is None:
-        return
+) -> AIStreamUsage | None:
+    """Accept only non-negative integer token counts; preserve unknown values as NULL."""
 
     def normalize(value: object) -> int | None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -42,8 +52,9 @@ def report_stream_usage(
         input_tokens=normalize(input_tokens),
         output_tokens=normalize(output_tokens),
     )
-    if usage.input_tokens is not None or usage.output_tokens is not None:
-        callback(usage)
+    if usage.input_tokens is None and usage.output_tokens is None:
+        return None
+    return usage
 
 
 @dataclass
@@ -74,7 +85,6 @@ class AIProvider(ABC):
         self,
         message: str,
         history: list[dict[str, str]] | None = None,
-        on_usage: Callable[[AIStreamUsage], None] | None = None,
-    ) -> AsyncIterator[str]:
-        """Yield text chunks and forward provider-reported usage updates when available."""
+    ) -> AsyncIterator[AIStreamEvent]:
+        """Yield typed text, usage, and terminal events from the provider stream."""
         raise NotImplementedError

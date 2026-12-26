@@ -445,8 +445,9 @@ def test_openai_compatible_stream_includes_system_guardrails(monkeypatch):
 
     async def collect():
         return [
-            part
-            async for part in provider.stream_reply("Current question", history)
+            event.text
+            async for event in provider.stream_reply("Current question", history)
+            if event.text
         ]
 
     assert asyncio.run(collect()) == ["streamed"]
@@ -479,8 +480,9 @@ def test_anthropic_stream_uses_native_system_guardrails(monkeypatch):
 
     async def collect():
         return [
-            part
-            async for part in provider.stream_reply("Current question", history)
+            event.text
+            async for event in provider.stream_reply("Current question", history)
+            if event.text
         ]
 
     assert asyncio.run(collect()) == ["streamed"]

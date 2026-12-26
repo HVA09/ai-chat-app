@@ -3,12 +3,12 @@
 وأي مزوّد يوفر نفس الصيغة (DeepSeek مثلًا)
 """
 import json
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 
 import httpx
 
 from app.config import settings
-from app.services.ai_providers.base import AIStreamUsage, AIProvider, AIReply, AIToolCall, AIToolReply, report_stream_usage
+from app.services.ai_providers.base import AIStreamEvent, normalize_stream_usage, AIProvider, AIReply, AIToolCall, AIToolReply
 from app.services.ai_providers.instructions import with_system_prompt
 
 
@@ -138,8 +138,7 @@ class OpenAICompatibleProvider(AIProvider):
         self,
         message: str,
         history: list[dict[str, str]] | None = None,
-        on_usage: Callable[[AIStreamUsage], None] | None = None,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[AIStreamEvent]:
         async with httpx.AsyncClient(timeout=60.0) as client:
             async with client.stream(
                 "POST",
@@ -158,18 +157,20 @@ class OpenAICompatibleProvider(AIProvider):
                         continue
                     data = line[len("data: ") :]
                     if data.strip() == "[DONE]":
+                        yield AIStreamEvent(terminal=True)
                         break
                     chunk = json.loads(data)
                     usage = chunk.get("usage")
                     if isinstance(usage, dict):
-                        report_stream_usage(
-                            on_usage,
+                        normalized_usage = normalize_stream_usage(
                             usage.get("prompt_tokens"),
                             usage.get("completion_tokens"),
                         )
+                        if normalized_usage is not None:
+                            yield AIStreamEvent(usage=normalized_usage)
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
                     delta = (choices[0].get("delta") or {}).get("content")
                     if delta:
-                        yield delta
+                        yield AIStreamEvent(text=delta)

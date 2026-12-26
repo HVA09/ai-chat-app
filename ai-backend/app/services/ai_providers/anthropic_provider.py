@@ -3,12 +3,12 @@
 والرد يجي بصيغة content بدل choices
 """
 import json
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 
 import httpx
 
 from app.config import settings
-from app.services.ai_providers.base import AIStreamUsage, AIProvider, AIReply, report_stream_usage
+from app.services.ai_providers.base import AIStreamEvent, normalize_stream_usage, AIProvider, AIReply
 from app.services.ai_providers.instructions import SYSTEM_PROMPT
 
 ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
@@ -70,8 +70,7 @@ class AnthropicProvider(AIProvider):
         self,
         message: str,
         history: list[dict[str, str]] | None = None,
-        on_usage: Callable[[AIStreamUsage], None] | None = None,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[AIStreamEvent]:
         async with httpx.AsyncClient(timeout=60.0) as client:
             async with client.stream(
                 "POST",
@@ -93,11 +92,21 @@ class AnthropicProvider(AIProvider):
                     event_type = event.get("type")
                     if event_type == "message_start":
                         usage = (event.get("message") or {}).get("usage") or {}
-                        report_stream_usage(on_usage, usage.get("input_tokens"), None)
+                        normalized_usage = normalize_stream_usage(
+                            usage.get("input_tokens"), None
+                        )
+                        if normalized_usage is not None:
+                            yield AIStreamEvent(usage=normalized_usage)
                     elif event_type == "message_delta":
                         usage = event.get("usage") or {}
-                        report_stream_usage(on_usage, None, usage.get("output_tokens"))
+                        normalized_usage = normalize_stream_usage(
+                            None, usage.get("output_tokens")
+                        )
+                        if normalized_usage is not None:
+                            yield AIStreamEvent(usage=normalized_usage)
                     elif event_type == "content_block_delta":
                         text = event.get("delta", {}).get("text")
                         if text:
-                            yield text
+                            yield AIStreamEvent(text=text)
+                    elif event_type == "message_stop":
+                        yield AIStreamEvent(terminal=True)
