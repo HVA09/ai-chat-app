@@ -4,6 +4,8 @@ import asyncio
 
 from app.models.conversation import Conversation, Message, MessageRole
 from app.models.user import User
+from app.models.usage_log import UsageLog
+from app.services.ai_providers.base import AIStreamUsage
 from app.routers import chat as chat_router_module
 
 
@@ -16,7 +18,11 @@ class DisconnectingRequest:
         return self.calls >= 2
 
 
-async def fake_stream(*args, **kwargs):
+async def fake_stream(*args, on_provider_selected=None, on_usage=None, **kwargs):
+    if on_provider_selected is not None:
+        on_provider_selected("anthropic")
+    if on_usage is not None:
+        on_usage(AIStreamUsage(input_tokens=19, output_tokens=None))
     yield "first"
     yield "second"
 
@@ -71,3 +77,13 @@ def test_stream_stops_and_does_not_persist_partial_response(client, db_session, 
         .all()
     )
     assert assistants == []
+
+    usage = (
+        db_session.query(UsageLog)
+        .filter(UsageLog.endpoint == "/chat/stream")
+        .one()
+    )
+    assert usage.provider == "anthropic"
+    assert usage.input_tokens == 19
+    assert usage.output_tokens is None
+    assert usage.completion_status == "partial"

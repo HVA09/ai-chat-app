@@ -5,6 +5,8 @@ import pytest
 
 from app.config import settings as app_settings
 from app.routers import chat as chat_router_module
+from app.models.usage_log import UsageLog
+from app.services.ai_providers.base import AIStreamUsage
 from app.services.ai_providers.anthropic_provider import AnthropicProvider
 from app.services.ai_providers.factory import get_provider
 from app.services.ai_providers.gemini_provider import GeminiProvider
@@ -59,10 +61,12 @@ def test_gemini_maps_assistant_role_to_model():
     assert contents[2]["parts"][0]["text"] == "كيف حالك"
 
 
-def test_stream_chat_returns_sse_events(client, monkeypatch):
-    async def fake_stream(message, history=None, model=None, on_provider_selected=None, **kwargs):
+def test_stream_chat_returns_sse_events(client, monkeypatch, db_session):
+    async def fake_stream(message, history=None, model=None, on_provider_selected=None, on_usage=None, **kwargs):
         if on_provider_selected is not None:
             on_provider_selected("gemini")
+        if on_usage is not None:
+            on_usage(AIStreamUsage(input_tokens=12, output_tokens=7))
         for chunk in ["مرحبا", " بك"]:
             yield chunk
     monkeypatch.setattr(chat_router_module, "stream_ai_reply", fake_stream)
@@ -74,6 +78,12 @@ def test_stream_chat_returns_sse_events(client, monkeypatch):
     assert "event: chunk" in body
     assert "مرحبا" in body
     assert "event: done" in body
+    usage = db_session.query(UsageLog).filter_by(endpoint="/chat/stream").one()
+    assert usage.provider == "gemini"
+    assert usage.model is not None
+    assert usage.input_tokens == 12
+    assert usage.output_tokens == 7
+    assert usage.completion_status == "completed"
 
 
 def test_stream_chat_requires_authentication(client):

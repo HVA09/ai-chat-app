@@ -45,6 +45,7 @@ from app.schemas.chat import (
 )
 from app.services.ai_agent import AgentModeError, extract_agent_request, run_agent
 from app.services.ai_providers.base import AIStreamUsage
+from app.services.ai_providers.base import AIStreamUsage
 from app.services.ai_service import get_ai_reply, get_ai_vision_reply, stream_ai_reply
 from app.services.embeddings import EmbeddingServiceError
 from app.services.rag import (
@@ -295,6 +296,7 @@ async def compare_ai_models(
                 output_tokens=reply.output_tokens,
                 provider=reply.provider,
                 latency_ms=reply.latency_ms,
+                completion_status="completed",
             )
         )
         db.commit()
@@ -1344,6 +1346,7 @@ async def analyze_attached_image(
             output_tokens=reply.output_tokens,
             provider=reply.provider,
             latency_ms=reply.latency_ms,
+            completion_status="completed",
         )
     )
     db.commit()
@@ -1665,6 +1668,7 @@ async def chat(
             provider=reply.provider,
             input_tokens=reply.input_tokens,
             output_tokens=reply.output_tokens,
+            completion_status="completed",
         )
     )
     db.commit()
@@ -1790,6 +1794,7 @@ async def chat_stream(
                             endpoint="/chat/agent",
                             input_tokens=input_tokens,
                             output_tokens=output_tokens,
+                            completion_status="completed",
                         )
                     )
                     db.commit()
@@ -2046,7 +2051,9 @@ async def chat_stream(
     stream_started_at = time.perf_counter()
 
     def _on_provider_selected(provider_name: str) -> None:
-        nonlocal selected_provider
+        nonlocal selected_provider, stream_usage
+        if selected_provider != provider_name:
+            stream_usage = AIStreamUsage()
         selected_provider = provider_name
 
     stream_usage = AIStreamUsage()
@@ -2345,7 +2352,9 @@ async def regenerate_chat_stream(
         stream_started_at = time.perf_counter()
 
         def _on_provider_selected(provider_name: str) -> None:
-            nonlocal selected_provider
+            nonlocal selected_provider, stream_usage
+            if selected_provider != provider_name:
+                stream_usage = AIStreamUsage()
             selected_provider = provider_name
 
         def _on_stream_usage(update: AIStreamUsage) -> None:
@@ -2539,7 +2548,9 @@ async def edit_chat_stream(
         stream_started_at = time.perf_counter()
 
         def _on_provider_selected(provider_name: str) -> None:
-            nonlocal selected_provider
+            nonlocal selected_provider, stream_usage
+            if selected_provider != provider_name:
+                stream_usage = AIStreamUsage()
             selected_provider = provider_name
 
         def _on_stream_usage(update: AIStreamUsage) -> None:
