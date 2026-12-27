@@ -477,7 +477,13 @@ async def upload_file(
         db.commit()
 
         try:
-            active_profile_id, _identity = active_storage_profile_identity()
+            try:
+                active_profile_id, _identity = active_storage_profile_identity()
+            except Exception:
+                intent.status = "blocked"
+                intent.last_error_code = "storage_binding_unavailable"
+                db.commit()
+                return
             if active_profile_id != storage_profile.id:
                 intent.status = "blocked"
                 intent.last_error_code = "storage_binding_mismatch"
