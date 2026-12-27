@@ -125,14 +125,20 @@ def publish_preview_artifact(
 ) -> PublishedPreview:
     if not storage_profile_id:
         raise PreviewArtifactError("هوية التخزين غير محددة قبل النشر.")
-    from app.services.storage_profiles import active_storage_profile_identity
+    from app.services.storage_profiles import capture_active_storage_binding
 
-    def assert_captured_binding() -> None:
-        active_id, _identity = active_storage_profile_identity()
+    def capture_verified_binding() -> dict:
+        try:
+            active_id, binding = capture_active_storage_binding()
+        except Exception as exc:
+            raise PreviewArtifactError(
+                "تعذر التقاط إعداد التخزين للنشر بأمان."
+            ) from exc
         if active_id != storage_profile_id:
             raise PreviewArtifactError(
                 "تغير إعداد التخزين بعد التقاط الهوية؛ أوقفنا النشر لمنع خلط الملفات."
             )
+        return binding
     try:
         artifact = base64.b64decode(build.artifact_base64, validate=True)
     except Exception as exc:
@@ -182,14 +188,14 @@ def publish_preview_artifact(
 
     attempted_object_keys: list[str] = []
     try:
-        # Validate the exact worker binding immediately before the first external write.
-        assert_captured_binding()
+        # Capture once and reuse this exact target for every object in this artifact.
+        binding = capture_verified_binding()
         for path, (content, content_type) in files.items():
             object_key = _object_key(project_id, artifact_id, path)
             # Include the current key too: a provider error may be returned after
             # the remote side has accepted some or all of the object.
             attempted_object_keys.append(object_key)
-            put_bytes(content, object_key, content_type)
+            put_bytes(content, object_key, content_type, binding=binding)
     except PreviewArtifactError:
         raise
     except Exception as exc:
@@ -222,16 +228,20 @@ def read_preview_file(
     safe_path = _safe_zip_path(path)
     if not storage_profile_id:
         raise PreviewArtifactError("Preview artifact storage provenance is unresolved")
-    from app.services.storage_profiles import active_storage_profile_identity
+    from app.services.storage_profiles import capture_active_storage_binding
 
     try:
-        active_profile_id, _identity = active_storage_profile_identity()
+        active_profile_id, binding = capture_active_storage_binding()
     except Exception as exc:
         raise PreviewArtifactError("Preview storage binding is unavailable") from exc
     if active_profile_id != storage_profile_id:
         raise PreviewArtifactError("Preview storage binding is not active on this worker")
     try:
-        content = get_bytes(_object_key(project_id, artifact_id, safe_path), max_bytes=settings.PREVIEW_MAX_ARTIFACT_BYTES)
+        content = get_bytes(
+            _object_key(project_id, artifact_id, safe_path),
+            max_bytes=settings.PREVIEW_MAX_ARTIFACT_BYTES,
+            binding=binding,
+        )
     except StorageError as exc:
         raise PreviewArtifactError("تعذر قراءة artifact المعاينة.") from exc
     content_type = mimetypes.guess_type(safe_path)[0] or "application/octet-stream"

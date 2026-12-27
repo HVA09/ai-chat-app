@@ -19,9 +19,9 @@ class StorageError(RuntimeError):
     pass
 
 
-def _local_bytes_path(object_key: str) -> Path:
+def _local_bytes_path(object_key: str, binding: dict | None = None) -> Path:
     """Map an object key to an opaque, filesystem-safe local filename."""
-    upload_root = Path(settings.UPLOAD_DIR).resolve()
+    upload_root = Path((binding or {}).get("root_path") or settings.UPLOAD_DIR).resolve()
     generated_root = upload_root / ".generated-objects"
     try:
         generated_root.mkdir(parents=True, exist_ok=True)
@@ -88,20 +88,27 @@ def put_file(path: Path, object_key: str, content_type: str, *, binding: dict | 
         raise StorageError("فشل رفع الملف إلى Object Storage") from exc
 
 
-def put_bytes(content: bytes, object_key: str, content_type: str) -> None:
-    """Store small generated artifacts in object storage, with local fallback."""
+def put_bytes(
+    content: bytes,
+    object_key: str,
+    content_type: str,
+    *,
+    binding: dict | None = None,
+) -> None:
+    """Store generated artifacts using one immutable operation-scoped binding."""
     if not object_key or object_key.startswith("/") or ".." in Path(object_key).parts:
         raise StorageError("مسار التخزين غير صالح")
-    if not _s3_enabled():
-        target = _local_bytes_path(object_key)
+    if not _s3_enabled(binding):
+        target = _local_bytes_path(object_key, binding)
         try:
             target.write_bytes(content)
         except OSError as exc:
             raise StorageError("فشل حفظ الملف المولد") from exc
         return
     try:
-        _client().put_object(
-            Bucket=settings.S3_BUCKET,
+        bucket = (binding or {}).get("bucket", settings.S3_BUCKET)
+        _client(binding).put_object(
+            Bucket=bucket,
             Key=object_key,
             Body=content,
             ContentType=content_type,
@@ -110,15 +117,20 @@ def put_bytes(content: bytes, object_key: str, content_type: str) -> None:
         raise StorageError("فشل رفع الملف المولد إلى Object Storage") from exc
 
 
-def get_bytes(object_key: str, max_bytes: int | None = None) -> bytes:
+def get_bytes(
+    object_key: str,
+    max_bytes: int | None = None,
+    *,
+    binding: dict | None = None,
+) -> bytes:
     """Read bytes, optionally enforcing a hard size bound for generated artifacts."""
     if not object_key or object_key.startswith("/") or ".." in Path(object_key).parts:
         raise StorageError("مسار التخزين غير صالح")
     if max_bytes is not None and max_bytes < 0:
         raise StorageError("حد القراءة غير صالح")
-    if not _s3_enabled():
+    if not _s3_enabled(binding):
         try:
-            target = _local_bytes_path(object_key)
+            target = _local_bytes_path(object_key, binding)
             if max_bytes is not None and target.stat().st_size > max_bytes:
                 raise StorageError("الملف يتجاوز حد القراءة")
             return target.read_bytes()
@@ -128,7 +140,8 @@ def get_bytes(object_key: str, max_bytes: int | None = None) -> bytes:
             raise StorageError("تعذر قراءة الملف المولد") from exc
     body = None
     try:
-        response = _client().get_object(Bucket=settings.S3_BUCKET, Key=object_key)
+        bucket = (binding or {}).get("bucket", settings.S3_BUCKET)
+        response = _client(binding).get_object(Bucket=bucket, Key=object_key)
         body = response["Body"]
         if max_bytes is not None and response.get("ContentLength", max_bytes + 1) > max_bytes:
             raise StorageError("الملف يتجاوز حد القراءة")
