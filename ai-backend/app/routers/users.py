@@ -479,11 +479,21 @@ def delete_account(
             .first()
             is not None
         )
+        has_unresolved_uploads = (
+            db.query(UploadLease.id)
+            .filter(
+                UploadLease.account_user_id == user_id,
+                UploadLease.storage_profile_id.is_(None),
+                UploadLease.status.in_(("receiving", "queued", "processing", "cleanup_pending")),
+            )
+            .first()
+            is not None
+        )
         for profile_id in profile_ids:
             enqueue_user_storage_cleanup(
                 db, user_id, storage_profile_id=profile_id
             )
-        if has_unresolved_files or not profile_ids:
+        if has_unresolved_files or has_unresolved_uploads or not profile_ids:
             enqueue_user_storage_cleanup(db, user_id)
         log_event(
             db,
