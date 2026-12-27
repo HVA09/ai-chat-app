@@ -520,17 +520,22 @@ async def upload_file(
                                 succeeded=False,
                                 error_code="storage_delete_failed",
                             )
+                            enqueue_file_storage_cleanup(
+                                db, object_key, destination,
+                                storage_profile_id=storage_profile.id, binding=upload_binding,
+                            )
                         else:
                             record_upload_cleanup_attempt(
                                 db,
                                 intent_id=intent.id,
                                 succeeded=True,
                             )
-                        if upload_lease_id:
-                            mark_upload_lease_cleaned(
-                                db, lease_id=upload_lease_id, generation=upload_lease_generation
-                            )
+                            if upload_lease_id:
+                                mark_upload_lease_cleaned(
+                                    db, lease_id=upload_lease_id, generation=upload_lease_generation
+                                )
                         db.commit()
+                        dispatch_storage_cleanup()
                 else:
                     db.commit()
             except Exception:
@@ -570,7 +575,16 @@ async def upload_file(
             # A committed attachment still owns this key; fail closed.
             db.rollback()
             return
-        if intent.status in {"completed", "blocked"}:
+        if intent.status == "completed":
+            if upload_lease_id:
+                mark_upload_lease_cleaned(
+                    db, lease_id=upload_lease_id, generation=upload_lease_generation
+                )
+                db.commit()
+            else:
+                db.rollback()
+            return
+        if intent.status == "blocked":
             db.rollback()
             return
         if intent.storage_profile_id != storage_profile.id or upload_binding is None:
@@ -603,6 +617,7 @@ async def upload_file(
                 storage_profile_id=storage_profile.id, binding=upload_binding,
             )
             db.commit()
+            dispatch_storage_cleanup()
             if not preserve_original_error:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
