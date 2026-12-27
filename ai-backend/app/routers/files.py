@@ -44,7 +44,10 @@ from app.services.storage_cleanup_outbox import (
     enqueue_file_storage_cleanup,
     record_file_cleanup_failure,
 )
-from app.services.storage_profiles import get_or_create_active_storage_profile
+from app.services.storage_profiles import (
+    active_storage_profile_identity,
+    get_or_create_active_storage_profile,
+)
 from app.services.file_read_leases import (
     FileUnavailableError,
     acquire_file_read_lease,
@@ -389,6 +392,10 @@ async def upload_file(
     object_key = f"users/{current_user.id}/{stored_filename}"
     destination = _user_upload_dir(current_user.id) / stored_filename
 
+    # Capture and persist the immutable backend binding before the first
+    # external storage write. Never infer ownership from config after upload.
+    storage_profile = get_or_create_active_storage_profile(db)
+
     # Quotas, ownership and workspace access have been checked. Do not hold a
     # DB checkout while awaiting upload bytes or writing the object to storage.
     commit_and_release_connection(db)
@@ -425,6 +432,16 @@ async def upload_file(
         temp_path.replace(destination)
         temp_path = None
         try:
+            try:
+                active_profile_id, _identity = active_storage_profile_identity()
+            except Exception as exc:
+                raise StorageError(
+                    "تعذر التحقق من هوية التخزين قبل رفع الملف"
+                ) from exc
+            if active_profile_id != storage_profile.id:
+                raise StorageError(
+                    "تغير إعداد التخزين قبل رفع الملف؛ أوقفنا العملية"
+                )
             put_file(destination, object_key, sniffed)
         except StorageError as exc:
             destination.unlink(missing_ok=True)
@@ -616,7 +633,6 @@ async def upload_file(
                     detail="لم تعد تملك صلاحية تعديل ملفات هذا المشروع.",
                 )
 
-    storage_profile = get_or_create_active_storage_profile(db)
     attachment = FileAttachment(
         user_id=upload_user_id,
         workspace_id=workspace_id,
