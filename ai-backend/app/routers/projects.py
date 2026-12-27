@@ -1,6 +1,7 @@
 """مسارات المشاريع داخل مساحات العمل."""
 
 import json
+import logging
 import re
 import tomllib
 from datetime import UTC, datetime
@@ -69,6 +70,7 @@ from app.services.storage_profiles import get_or_create_active_storage_profile
 from app.services.storage_cleanup_outbox import (
     dispatch_storage_cleanup,
     enqueue_preview_artifact_cleanup,
+    enqueue_file_storage_cleanup,
 )
 from app.services.project_preview_artifact_registry import (
     delete_preview_artifact as delete_registered_preview_artifact,
@@ -88,6 +90,7 @@ from app.services.project_preview_builder import (
 )
 
 router = APIRouter(prefix="/projects", tags=["Workspace Projects"])
+logger = logging.getLogger(__name__)
 
 
 def _get_membership(
@@ -1012,7 +1015,33 @@ async def build_project_preview(
             published.size_bytes,
             list(published.file_paths),
         )
-    except (PreviewBuilderError, PreviewArtifactError) as exc:
+    except PreviewArtifactError as exc:
+        # If a provider failed after accepting any object, durably queue an
+        # idempotent delete against the exact profile captured before publishing.
+        if exc.cleanup_object_keys and exc.storage_profile_id:
+            try:
+                from app.services.storage import _local_bytes_path
+
+                for object_key in exc.cleanup_object_keys:
+                    enqueue_file_storage_cleanup(
+                        db,
+                        object_key,
+                        _local_bytes_path(object_key),
+                        storage_profile_id=exc.storage_profile_id,
+                    )
+                db.commit()
+                dispatch_storage_cleanup()
+            except Exception:
+                db.rollback()
+                logger.exception(
+                    "Could not persist compensation for partially published preview %s",
+                    project_id,
+                )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="خدمة بناء أو نشر المعاينة غير متاحة أو رفضت الطلب.",
+        ) from exc
+    except PreviewBuilderError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="خدمة بناء أو نشر المعاينة غير متاحة أو رفضت الطلب.",
