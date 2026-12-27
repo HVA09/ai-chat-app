@@ -457,6 +457,7 @@ async def upload_file(
                 if intent is not None and intent.status == "pending":
                     db.commit()
                     if intent.storage_profile_id != storage_profile.id:
+                        destination.unlink(missing_ok=True)
                         intent.status = "blocked"
                         intent.last_error_code = "storage_binding_mismatch"
                         db.commit()
@@ -466,6 +467,7 @@ async def upload_file(
                         except Exception:
                             active_profile_id = None
                         if active_profile_id != storage_profile.id:
+                            destination.unlink(missing_ok=True)
                             intent.status = "blocked"
                             intent.last_error_code = "storage_binding_mismatch"
                             db.commit()
@@ -524,6 +526,7 @@ async def upload_file(
             db.rollback()
             return
         if intent.storage_profile_id != storage_profile.id:
+            destination.unlink(missing_ok=True)
             intent.status = "blocked"
             intent.last_error_code = "storage_binding_mismatch"
             db.commit()
@@ -534,11 +537,13 @@ async def upload_file(
             try:
                 active_profile_id, _identity = active_storage_profile_identity()
             except Exception:
+                destination.unlink(missing_ok=True)
                 intent.status = "blocked"
                 intent.last_error_code = "storage_binding_unavailable"
                 db.commit()
                 return
             if active_profile_id != storage_profile.id:
+                destination.unlink(missing_ok=True)
                 intent.status = "blocked"
                 intent.last_error_code = "storage_binding_mismatch"
                 db.commit()
