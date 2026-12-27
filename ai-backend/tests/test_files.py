@@ -42,7 +42,7 @@ def _disable_object_storage(monkeypatch):
         monkeypatch.setattr(app_settings, name, "")
 
 
-def test_upload_file_success(client, tmp_path, monkeypatch):
+def test_upload_file_success(client, tmp_path, monkeypatch, db_session):
     monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
     token = _register_and_login(client)
     headers = {"Authorization": f"Bearer {token}"}
@@ -52,6 +52,14 @@ def test_upload_file_success(client, tmp_path, monkeypatch):
     assert body["original_filename"] == "test.png"
     assert body["content_type"] == "image/png"
     assert body["size_bytes"] == len(b"\x89PNG\r\n\x1a\n" + b"fake")
+    from app.models.upload_lease import UploadLease
+
+    lease = db_session.query(UploadLease).filter(
+        UploadLease.attachment_id == body["id"]
+    ).one()
+    assert lease.status == "committed"
+    assert lease.account_user_id == lease.user_id
+    assert lease.storage_profile_id is not None
 
 
 def test_upload_uses_captured_storage_root_when_global_setting_changes(
@@ -105,7 +113,13 @@ def test_upload_lock_failure_attempts_cleanup_without_masking_original_error(
     monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
     events = []
 
+    lock_calls = 0
+
     def fail_user_lock(_db, _user_id):
+        nonlocal lock_calls
+        lock_calls += 1
+        if lock_calls == 1:
+            return True
         raise RuntimeError("user lock query failed")
 
     def fake_put_file(_path, object_key, _content_type, **_kwargs):
@@ -135,6 +149,12 @@ def test_upload_lock_failure_attempts_cleanup_without_masking_original_error(
         "record_upload_cleanup_attempt",
         lambda *_args, **_kwargs: events.append(("outbox", None)),
     )
+    monkeypatch.setattr(
+        files_router,
+        "enqueue_file_storage_cleanup",
+        lambda *_args, **_kwargs: events.append(("outbox_enqueued", None)),
+    )
+    monkeypatch.setattr(files_router, "dispatch_storage_cleanup", lambda: None)
 
     token = _register_and_login(client, "upload-lock-failure@example.com")
     headers = {"Authorization": f"Bearer {token}"}
@@ -146,7 +166,7 @@ def test_upload_lock_failure_attempts_cleanup_without_masking_original_error(
             headers=headers,
         )
 
-    assert [event[0] for event in events] == ["stored", "cleanup_failed", "outbox"]
+    assert [event[0] for event in events] == ["stored", "cleanup_failed", "outbox", "outbox_enqueued"]
 
 
 def test_upload_releases_db_before_storage_and_embedding_io(client, tmp_path, monkeypatch):
@@ -177,7 +197,7 @@ def test_upload_releases_db_before_storage_and_embedding_io(client, tmp_path, mo
     )
 
     assert response.status_code == 201
-    assert events == ["release", "storage", "release", "embedding"]
+    assert events == ["release", "release", "storage", "release", "embedding"]
 
 
 def test_upload_rejects_unsupported_type(client, tmp_path, monkeypatch):
@@ -2316,3 +2336,28 @@ def test_project_upload_does_not_persist_embeddings_after_workspace_role_downgra
 
     assert response.status_code == 403
     assert persisted == []
+
+
+
+def test_upload_refuses_provider_write_when_account_deleted_before_admission(
+    client, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(files_router, "lock_user_for_update", lambda *_args: False)
+    storage_calls = []
+    monkeypatch.setattr(
+        files_router,
+        "put_file",
+        lambda *_args, **_kwargs: storage_calls.append("write"),
+    )
+
+    token = _register_and_login(client, "upload-admission-denied@example.com")
+    response = client.post(
+        "/files/upload",
+        files={"file": ("denied.csv", b"name,value\nalpha,1\n", "text/csv")},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 404
+    assert storage_calls == []
+    assert list(tmp_path.rglob("*")) == []

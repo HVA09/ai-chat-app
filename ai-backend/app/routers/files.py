@@ -462,30 +462,31 @@ async def upload_file(
 
         # Admission and account deletion serialize on the same User row.
         # Persist the lease before provider I/O, then release the DB connection.
-        if not lock_user_for_update(db, upload_user_id):
+        try:
+            if not lock_user_for_update(db, upload_user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="الحساب غير موجود",
+                )
+            locked_user = db.get(User, upload_user_id)
+            if locked_user is None or not locked_user.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="الحساب غير متاح",
+                )
+            upload_lease, upload_lease_token = create_upload_lease(
+                db,
+                user_id=upload_user_id,
+                object_key=object_key,
+                storage_profile_id=storage_profile.id,
+            )
+            upload_lease_id = upload_lease.id
+            upload_lease_generation = upload_lease.generation
+            commit_and_release_connection(db)
+        except Exception:
             db.rollback()
             destination.unlink(missing_ok=True)
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="الحساب غير موجود",
-            )
-        locked_user = db.get(User, upload_user_id)
-        if locked_user is None or not locked_user.is_active:
-            db.rollback()
-            destination.unlink(missing_ok=True)
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="الحساب غير متاح",
-            )
-        upload_lease, upload_lease_token = create_upload_lease(
-            db,
-            user_id=upload_user_id,
-            object_key=object_key,
-            storage_profile_id=storage_profile.id,
-        )
-        upload_lease_id = upload_lease.id
-        upload_lease_generation = upload_lease.generation
-        commit_and_release_connection(db)
+            raise
 
         try:
             put_file(destination, object_key, sniffed, binding=upload_binding)
@@ -519,10 +520,18 @@ async def upload_file(
                             generation=upload_lease_generation,
                         )
                     db.commit()
-                elif intent.status == "blocked" or upload_binding is None:
+                elif (
+                    intent.status == "blocked"
+                    or intent.storage_profile_id != storage_profile.id
+                    or upload_binding is None
+                ):
                     if intent.status != "blocked":
                         intent.status = "blocked"
-                        intent.last_error_code = "storage_binding_unavailable"
+                        intent.last_error_code = (
+                            "storage_binding_unavailable"
+                            if upload_binding is None
+                            else "storage_binding_mismatch"
+                        )
                     db.commit()
                 else:
                     db.commit()
@@ -607,7 +616,11 @@ async def upload_file(
                 )
             db.commit()
             return
-        if intent.status == "blocked" or intent.storage_profile_id != storage_profile.id or upload_binding is None:
+        if (
+            intent.status == "blocked"
+            or intent.storage_profile_id != storage_profile.id
+            or upload_binding is None
+        ):
             intent.status = "blocked"
             intent.last_error_code = (
                 "storage_binding_unavailable"
