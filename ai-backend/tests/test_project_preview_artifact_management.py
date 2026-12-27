@@ -417,9 +417,14 @@ def test_partial_preview_publication_queues_cleanup_on_captured_profile(
         object_key = f"previews/{project_id}/partial-artifact/dist/index.html"
         attempted["key"] = object_key
         attempted["profile"] = storage_profile_id
+        from app.services.storage_profiles import capture_active_storage_binding
+
+        captured_profile_id, captured_binding = capture_active_storage_binding()
+        assert captured_profile_id == storage_profile_id
         raise projects_router.PreviewArtifactError(
             "simulated provider failure after first write",
             storage_profile_id=storage_profile_id,
+            storage_binding=captured_binding,
             cleanup_object_keys=(object_key,),
         )
 
