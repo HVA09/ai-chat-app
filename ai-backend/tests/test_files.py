@@ -695,6 +695,7 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
         ("S3_SECRET_ACCESS_KEY", "test-secret-key"),
     ):
         monkeypatch.setattr(app_settings, name, value)
+    monkeypatch.setenv("S3_CREDENTIAL_VERSION_REF", "test-credential-version")
 
     objects = {}
     operations = []
@@ -827,8 +828,13 @@ def test_upload_failure_cleans_partial_file_and_allows_retry(
         except KeyError as exc:
             raise FileNotFoundError(object_key) from exc
 
+    def fake_delete_file(object_key, fallback_path):
+        objects.pop(object_key, None)
+        fallback_path.unlink(missing_ok=True)
+
     monkeypatch.setattr(files_router, "put_file", fake_put_file)
     monkeypatch.setattr(files_router, "open_file", fake_open_file)
+    monkeypatch.setattr(files_router, "delete_stored_file", fake_delete_file)
     _patch_noop_upload_index(monkeypatch)
     token = _register_and_login(client, "files-storage-failure@example.com")
     headers = {"Authorization": f"Bearer {token}"}
