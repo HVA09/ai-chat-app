@@ -190,3 +190,26 @@ def test_publish_preview_fails_closed_if_storage_binding_changes(monkeypatch):
         )
 
     assert stored == []
+
+
+def test_read_preview_fails_closed_when_recorded_binding_is_not_active(monkeypatch):
+    reads = []
+    monkeypatch.setattr(
+        artifacts,
+        "get_bytes",
+        lambda *args, **kwargs: reads.append(args) or b"content",
+    )
+    monkeypatch.setattr(
+        "app.services.storage_profiles.active_storage_profile_identity",
+        lambda: ("different-profile", {}),
+    )
+
+    with pytest.raises(artifacts.PreviewArtifactError, match="not active"):
+        artifacts.read_preview_file(
+            1,
+            "artifact",
+            "dist/index.html",
+            storage_profile_id="captured-profile",
+        )
+
+    assert reads == []
