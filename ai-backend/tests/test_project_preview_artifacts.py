@@ -37,8 +37,12 @@ def test_publish_preview_rejects_zip_path_traversal(monkeypatch):
     monkeypatch.setattr(artifacts, "put_bytes", lambda *args, **kwargs: None)
     build = _build_response({"../index.html": b"<html></html>"})
 
+    from app.services.storage_profiles import active_storage_profile_identity
+    profile_id, _identity = active_storage_profile_identity()
     with pytest.raises(artifacts.PreviewArtifactError):
-        artifacts.publish_preview_artifact(1, build)
+        artifacts.publish_preview_artifact(
+            1, build, storage_profile_id=profile_id
+        )
 
 
 def test_publish_preview_stores_only_regular_files(monkeypatch):
@@ -56,7 +60,11 @@ def test_publish_preview_stores_only_regular_files(monkeypatch):
         }
     )
 
-    published = artifacts.publish_preview_artifact(1, build)
+    from app.services.storage_profiles import active_storage_profile_identity
+    profile_id, _identity = active_storage_profile_identity()
+    published = artifacts.publish_preview_artifact(
+        1, build, storage_profile_id=profile_id
+    )
 
     assert published.artifact_id
     assert published.entrypoint == "dist/index.html"
