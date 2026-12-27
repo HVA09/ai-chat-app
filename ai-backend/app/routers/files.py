@@ -690,6 +690,13 @@ async def upload_file(
             # Project ACL is checked again after provider I/O and while the
             # workspace lock is held, so role downgrade/removal cannot race
             # with chunk persistence.
+            user_now = db.get(User, upload_user_id)
+            if user_now is None:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="الحساب غير موجود",
+                )
             if project_id is not None:
                 project_now = (
                     db.query(WorkspaceProject)
@@ -700,16 +707,22 @@ async def upload_file(
                     )
                     .first()
                 )
-                user_now = db.get(User, upload_user_id)
-                if (
-                    project_now is None
-                    or user_now is None
-                    or not can_edit_project(project_now, user_now, db)
-                ):
+                if project_now is None or not can_edit_project(project_now, user_now, db):
                     db.rollback()
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="تم سحب صلاحية تعديل المشروع أثناء فهرسة الملف",
+                    )
+            elif workspace_id is not None:
+                # Workspace-only attachments retain their membership policy:
+                # a removed member must not persist provider output.
+                try:
+                    _get_workspace_membership(workspace_id, user_now, db)
+                except HTTPException:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="تم سحب عضويتك في مساحة العمل أثناء فهرسة الملف",
                     )
 
             if extracted_text_fingerprint(latest_attachment.extracted_text) != prepared.text_fingerprint:
