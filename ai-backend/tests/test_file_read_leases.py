@@ -1399,8 +1399,15 @@ def test_materialize_context_failure_retains_reader_lease(monkeypatch, tmp_path)
         lambda lease_id, **kwargs: unresolved.append((lease_id, kwargs["reason"])),
     )
 
+    observed = {}
+
     @contextmanager
-    def failed_materialization(_object_key, _fallback_path, *, binding=None):
+    def failed_materialization(object_key, fallback_path, *, binding=None):
+        observed.update(
+            object_key=object_key,
+            fallback_path=fallback_path,
+            binding=binding,
+        )
         yield tmp_path / "materialized.bin"
         raise OSError("source close failed")
 
@@ -1409,13 +1416,22 @@ def test_materialize_context_failure_retains_reader_lease(monkeypatch, tmp_path)
     monkeypatch.setattr(
         storage_profiles,
         "capture_active_storage_binding",
-        lambda: ("captured-profile", {"provider": "s3", "bucket": "captured", "root_path": str(tmp_path)}),
+        lambda: (
+            "captured-profile",
+            {
+                "provider": "s3",
+                "bucket": "captured",
+                "root_path": str(tmp_path),
+            },
+        ),
     )
 
     attachment = SimpleNamespace(
         id=123,
         object_key="users/1/file.bin",
         storage_profile_id="captured-profile",
+        user_id=7,
+        stored_filename="file.bin",
     )
     with pytest.raises(OSError, match="source close failed"):
         with file_read_leases.leased_materialize_file(
@@ -1423,6 +1439,9 @@ def test_materialize_context_failure_retains_reader_lease(monkeypatch, tmp_path)
         ):
             pass
 
+    assert observed["object_key"] == "users/1/file.bin"
+    assert observed["fallback_path"] == tmp_path / "7" / "file.bin"
+    assert observed["binding"]["bucket"] == "captured"
     assert releases == []
     assert unresolved == [
         ("lease-materialize-failure", "materialization_or_consumer_exit_unconfirmed")
