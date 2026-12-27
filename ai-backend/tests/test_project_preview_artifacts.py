@@ -168,3 +168,25 @@ def test_publish_preview_rejects_duplicate_normalized_paths(monkeypatch):
         artifacts.publish_preview_artifact(
             1, build, storage_profile_id=profile_id
         )
+
+
+def test_publish_preview_fails_closed_if_storage_binding_changes(monkeypatch):
+    stored = []
+    monkeypatch.setattr(
+        artifacts,
+        "put_bytes",
+        lambda *args, **kwargs: stored.append(args),
+    )
+    monkeypatch.setattr(artifacts.settings, "JWT_SECRET_KEY", "test-secret")
+    monkeypatch.setattr(
+        "app.services.storage_profiles.active_storage_profile_identity",
+        lambda: ("different-profile", {}),
+    )
+    build = _build_response({"dist/index.html": b"<html>bound</html>"})
+
+    with pytest.raises(artifacts.PreviewArtifactError, match="تغير إعداد التخزين"):
+        artifacts.publish_preview_artifact(
+            1, build, storage_profile_id="captured-profile"
+        )
+
+    assert stored == []
