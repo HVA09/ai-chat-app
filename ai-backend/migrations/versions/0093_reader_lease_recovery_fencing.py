@@ -1,6 +1,6 @@
 """Add durable reader lifecycle state and per-file fencing generations.
 
-Revision ID: 0093_reader_lease_recovery_fencing
+Revision ID: 0093_reader_lease_fencing
 Revises: 0092_usage_log_completion_status
 """
 from typing import Sequence, Union
@@ -9,7 +9,7 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision: str = "0093_reader_lease_recovery_fencing"
+revision: str = "0093_reader_lease_fencing"
 down_revision: Union[str, None] = "0092_usage_log_completion_status"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None

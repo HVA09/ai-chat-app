@@ -1,7 +1,7 @@
 """Persist the storage backend identity used by each preview artifact.
 
 Revision ID: 0094_preview_artifact_storage_provenance
-Revises: 0093_reader_lease_recovery_fencing
+Revises: 0093_reader_lease_fencing
 """
 from typing import Sequence, Union
 
@@ -10,7 +10,7 @@ import sqlalchemy as sa
 
 
 revision: str = "0094_preview_artifact_storage_provenance"
-down_revision: Union[str, None] = "0093_reader_lease_recovery_fencing"
+down_revision: Union[str, None] = "0093_reader_lease_fencing"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
