@@ -35,6 +35,9 @@ class UploadCleanupIntent(Base):
     )
     generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
     object_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    storage_profile_id: Mapped[str | None] = mapped_column(
+        ForeignKey("storage_profiles.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="pending", server_default="pending"
     )
