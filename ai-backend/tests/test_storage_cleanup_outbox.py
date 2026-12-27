@@ -35,9 +35,14 @@ def _worker_session_factory(db_session):
 
 def _active_storage_profile_id(db):
     """Persist the active profile so worker fixtures satisfy the provenance FK."""
-    from app.services.storage_profiles import get_or_create_active_storage_profile
+    from app.models.storage_profile import StorageProfile
+    from app.services.storage_profiles import active_storage_profile_identity
 
-    return get_or_create_active_storage_profile(db).id
+    profile_id, identity = active_storage_profile_identity()
+    if db.get(StorageProfile, profile_id) is None:
+        db.add(StorageProfile(id=profile_id, **identity))
+        db.flush()
+    return profile_id
 
 
 def test_storage_cleanup_worker_marks_successful_item_completed(db_session, monkeypatch):
