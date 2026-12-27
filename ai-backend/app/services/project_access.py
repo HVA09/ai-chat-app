@@ -15,8 +15,13 @@ def get_workspace_membership(
     current_user: User,
     db: Session,
 ) -> WorkspaceMember | None:
+    # ACL checks often run after an external I/O boundary. A matching ORM
+    # identity may already be present in this Session from the initial request
+    # authorization; refresh it so a concurrent membership removal/downgrade
+    # is not hidden by SQLAlchemy's identity map.
     return (
         db.query(WorkspaceMember)
+        .populate_existing()
         .filter(
             WorkspaceMember.workspace_id == project.workspace_id,
             WorkspaceMember.user_id == current_user.id,
@@ -30,8 +35,10 @@ def get_project_member(
     current_user: User,
     db: Session,
 ) -> ProjectMember | None:
+    # The same refresh requirement applies to project-role changes.
     return (
         db.query(ProjectMember)
+        .populate_existing()
         .filter(
             ProjectMember.project_id == project.id,
             ProjectMember.user_id == current_user.id,

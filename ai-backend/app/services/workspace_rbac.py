@@ -48,8 +48,11 @@ def get_workspace_membership(
     workspace_id: int,
     user_id: int,
 ) -> WorkspaceMember | None:
+    # Refresh a potentially cached membership before making an authorization
+    # decision after an I/O boundary or concurrent role change.
     return (
         db.query(WorkspaceMember)
+        .populate_existing()
         .filter(
             WorkspaceMember.workspace_id == workspace_id,
             WorkspaceMember.user_id == user_id,
@@ -65,8 +68,13 @@ def permissions_for_membership(
     if membership.role == WorkspaceRole.owner:
         return LEGACY_ROLE_PERMISSIONS[WorkspaceRole.owner]
 
+    # RBAC role permissions can also be changed independently. Expire and
+    # reload the relationship so cached role/permission collections cannot
+    # preserve revoked capabilities in this Session.
+    db.refresh(membership, attribute_names=["rbac_role"])
     role = membership.rbac_role
     if role is not None:
+        db.refresh(role, attribute_names=["permissions"])
         return frozenset(item.permission for item in role.permissions)
 
     return LEGACY_ROLE_PERMISSIONS[membership.role]
@@ -109,4 +117,5 @@ def require_workspace_permission(
 
 
 def role_permissions(db: Session, role: WorkspaceRBACRole) -> set[str]:
+    db.refresh(role, attribute_names=["permissions"])
     return {item.permission for item in role.permissions}
