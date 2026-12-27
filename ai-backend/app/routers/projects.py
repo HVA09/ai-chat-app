@@ -65,6 +65,7 @@ from app.services.project_preview_artifact_registry import (
     expire_preview_artifacts,
     register_preview_artifact,
 )
+from app.services.storage_profiles import get_or_create_active_storage_profile
 from app.services.storage_cleanup_outbox import (
     dispatch_storage_cleanup,
     enqueue_preview_artifact_cleanup,
@@ -993,10 +994,17 @@ async def build_project_preview(
         # Recheck live access before publishing a bearer-token preview artifact.
         db.expire_all()
         project = _get_project(project_id, current_user, db)
+        # Persist the immutable storage binding before the first artifact write.
+        # Registration must use this exact ID, never whichever config is active later.
+        storage_profile = get_or_create_active_storage_profile(db)
         commit_and_release_connection(db)
 
         # Publishing uploads artifact objects; keep the DB pool free during storage I/O too.
-        published = publish_preview_artifact(project.id, build)
+        published = publish_preview_artifact(
+            project.id,
+            build,
+            storage_profile_id=storage_profile.id,
+        )
         register_preview_artifact(
             db,
             project.id,
