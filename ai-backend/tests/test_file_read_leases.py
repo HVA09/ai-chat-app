@@ -1914,3 +1914,40 @@ def test_project_reader_lease_stops_after_project_attachment_is_privatized(
                     synchronize_session=False
                 )
             cleanup_db.commit()
+
+
+def test_leased_materialization_rejects_missing_storage_provenance_before_lease(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from app.services import file_read_leases, storage_profiles
+
+    acquired = []
+    monkeypatch.setattr(
+        storage_profiles,
+        "require_active_storage_profile",
+        lambda profile_id: (_ for _ in ()).throw(
+            storage_profiles.StorageBindingUnavailableError(
+                "Storage resource has no verified backend provenance"
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        file_read_leases,
+        "acquire_file_read_lease",
+        lambda *args, **kwargs: acquired.append(args),
+    )
+    attachment = SimpleNamespace(
+        id=987654321,
+        object_key="users/1/legacy.bin",
+        storage_profile_id=None,
+    )
+
+    with pytest.raises(file_read_leases.FileUnavailableError):
+        with file_read_leases.leased_materialize_file(
+            attachment, object(), Path("legacy.bin")
+        ):
+            pass
+
+    assert acquired == []
