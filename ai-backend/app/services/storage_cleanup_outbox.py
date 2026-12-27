@@ -40,9 +40,10 @@ def enqueue_file_storage_cleanup(
     *,
     storage_profile_id: str | None = None,
     file_attachment_id: int | None = None,
+    binding: dict | None = None,
 ) -> StorageCleanupOutbox:
     """Add a single-object cleanup instruction using a safe relative path."""
-    root = Path(settings.UPLOAD_DIR).resolve()
+    root = Path((binding or {}).get("root_path") or settings.UPLOAD_DIR).resolve()
     resolved = Path(fallback_path).resolve()
     try:
         relative = resolved.relative_to(root)
