@@ -194,8 +194,24 @@ def publish_preview_artifact(
     )
 
 
-def read_preview_file(project_id: int, artifact_id: str, path: str) -> tuple[bytes, str]:
+def read_preview_file(
+    project_id: int,
+    artifact_id: str,
+    path: str,
+    *,
+    storage_profile_id: str | None,
+) -> tuple[bytes, str]:
     safe_path = _safe_zip_path(path)
+    if not storage_profile_id:
+        raise PreviewArtifactError("Preview artifact storage provenance is unresolved")
+    from app.services.storage_profiles import active_storage_profile_identity
+
+    try:
+        active_profile_id, _identity = active_storage_profile_identity()
+    except Exception as exc:
+        raise PreviewArtifactError("Preview storage binding is unavailable") from exc
+    if active_profile_id != storage_profile_id:
+        raise PreviewArtifactError("Preview storage binding is not active on this worker")
     try:
         content = get_bytes(_object_key(project_id, artifact_id, safe_path), max_bytes=settings.PREVIEW_MAX_ARTIFACT_BYTES)
     except StorageError as exc:
