@@ -25,6 +25,23 @@ def upgrade() -> None:
         "storage_cleanup_outbox",
         sa.Column("storage_profile_id", sa.String(length=64), nullable=True),
     )
+    op.add_column(
+        "upload_cleanup_intents",
+        sa.Column("storage_profile_id", sa.String(length=64), nullable=True),
+    )
+    op.create_foreign_key(
+        "fk_upload_cleanup_intents_storage_profile_id",
+        "upload_cleanup_intents",
+        "storage_profiles",
+        ["storage_profile_id"],
+        ["id"],
+        ondelete="RESTRICT",
+    )
+    op.create_index(
+        "ix_upload_cleanup_intents_storage_profile_id",
+        "upload_cleanup_intents",
+        ["storage_profile_id"],
+    )
     op.create_foreign_key(
         "fk_storage_cleanup_outbox_storage_profile_id",
         "storage_cleanup_outbox",
@@ -67,13 +84,19 @@ def downgrade() -> None:
             "WHERE status = 'unresolved' OR storage_profile_id IS NOT NULL"
         )
     ).scalar_one()
+    protected_upload_cleanup = op.get_bind().execute(
+        sa.text(
+            "SELECT count(*) FROM upload_cleanup_intents "
+            "WHERE storage_profile_id IS NOT NULL"
+        )
+    ).scalar_one()
     versioned_profiles = op.get_bind().execute(
         sa.text(
             "SELECT count(*) FROM storage_profiles "
             "WHERE credential_version_ref IS NOT NULL"
         )
     ).scalar_one()
-    if protected_cleanup or versioned_profiles:
+    if protected_cleanup or protected_upload_cleanup or versioned_profiles:
         raise RuntimeError(
             "Cannot downgrade while cleanup or storage credential provenance "
             "would be lost; reconcile/archive those records first"
@@ -88,6 +111,16 @@ def downgrade() -> None:
         "storage_cleanup_outbox",
         "status IN ('pending', 'running', 'completed', 'failed')",
     )
+    op.drop_index(
+        "ix_upload_cleanup_intents_storage_profile_id",
+        table_name="upload_cleanup_intents",
+    )
+    op.drop_constraint(
+        "fk_upload_cleanup_intents_storage_profile_id",
+        "upload_cleanup_intents",
+        type_="foreignkey",
+    )
+    op.drop_column("upload_cleanup_intents", "storage_profile_id")
     op.drop_index(
         "ix_storage_cleanup_outbox_storage_profile_id",
         table_name="storage_cleanup_outbox",
