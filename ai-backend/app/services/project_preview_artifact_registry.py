@@ -53,6 +53,14 @@ def register_preview_artifact(
         )
         .first()
     )
+    if (
+        existing is not None
+        and existing.storage_profile_id != published.storage_profile_id
+    ):
+        raise PreviewArtifactError(
+            "Artifact ID is already bound to a different storage profile; "
+            "refusing to relabel existing objects"
+        )
 
     superseded = (
         db.query(ProjectPreviewArtifact)
