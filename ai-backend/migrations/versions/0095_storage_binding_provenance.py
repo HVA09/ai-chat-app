@@ -61,14 +61,22 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    unresolved = op.get_bind().execute(
+    protected_cleanup = op.get_bind().execute(
         sa.text(
-            "SELECT count(*) FROM storage_cleanup_outbox WHERE status = 'unresolved'"
+            "SELECT count(*) FROM storage_cleanup_outbox "
+            "WHERE status = 'unresolved' OR storage_profile_id IS NOT NULL"
         )
     ).scalar_one()
-    if unresolved:
+    versioned_profiles = op.get_bind().execute(
+        sa.text(
+            "SELECT count(*) FROM storage_profiles "
+            "WHERE credential_version_ref IS NOT NULL"
+        )
+    ).scalar_one()
+    if protected_cleanup or versioned_profiles:
         raise RuntimeError(
-            "Cannot downgrade storage provenance while unresolved cleanup rows exist"
+            "Cannot downgrade while cleanup or storage credential provenance "
+            "would be lost; reconcile/archive those records first"
         )
     op.drop_constraint(
         "ck_storage_cleanup_outbox_status",
