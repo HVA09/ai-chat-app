@@ -1184,17 +1184,25 @@ def _perform_storage_cleanup(
 ) -> None:
     from app.services.storage import delete_file, delete_user_objects
 
+    from app.services.storage_profiles import (
+        StorageBindingUnavailableError,
+        active_storage_profile_identity,
+    )
+
     if not storage_profile_id:
-        raise RuntimeError(
+        raise StorageBindingUnavailableError(
             "Refusing storage cleanup without verified storage-profile provenance"
         )
-    from app.services.storage_profiles import active_storage_profile_identity
-
-    active_profile_id, _identity = active_storage_profile_identity()
+    try:
+        active_profile_id, _identity = active_storage_profile_identity()
+    except Exception as exc:
+        raise StorageBindingUnavailableError(
+            "The recorded storage profile cannot be resolved by this worker"
+        ) from exc
     if active_profile_id != storage_profile_id:
-        raise RuntimeError(
-            "Refusing cleanup because the active storage configuration "
-            "does not match the queued storage profile"
+        raise StorageBindingUnavailableError(
+            "The recorded storage profile is not active on this worker; "
+            "cleanup remains unresolved until that backend is available"
         )
 
     if operation == "delete_user_prefix":
@@ -1304,7 +1312,12 @@ def _run_storage_cleanup_outbox_batch(batch_size: int = 50) -> int:
                     "last_error": str(exc)[:1000],
                 }
                 from app.services.file_read_leases import ActiveFileReadLeaseError
-                if isinstance(exc, ActiveFileReadLeaseError):
+                from app.services.storage_profiles import StorageBindingUnavailableError
+                if isinstance(exc, StorageBindingUnavailableError):
+                    # Historical bindings are quarantined until their exact
+                    # backend can be resolved; never retry against today's config.
+                    values["status"] = "unresolved"
+                elif isinstance(exc, ActiveFileReadLeaseError):
                     # A live reader is a deferral, not a failed cleanup attempt.
                     values["status"] = "pending"
                     values["attempt_count"] = max(0, attempt_count - 1)
