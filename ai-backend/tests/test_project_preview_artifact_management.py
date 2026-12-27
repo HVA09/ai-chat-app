@@ -54,8 +54,13 @@ def test_preview_artifact_registry_supersedes_previous(db_session, client, monke
 
     monkeypatch.setattr(storage_cleanup_outbox, "dispatch_storage_cleanup", lambda: None)
 
+    from app.services.storage_profiles import get_or_create_active_storage_profile
+    storage_profile = get_or_create_active_storage_profile(db_session)
+    db_session.flush()
+
     first = PublishedPreview(
         artifact_id="artifact-one",
+        storage_profile_id=storage_profile.id,
         token="v1.one",
         expires_at=int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp()),
         entrypoint="dist/index.html",
@@ -64,6 +69,7 @@ def test_preview_artifact_registry_supersedes_previous(db_session, client, monke
     )
     second = PublishedPreview(
         artifact_id="artifact-two",
+        storage_profile_id=storage_profile.id,
         token="v1.two",
         expires_at=int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp()),
         entrypoint="dist/index.html",
@@ -283,8 +289,12 @@ def test_delete_project_commits_preview_cleanup_intents_before_dispatch(
         headers=headers,
     ).json()
 
+    from app.services.storage_profiles import get_or_create_active_storage_profile
+    storage_profile = get_or_create_active_storage_profile(db_session)
+    db_session.flush()
     published = PublishedPreview(
         artifact_id="preview-delete-001",
+        storage_profile_id=storage_profile.id,
         token="v1.test",
         expires_at=int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp()),
         entrypoint="dist/index.html",
