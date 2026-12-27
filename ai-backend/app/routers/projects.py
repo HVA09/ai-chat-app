@@ -63,17 +63,9 @@ from app.services.project_file_retention import (
     privatize_project_attachments,
 )
 from app.services.project_preview_artifact_registry import (
+    delete_preview_artifact as delete_registered_preview_artifact,
     expire_preview_artifacts,
     register_preview_artifact,
-)
-from app.services.storage_profiles import get_or_create_active_storage_profile
-from app.services.storage_cleanup_outbox import (
-    dispatch_storage_cleanup,
-    enqueue_preview_artifact_cleanup,
-    enqueue_file_storage_cleanup,
-)
-from app.services.project_preview_artifact_registry import (
-    delete_preview_artifact as delete_registered_preview_artifact,
 )
 from app.services.project_preview_artifacts import (
     PreviewArtifactError,
@@ -88,6 +80,12 @@ from app.services.project_preview_builder import (
     PreviewBuilderError,
     build_javascript_preview,
 )
+from app.services.storage_cleanup_outbox import (
+    dispatch_storage_cleanup,
+    enqueue_file_storage_cleanup,
+    enqueue_preview_artifact_cleanup,
+)
+from app.services.storage_profiles import get_or_create_active_storage_profile
 
 router = APIRouter(prefix="/projects", tags=["Workspace Projects"])
 logger = logging.getLogger(__name__)

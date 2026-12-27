@@ -18,7 +18,6 @@ from app.models.conversation import Conversation, Message
 from app.models.conversation_folder import ConversationFolder
 from app.models.conversation_tag import ConversationTag
 from app.models.file_attachment import FileAttachment
-from app.models.upload_lease import UploadLease
 from app.models.project import WorkspaceProject
 from app.models.project_memory import ProjectMemory
 from app.models.saved_prompt import SavedPrompt
@@ -449,7 +448,7 @@ def delete_account(
         # A user may own objects across multiple historical storage profiles.
         # Enqueue one independently fenced cleanup per known profile; unknown
         # provenance gets its own unresolved record and is never guessed.
-        profile_ids = {
+        profile_ids = [
             profile_id
             for (profile_id,) in (
                 db.query(FileAttachment.storage_profile_id)
@@ -458,18 +457,7 @@ def delete_account(
                 .all()
             )
             if profile_id
-        }
-        # Include admitted provider writes that have not become attachments yet.
-        profile_ids.update(
-            profile_id
-            for (profile_id,) in (
-                db.query(UploadLease.storage_profile_id)
-                .filter(UploadLease.account_user_id == user_id)
-                .distinct()
-                .all()
-            )
-            if profile_id
-        )
+        ]
         has_unresolved_files = (
             db.query(FileAttachment.id)
             .filter(
@@ -479,21 +467,11 @@ def delete_account(
             .first()
             is not None
         )
-        has_unresolved_uploads = (
-            db.query(UploadLease.id)
-            .filter(
-                UploadLease.account_user_id == user_id,
-                UploadLease.storage_profile_id.is_(None),
-                UploadLease.status.in_(("receiving", "queued", "processing", "cleanup_pending")),
-            )
-            .first()
-            is not None
-        )
         for profile_id in profile_ids:
             enqueue_user_storage_cleanup(
                 db, user_id, storage_profile_id=profile_id
             )
-        if has_unresolved_files or has_unresolved_uploads or not profile_ids:
+        if has_unresolved_files or not profile_ids:
             enqueue_user_storage_cleanup(db, user_id)
         log_event(
             db,

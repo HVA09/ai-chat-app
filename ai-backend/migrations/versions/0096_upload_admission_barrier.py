@@ -41,13 +41,14 @@ def upgrade() -> None:
         "upload_leases",
         ["storage_profile_id"],
     )
+
+    # Preserve ownership even when the User row was already detached.
     op.execute(
         sa.text(
             "UPDATE upload_leases SET account_user_id = user_id "
             "WHERE account_user_id IS NULL AND user_id IS NOT NULL"
         )
     )
-    # Recover owner identity for legacy leases whose user FK was already nulled.
     op.execute(
         sa.text(
             "UPDATE upload_leases SET account_user_id = "
@@ -55,11 +56,12 @@ def upgrade() -> None:
             "WHERE account_user_id IS NULL AND object_key ~ '^users/[0-9]+/'"
         )
     )
-    # Recover storage provenance for old leases only when an existing
-    # cleanup intent explicitly recorded the exact profile.
+
+    # Recover provenance only from an intent that explicitly recorded it.
     op.execute(
         sa.text(
-            "UPDATE upload_leases AS lease SET storage_profile_id = intent.storage_profile_id "
+            "UPDATE upload_leases AS lease "
+            "SET storage_profile_id = intent.storage_profile_id "
             "FROM upload_cleanup_intents AS intent "
             "WHERE intent.lease_id = lease.id "
             "AND intent.generation = lease.generation "
@@ -67,21 +69,26 @@ def upgrade() -> None:
             "AND lease.storage_profile_id IS NULL"
         )
     )
-    # Legacy pending compensation intents had no worker. Reconstitute them as
-    # single-object outbox work only when the recorded profile and canonical
-    # user object-key shape are both known.
+
+    # A pending intent is durable evidence that the old request entered
+    # compensation. Retain the barrier until exact-object deletion succeeds.
     op.execute(
         sa.text(
-            "UPDATE upload_leases AS lease SET status = 'cleanup_pending', "
-            "owner_token_hash = NULL, expires_at = NULL "
+            "UPDATE upload_leases AS lease "
+            "SET status = 'cleanup_pending', owner_token_hash = NULL, expires_at = NULL "
             "WHERE lease.status IN ('receiving', 'queued', 'processing') "
-            "AND EXISTS (SELECT 1 FROM upload_cleanup_intents AS intent "
+            "AND EXISTS ("
+            "SELECT 1 FROM upload_cleanup_intents AS intent "
             "WHERE intent.lease_id = lease.id "
             "AND intent.generation = lease.generation "
             "AND intent.status = 'pending' "
-            "AND intent.storage_profile_id IS NOT NULL)"
+            "AND intent.storage_profile_id IS NOT NULL"
+            ")"
         )
     )
+
+    # Requeue only intents with an exact profile and canonical, single-object
+    # users/{id}/{filename} keys. Unknown provenance remains quarantined.
     op.execute(
         sa.text(
             "INSERT INTO storage_cleanup_outbox "
@@ -90,65 +97,21 @@ def upgrade() -> None:
             "completed_at, last_error, created_at) "
             "SELECT NULL, NULL, intent.storage_profile_id, 'delete_file', intent.object_key, "
             "split_part(intent.object_key, '/', 2) || '/' || "
-            "substring(intent.object_key from '^users/[0-9]+/(.*)
-
-
-def downgrade() -> None:
-    protected = op.get_bind().execute(
-        sa.text(
-            "SELECT count(*) FROM upload_leases "
-            "WHERE account_user_id IS NOT NULL OR storage_profile_id IS NOT NULL "
-            "OR status IN ('receiving', 'queued', 'processing', 'cleanup_pending')"
-        )
-    ).scalar_one()
-    if protected:
-        raise RuntimeError(
-            "Cannot downgrade while upload ownership or cleanup-barrier evidence remains"
-        )
-    op.drop_index("ix_upload_leases_storage_profile_id", table_name="upload_leases")
-    op.drop_index("ix_upload_leases_account_user_id", table_name="upload_leases")
-    op.drop_constraint(
-        "fk_upload_leases_storage_profile_id", "upload_leases", type_="foreignkey"
-    )
-    op.drop_column("upload_leases", "storage_profile_id")
-    op.drop_column("upload_leases", "account_user_id")
-), "
+            "substring(intent.object_key from '^users/[0-9]+/(.*)$'), "
             "'pending', 0, intent.next_attempt_at, NULL, NULL, NULL, "
             "'Recovered legacy pending upload cleanup intent', intent.created_at "
             "FROM upload_cleanup_intents AS intent "
             "WHERE intent.status = 'pending' "
             "AND intent.storage_profile_id IS NOT NULL "
-            "AND intent.object_key ~ '^users/[0-9]+/[^/]+
-
-
-def downgrade() -> None:
-    protected = op.get_bind().execute(
-        sa.text(
-            "SELECT count(*) FROM upload_leases "
-            "WHERE account_user_id IS NOT NULL OR storage_profile_id IS NOT NULL "
-            "OR status IN ('receiving', 'queued', 'processing', 'cleanup_pending')"
-        )
-    ).scalar_one()
-    if protected:
-        raise RuntimeError(
-            "Cannot downgrade while upload ownership or cleanup-barrier evidence remains"
-        )
-    op.drop_index("ix_upload_leases_storage_profile_id", table_name="upload_leases")
-    op.drop_index("ix_upload_leases_account_user_id", table_name="upload_leases")
-    op.drop_constraint(
-        "fk_upload_leases_storage_profile_id", "upload_leases", type_="foreignkey"
-    )
-    op.drop_column("upload_leases", "storage_profile_id")
-    op.drop_column("upload_leases", "account_user_id")
- "
-            "AND NOT EXISTS (SELECT 1 FROM storage_cleanup_outbox AS outbox "
+            "AND intent.object_key ~ '^users/[0-9]+/[^/]+$' "
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM storage_cleanup_outbox AS outbox "
             "WHERE outbox.operation = 'delete_file' "
             "AND outbox.object_key = intent.object_key "
-            "AND outbox.storage_profile_id = intent.storage_profile_id)"
+            "AND outbox.storage_profile_id = intent.storage_profile_id"
+            ")"
         )
     )
-    # Historical leases/intents without a known profile remain blocked.
-    # They must not be used to authorize destructive cleanup.
 
 
 def downgrade() -> None:
@@ -163,6 +126,7 @@ def downgrade() -> None:
         raise RuntimeError(
             "Cannot downgrade while upload ownership or cleanup-barrier evidence remains"
         )
+
     op.drop_index("ix_upload_leases_storage_profile_id", table_name="upload_leases")
     op.drop_index("ix_upload_leases_account_user_id", table_name="upload_leases")
     op.drop_constraint(

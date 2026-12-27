@@ -5,8 +5,6 @@ import pytest
 
 from app.config import settings as app_settings
 from app.models.storage_cleanup_outbox import StorageCleanupOutbox
-from app.models.upload_lease import UploadLease
-from app.models.upload_cleanup_intent import UploadCleanupIntent
 from app import tasks
 
 
@@ -869,81 +867,3 @@ def test_cleanup_worker_quarantines_profile_not_available_on_this_worker(
     assert saved.locked_at is None
     assert saved.lease_token is None
     assert "not active on this worker" in saved.last_error
-
-
-
-@pytest.mark.parametrize("lease_status", ["receiving", "cleanup_pending"])
-def test_user_prefix_cleanup_defers_for_admitted_upload(tmp_path, db_session, monkeypatch, lease_status):
-    from uuid import uuid4
-    from app.services import file_read_leases, storage
-
-    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
-    profile_id = _active_storage_profile_id(db_session)
-    lease = UploadLease(
-        id=str(uuid4()),
-        user_id=None,
-        account_user_id=42,
-        storage_profile_id=profile_id,
-        object_key=f"users/42/{uuid4().hex}.bin",
-        status=lease_status,
-        generation=1,
-    )
-    db_session.add(lease)
-    db_session.commit()
-    monkeypatch.setattr(tasks, "SessionLocal", _worker_session_factory(db_session))
-    monkeypatch.setattr(file_read_leases, "has_active_user_read_leases", lambda _user_id: False)
-    storage_calls = []
-    monkeypatch.setattr(storage, "delete_user_objects", lambda user_id, **_kwargs: storage_calls.append(user_id))
-
-    from app.services.file_read_leases import ActiveFileReadLeaseError
-    with pytest.raises(ActiveFileReadLeaseError, match="admitted upload"):
-        tasks._perform_storage_cleanup("delete_user_prefix", 42, None, None, profile_id)
-
-    assert storage_calls == []
-
-
-def test_successful_compensation_outbox_releases_upload_prefix_barrier(db_session, monkeypatch):
-    from uuid import uuid4
-
-    _clear_pending_cleanup_rows(db_session)
-    profile_id = _active_storage_profile_id(db_session)
-    object_key = f"users/42/{uuid4().hex}.bin"
-    lease = UploadLease(
-        id=str(uuid4()),
-        user_id=None,
-        account_user_id=42,
-        storage_profile_id=profile_id,
-        object_key=object_key,
-        status="cleanup_pending",
-        generation=1,
-    )
-    row = StorageCleanupOutbox(
-        operation="delete_file",
-        object_key=object_key,
-        fallback_path="42/.staging/unused",
-        storage_profile_id=profile_id,
-        status="pending",
-        available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
-    )
-    intent = UploadCleanupIntent(
-        id=str(uuid4()),
-        idempotency_key=uuid4().hex,
-        lease_id=lease.id,
-        generation=lease.generation,
-        object_key=object_key,
-        storage_profile_id=profile_id,
-        status="pending",
-    )
-    db_session.add_all([lease, row, intent])
-    db_session.commit()
-    monkeypatch.setattr(tasks, "SessionLocal", _worker_session_factory(db_session))
-    monkeypatch.setattr(tasks, "_perform_storage_cleanup", lambda *_args: None)
-
-    assert tasks._run_storage_cleanup_outbox_batch(batch_size=5) == 1
-    db_session.expire_all()
-    persisted = db_session.query(UploadLease).filter(UploadLease.object_key == object_key).one()
-    assert persisted.status == "cleaned"
-    db_session.refresh(intent)
-    assert intent.status == "completed"
-    assert intent.completed_at is not None
-    assert intent.attempt_count == 1

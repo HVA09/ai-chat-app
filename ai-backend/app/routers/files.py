@@ -58,12 +58,6 @@ from app.services.file_read_leases import (
 )
 from app.services.project_access import can_edit_project, can_read_project
 from app.services.project_file_retention import lock_user_for_update, lock_workspaces_for_update
-from app.services.upload_leases import (
-    create_upload_lease,
-    complete_ingress_upload_lease,
-    mark_upload_lease_cleanup_pending,
-    mark_upload_lease_cleaned,
-)
 from app.services.upload_cleanup_intents import (
     enqueue_upload_cleanup_intent,
     record_upload_cleanup_attempt,
@@ -421,9 +415,6 @@ async def upload_file(
 
     # Quotas, ownership and workspace access have been checked. Do not hold a
     # DB checkout while awaiting upload bytes or writing the object to storage.
-    upload_lease_id = None
-    upload_lease_generation = 1
-    upload_lease_token = None
     commit_and_release_connection(db)
     temp_path = None
     # Retain the exact operation-scoped binding for every compensation path.
@@ -458,41 +449,16 @@ async def upload_file(
 
         temp_path.replace(destination)
         temp_path = None
-        # Admit this exact provider write under the same User-row lock used by
-        # account deletion. Commit the durable lease before external storage I/O.
-        if not lock_user_for_update(db, upload_user_id):
-            destination.unlink(missing_ok=True)
-            raise HTTPException(status_code=404, detail="الحساب غير موجود")
-        locked_user = db.get(User, upload_user_id)
-        if locked_user is None or not locked_user.is_active:
-            db.rollback()
-            destination.unlink(missing_ok=True)
-            raise HTTPException(status_code=404, detail="الحساب غير متاح")
-        upload_lease, upload_lease_token = create_upload_lease(
-            db,
-            user_id=upload_user_id,
-            object_key=object_key,
-            storage_profile_id=storage_profile.id,
-        )
-        upload_lease_id = upload_lease.id
-        commit_and_release_connection(db)
         try:
             put_file(destination, object_key, sniffed, binding=upload_binding)
         except StorageError as exc:
             # The provider may have accepted an object before returning an
-            # error. Keep account-prefix cleanup blocked until compensation ends.
+            # error. Persist compensation against the captured binding first.
             try:
-                if upload_lease_id and upload_lease_token:
-                    mark_upload_lease_cleanup_pending(
-                        db, lease_id=upload_lease_id, generation=upload_lease_generation,
-                        owner_token=upload_lease_token,
-                    )
                 intent = enqueue_upload_cleanup_intent(
                     db,
                     user_id=upload_user_id,
                     object_key=object_key,
-                    lease_id=upload_lease_id,
-                    generation=upload_lease_generation,
                     storage_profile_id=storage_profile.id,
                 )
                 if intent is not None and intent.status == "pending":
@@ -522,22 +488,13 @@ async def upload_file(
                                 succeeded=False,
                                 error_code="storage_delete_failed",
                             )
-                            enqueue_file_storage_cleanup(
-                                db, object_key, destination,
-                                storage_profile_id=storage_profile.id, binding=upload_binding,
-                            )
                         else:
                             record_upload_cleanup_attempt(
                                 db,
                                 intent_id=intent.id,
                                 succeeded=True,
                             )
-                            if upload_lease_id:
-                                mark_upload_lease_cleaned(
-                                    db, lease_id=upload_lease_id, generation=upload_lease_generation
-                                )
                         db.commit()
-                        dispatch_storage_cleanup()
                 else:
                     db.commit()
             except Exception:
@@ -562,33 +519,17 @@ async def upload_file(
         # Persist the delete intent before touching storage. If this DB write
         # fails, propagate it and leave the object untouched for diagnosis.
         db.rollback()
-        if upload_lease_id and upload_lease_token:
-            mark_upload_lease_cleanup_pending(
-                db, lease_id=upload_lease_id, generation=upload_lease_generation,
-                owner_token=upload_lease_token,
-            )
         intent = enqueue_upload_cleanup_intent(
             db,
             user_id=upload_user_id,
             object_key=object_key,
-            lease_id=upload_lease_id,
-            generation=upload_lease_generation,
             storage_profile_id=storage_profile.id,
         )
         if intent is None:
             # A committed attachment still owns this key; fail closed.
             db.rollback()
             return
-        if intent.status == "completed":
-            if upload_lease_id:
-                mark_upload_lease_cleaned(
-                    db, lease_id=upload_lease_id, generation=upload_lease_generation
-                )
-                db.commit()
-            else:
-                db.rollback()
-            return
-        if intent.status == "blocked":
+        if intent.status in {"completed", "blocked"}:
             db.rollback()
             return
         if intent.storage_profile_id != storage_profile.id or upload_binding is None:
@@ -615,13 +556,7 @@ async def upload_file(
                 succeeded=False,
                 error_code="storage_delete_failed",
             )
-            from app.services.storage_cleanup_outbox import enqueue_file_storage_cleanup
-            enqueue_file_storage_cleanup(
-                db, object_key, destination,
-                storage_profile_id=storage_profile.id, binding=upload_binding,
-            )
             db.commit()
-            dispatch_storage_cleanup()
             if not preserve_original_error:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -634,10 +569,6 @@ async def upload_file(
             intent_id=intent.id,
             succeeded=True,
         )
-        if upload_lease_id:
-            mark_upload_lease_cleaned(
-                db, lease_id=upload_lease_id, generation=upload_lease_generation
-            )
         db.commit()
 
     # Match account deletion's user -> workspace lock order immediately after
@@ -798,11 +729,6 @@ async def upload_file(
         # The file row needs an ID before chunk persistence, but the embedding
         # request is external I/O. Commit the attachment before that wait.
         try:
-            if upload_lease_id and not complete_ingress_upload_lease(
-                db, lease_id=upload_lease_id, generation=upload_lease_generation,
-                owner_token=upload_lease_token, attachment_id=attachment.id,
-            ):
-                raise RuntimeError("Upload admission lease lost before attachment commit")
             commit_and_release_connection(db)
         except Exception:
             db.rollback()
@@ -959,11 +885,6 @@ async def upload_file(
         is_attached=conversation_id is not None,
     )
     try:
-        if not attachment_committed and upload_lease_id and not complete_ingress_upload_lease(
-            db, lease_id=upload_lease_id, generation=upload_lease_generation,
-            owner_token=upload_lease_token, attachment_id=attachment.id,
-        ):
-            raise RuntimeError("Upload admission lease lost before attachment commit")
         db.commit()
     except Exception:
         db.rollback()
