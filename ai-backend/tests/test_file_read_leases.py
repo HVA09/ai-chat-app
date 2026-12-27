@@ -1919,6 +1919,7 @@ def test_project_reader_lease_stops_after_project_attachment_is_privatized(
 def test_leased_materialization_rejects_missing_storage_provenance_before_lease(
     monkeypatch,
 ):
+    from pathlib import Path
     from types import SimpleNamespace
 
     from app.services import file_read_leases, storage_profiles
