@@ -75,6 +75,14 @@ def upgrade() -> None:
             "WHERE storage_profile_id IS NULL"
         )
     )
+    op.execute(
+        sa.text(
+            "UPDATE upload_cleanup_intents "
+            "SET status = 'blocked', "
+            "last_error_code = 'missing_storage_provenance' "
+            "WHERE storage_profile_id IS NULL AND status = 'pending'"
+        )
+    )
 
 
 def downgrade() -> None:
