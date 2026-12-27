@@ -568,6 +568,10 @@ async def upload_file(
                                 generation=upload_lease_generation,
                             )
                         db.commit()
+                        try:
+                            dispatch_storage_cleanup()
+                        except Exception:
+                            logger.exception("Could not dispatch follow-up account cleanup")
             except Exception:
                 db.rollback()
                 logger.exception("Could not persist upload compensation")
@@ -686,6 +690,10 @@ async def upload_file(
                 generation=upload_lease_generation,
             )
         db.commit()
+        try:
+            dispatch_storage_cleanup()
+        except Exception:
+            logger.exception("Could not dispatch follow-up account cleanup")
 
     # Match account deletion's user -> workspace lock order immediately after
     # external storage I/O. Hold the user lock through extraction and finalization

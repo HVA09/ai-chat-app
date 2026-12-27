@@ -1052,7 +1052,7 @@ def test_personal_upload_cannot_orphan_object_during_account_deletion(
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
-    def fake_delete_user_objects(_user_id):
+    def fake_delete_user_objects(_user_id, **_kwargs):
         objects.clear()
 
     # Account deletion now commits a durable outbox row; run the real worker
