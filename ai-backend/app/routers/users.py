@@ -445,7 +445,34 @@ def delete_account(
     user_id = current_user.id
     description = f"حذف حساب: {current_user.email}"
     try:
-        enqueue_user_storage_cleanup(db, user_id)
+        # A user may own objects across multiple historical storage profiles.
+        # Enqueue one independently fenced cleanup per known profile; unknown
+        # provenance gets its own unresolved record and is never guessed.
+        profile_ids = [
+            profile_id
+            for (profile_id,) in (
+                db.query(FileAttachment.storage_profile_id)
+                .filter(FileAttachment.user_id == user_id)
+                .distinct()
+                .all()
+            )
+            if profile_id
+        ]
+        has_unresolved_files = (
+            db.query(FileAttachment.id)
+            .filter(
+                FileAttachment.user_id == user_id,
+                FileAttachment.storage_profile_id.is_(None),
+            )
+            .first()
+            is not None
+        )
+        for profile_id in profile_ids:
+            enqueue_user_storage_cleanup(
+                db, user_id, storage_profile_id=profile_id
+            )
+        if has_unresolved_files or not profile_ids:
+            enqueue_user_storage_cleanup(db, user_id)
         log_event(
             db,
             "account_deleted",
