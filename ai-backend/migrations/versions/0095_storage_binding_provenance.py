@@ -1,0 +1,64 @@
+"""Add credential-version provenance and unresolved cleanup quarantine.
+
+Revision ID: 0095_storage_binding_provenance
+Revises: 0094_preview_artifact_storage_provenance
+"""
+from typing import Sequence, Union
+
+from alembic import op
+import sqlalchemy as sa
+
+revision: str = "0095_storage_binding_provenance"
+down_revision: Union[str, None] = "0094_preview_artifact_storage_provenance"
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -> None:
+    op.add_column(
+        "storage_profiles",
+        sa.Column("credential_version_ref", sa.String(length=128), nullable=True),
+    )
+    op.drop_constraint(
+        "ck_storage_cleanup_outbox_status",
+        "storage_cleanup_outbox",
+        type_="check",
+    )
+    op.create_check_constraint(
+        "ck_storage_cleanup_outbox_status",
+        "storage_cleanup_outbox",
+        "status IN ('pending', 'running', 'completed', 'failed', 'unresolved')",
+    )
+    # Historical rows with unknown backend provenance must never be executed
+    # against whichever backend happens to be configured after this migration.
+    op.execute(
+        sa.text(
+            "UPDATE storage_cleanup_outbox "
+            "SET status = 'unresolved', locked_at = NULL, lease_token = NULL, "
+            "last_error = 'Legacy cleanup has no verified storage provenance' "
+            "WHERE storage_profile_id IS NULL"
+        )
+    )
+
+
+def downgrade() -> None:
+    unresolved = op.get_bind().execute(
+        sa.text(
+            "SELECT count(*) FROM storage_cleanup_outbox WHERE status = 'unresolved'"
+        )
+    ).scalar_one()
+    if unresolved:
+        raise RuntimeError(
+            "Cannot downgrade storage provenance while unresolved cleanup rows exist"
+        )
+    op.drop_constraint(
+        "ck_storage_cleanup_outbox_status",
+        "storage_cleanup_outbox",
+        type_="check",
+    )
+    op.create_check_constraint(
+        "ck_storage_cleanup_outbox_status",
+        "storage_cleanup_outbox",
+        "status IN ('pending', 'running', 'completed', 'failed')",
+    )
+    op.drop_column("storage_profiles", "credential_version_ref")
