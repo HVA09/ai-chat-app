@@ -6,8 +6,8 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from app.models.project_preview_artifact import ProjectPreviewArtifact
+from app.models.storage_profile import StorageProfile
 from app.services.project_preview_artifacts import PreviewArtifactError, PublishedPreview
-from app.services.storage_profiles import get_or_create_active_storage_profile
 
 
 ACTIVE = "active"
@@ -36,7 +36,15 @@ def register_preview_artifact(
     size_bytes: int,
     file_paths: list[str],
 ) -> None:
-    storage_profile = get_or_create_active_storage_profile(db)
+    if not published.storage_profile_id:
+        raise PreviewArtifactError(
+            "Published preview has no captured storage binding"
+        )
+    storage_profile = db.get(StorageProfile, published.storage_profile_id)
+    if storage_profile is None:
+        raise PreviewArtifactError(
+            "Captured preview storage binding is not registered"
+        )
     existing = (
         db.query(ProjectPreviewArtifact)
         .filter(
@@ -68,7 +76,7 @@ def register_preview_artifact(
         existing = ProjectPreviewArtifact(
             project_id=project_id,
             artifact_id=published.artifact_id,
-            storage_profile_id=storage_profile.id,
+            storage_profile_id=published.storage_profile_id,
             entrypoint=published.entrypoint,
             artifact_root=artifact_root,
             size_bytes=size_bytes,
@@ -79,7 +87,7 @@ def register_preview_artifact(
         )
         db.add(existing)
     else:
-        existing.storage_profile_id = storage_profile.id
+        existing.storage_profile_id = published.storage_profile_id
         existing.entrypoint = published.entrypoint
         existing.artifact_root = artifact_root
         existing.size_bytes = size_bytes
