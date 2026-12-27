@@ -676,3 +676,56 @@ def test_file_delete_storage_failure_preserves_metadata_until_retry_succeeds(
     assert completed.attempt_count == 2
     assert completed.completed_at is not None
     assert len(storage_calls) == 2
+
+
+def test_account_prefix_cleanup_without_profile_is_quarantined(db_session):
+    from app.services.storage_cleanup_outbox import enqueue_user_storage_cleanup
+
+    row = enqueue_user_storage_cleanup(db_session, 987654399)
+    db_session.flush()
+
+    assert row.storage_profile_id is None
+    assert row.status == "unresolved"
+    assert "per-profile inventory" in row.last_error
+
+
+def test_file_cleanup_without_profile_is_quarantined(db_session, tmp_path, monkeypatch):
+    from app.services.storage_cleanup_outbox import enqueue_file_storage_cleanup
+
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+    row = enqueue_file_storage_cleanup(
+        db_session,
+        "users/987654399/legacy.bin",
+        tmp_path / "987654399" / "legacy.bin",
+    )
+    db_session.flush()
+
+    assert row.storage_profile_id is None
+    assert row.status == "unresolved"
+    assert "no verified storage provenance" in row.last_error
+
+
+def test_unresolved_cleanup_rows_are_not_claimed(db_session, monkeypatch):
+    _clear_pending_cleanup_rows(db_session)
+    row = StorageCleanupOutbox(
+        operation="delete_user_prefix",
+        user_id=987654398,
+        status="unresolved",
+        last_error="legacy provenance missing",
+        available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+    )
+    db_session.add(row)
+    db_session.commit()
+
+    monkeypatch.setattr(tasks, "SessionLocal", _worker_session_factory(db_session))
+    performed = []
+    monkeypatch.setattr(
+        tasks,
+        "_perform_storage_cleanup",
+        lambda *args: performed.append(args),
+    )
+
+    assert tasks._run_storage_cleanup_outbox_batch(batch_size=5) == 0
+    db_session.refresh(row)
+    assert row.status == "unresolved"
+    assert performed == []
