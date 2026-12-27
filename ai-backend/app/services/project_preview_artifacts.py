@@ -190,6 +190,8 @@ def publish_preview_artifact(
             # the remote side has accepted some or all of the object.
             attempted_object_keys.append(object_key)
             put_bytes(content, object_key, content_type)
+    except PreviewArtifactError:
+        raise
     except Exception as exc:
         raise PreviewArtifactError(
             "تعذر نشر artifact المعاينة.",
