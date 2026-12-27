@@ -7,6 +7,8 @@ from app.config import settings as app_settings
 from app.models.storage_cleanup_outbox import StorageCleanupOutbox
 from app.models.upload_cleanup_intent import UploadCleanupIntent
 from app.models.upload_lease import UploadLease
+from app.models.upload_cleanup_intent import UploadCleanupIntent
+from app.models.upload_lease import UploadLease
 from app import tasks
 
 
@@ -962,3 +964,45 @@ def test_successful_upload_compensation_outbox_releases_lease_and_intent(
     assert saved_lease.status == "cleaned"
     assert saved_intent.status == "completed"
     assert saved_intent.completed_at is not None
+
+
+def test_account_cleanup_includes_upload_lease_profile_and_unknown_provenance(
+    db_session
+):
+    from uuid import uuid4
+
+    from app.services.storage_cleanup_outbox import enqueue_account_storage_cleanup
+
+    profile_id = _active_storage_profile_id(db_session)
+    known = UploadLease(
+        id=str(uuid4()),
+        user_id=None,
+        account_user_id=54321,
+        storage_profile_id=profile_id,
+        object_key="users/54321/known.bin",
+        status="committed",
+        generation=1,
+    )
+    unknown = UploadLease(
+        id=str(uuid4()),
+        user_id=None,
+        account_user_id=54321,
+        storage_profile_id=None,
+        object_key="users/54321/unknown.bin",
+        status="cleanup_pending",
+        generation=1,
+    )
+    db_session.add_all([known, unknown])
+    db_session.flush()
+
+    rows = enqueue_account_storage_cleanup(db_session, 54321)
+    db_session.flush()
+
+    assert any(
+        row.storage_profile_id == profile_id and row.status == "pending"
+        for row in rows
+    )
+    assert any(
+        row.storage_profile_id is None and row.status == "unresolved"
+        for row in rows
+    )

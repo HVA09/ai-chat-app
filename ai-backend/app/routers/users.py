@@ -28,7 +28,7 @@ from app.models.workspace import Workspace, WorkspaceMember
 from app.schemas.user import AnalyticsConsentUpdate, ChangePasswordRequest, DeleteAccountRequest, ProfileUpdate, UserOut
 from app.services.storage_cleanup_outbox import (
     dispatch_storage_cleanup,
-    enqueue_user_storage_cleanup,
+    enqueue_account_storage_cleanup,
 )
 from app.logging_config import get_logger
 from app.services.project_file_retention import (
@@ -445,34 +445,8 @@ def delete_account(
     user_id = current_user.id
     description = f"حذف حساب: {current_user.email}"
     try:
-        # A user may own objects across multiple historical storage profiles.
-        # Enqueue one independently fenced cleanup per known profile; unknown
-        # provenance gets its own unresolved record and is never guessed.
-        profile_ids = [
-            profile_id
-            for (profile_id,) in (
-                db.query(FileAttachment.storage_profile_id)
-                .filter(FileAttachment.user_id == user_id)
-                .distinct()
-                .all()
-            )
-            if profile_id
-        ]
-        has_unresolved_files = (
-            db.query(FileAttachment.id)
-            .filter(
-                FileAttachment.user_id == user_id,
-                FileAttachment.storage_profile_id.is_(None),
-            )
-            .first()
-            is not None
-        )
-        for profile_id in profile_ids:
-            enqueue_user_storage_cleanup(
-                db, user_id, storage_profile_id=profile_id
-            )
-        if has_unresolved_files or not profile_ids:
-            enqueue_user_storage_cleanup(db, user_id)
+        # Include storage profiles retained by attachments and upload admissions.
+        enqueue_account_storage_cleanup(db, user_id)
         log_event(
             db,
             "account_deleted",

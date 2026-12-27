@@ -2,6 +2,7 @@
 import logging
 from pathlib import Path
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -31,6 +32,59 @@ def enqueue_user_storage_cleanup(
     )
     db.add(row)
     return row
+
+
+def enqueue_account_storage_cleanup(
+    db: Session, user_id: int
+) -> list[StorageCleanupOutbox]:
+    """Enqueue per-profile account cleanup, including admitted upload provenance."""
+    from app.models.file_attachment import FileAttachment
+    from app.models.upload_lease import UploadLease
+
+    profile_ids = {
+        profile_id
+        for (profile_id,) in (
+            db.query(FileAttachment.storage_profile_id)
+            .filter(FileAttachment.user_id == user_id)
+            .distinct()
+            .all()
+        )
+        if profile_id
+    }
+    upload_leases = (
+        db.query(UploadLease)
+        .filter(
+            or_(
+                UploadLease.account_user_id == user_id,
+                UploadLease.user_id == user_id,
+            )
+        )
+        .all()
+    )
+    profile_ids.update(
+        lease.storage_profile_id for lease in upload_leases if lease.storage_profile_id
+    )
+    has_unresolved_files = (
+        db.query(FileAttachment.id)
+        .filter(
+            FileAttachment.user_id == user_id,
+            FileAttachment.storage_profile_id.is_(None),
+        )
+        .first()
+        is not None
+    )
+    has_unresolved_uploads = any(
+        lease.storage_profile_id is None
+        and lease.status in {"receiving", "queued", "processing", "cleanup_pending"}
+        for lease in upload_leases
+    )
+    rows = [
+        enqueue_user_storage_cleanup(db, user_id, storage_profile_id=profile_id)
+        for profile_id in sorted(profile_ids)
+    ]
+    if has_unresolved_files or has_unresolved_uploads or not profile_ids:
+        rows.append(enqueue_user_storage_cleanup(db, user_id))
+    return rows
 
 
 def enqueue_file_storage_cleanup(

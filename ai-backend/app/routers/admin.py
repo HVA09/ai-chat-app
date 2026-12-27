@@ -25,7 +25,7 @@ from app.models.user import User
 from app.models.user_session import UserSession
 from app.services.storage_cleanup_outbox import (
     dispatch_storage_cleanup,
-    enqueue_user_storage_cleanup,
+    enqueue_account_storage_cleanup,
 )
 from app.services.project_file_retention import (
     lock_user_for_update,
@@ -634,7 +634,7 @@ def delete_user(
     # Persist storage cleanup with the account deletion; the outbox survives
     # the user cascade and workers can retry after transient storage failures.
     try:
-        enqueue_user_storage_cleanup(db, user.id)
+        enqueue_account_storage_cleanup(db, user.id)
         log_event(
             db,
             "admin_user_deleted",
