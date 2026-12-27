@@ -95,6 +95,7 @@ def dispatch_storage_cleanup() -> None:
 def enqueue_preview_artifact_cleanup(db: Session, project_id: int, artifact) -> int:
     """Persist one idempotent delete-file intent per preview object in the caller transaction."""
     from app.services.project_preview_artifacts import _object_key, _safe_zip_path
+    from app.services.storage import _local_bytes_path
 
     # The backend identity must come from publication time, not today's config.
     # Legacy artifacts without provenance fail closed rather than risk deleting
@@ -111,7 +112,7 @@ def enqueue_preview_artifact_cleanup(db: Session, project_id: int, artifact) -> 
         enqueue_file_storage_cleanup(
             db,
             object_key,
-            Path(settings.UPLOAD_DIR) / object_key,
+            _local_bytes_path(object_key),
             storage_profile_id=artifact.storage_profile_id,
         )
         queued += 1
