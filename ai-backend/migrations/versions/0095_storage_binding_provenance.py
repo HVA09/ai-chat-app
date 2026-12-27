@@ -19,6 +19,25 @@ def upgrade() -> None:
         "storage_profiles",
         sa.Column("credential_version_ref", sa.String(length=128), nullable=True),
     )
+    # Outbox provenance was present in the ORM contract but had not yet been
+    # persisted by the prior storage-profile migration.
+    op.add_column(
+        "storage_cleanup_outbox",
+        sa.Column("storage_profile_id", sa.String(length=64), nullable=True),
+    )
+    op.create_foreign_key(
+        "fk_storage_cleanup_outbox_storage_profile_id",
+        "storage_cleanup_outbox",
+        "storage_profiles",
+        ["storage_profile_id"],
+        ["id"],
+        ondelete="RESTRICT",
+    )
+    op.create_index(
+        "ix_storage_cleanup_outbox_storage_profile_id",
+        "storage_cleanup_outbox",
+        ["storage_profile_id"],
+    )
     op.drop_constraint(
         "ck_storage_cleanup_outbox_status",
         "storage_cleanup_outbox",
@@ -61,4 +80,14 @@ def downgrade() -> None:
         "storage_cleanup_outbox",
         "status IN ('pending', 'running', 'completed', 'failed')",
     )
+    op.drop_index(
+        "ix_storage_cleanup_outbox_storage_profile_id",
+        table_name="storage_cleanup_outbox",
+    )
+    op.drop_constraint(
+        "fk_storage_cleanup_outbox_storage_profile_id",
+        "storage_cleanup_outbox",
+        type_="foreignkey",
+    )
+    op.drop_column("storage_cleanup_outbox", "storage_profile_id")
     op.drop_column("storage_profiles", "credential_version_ref")
