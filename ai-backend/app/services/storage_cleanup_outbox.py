@@ -89,7 +89,7 @@ def enqueue_account_storage_cleanup(
         and lease.status in {"receiving", "queued", "processing", "cleanup_pending"}
         for lease in upload_leases
     ) or any(
-        intent.storage_profile_id is None and intent.status == "pending"
+        intent.storage_profile_id is None and intent.status in {"pending", "blocked"}
         for intent in upload_intents
     )
     rows = [
