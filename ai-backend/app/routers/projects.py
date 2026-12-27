@@ -64,6 +64,8 @@ from app.services.project_file_retention import (
 )
 from app.services.project_preview_artifact_registry import (
     delete_preview_artifact as delete_registered_preview_artifact,
+)
+from app.services.project_preview_artifact_registry import (
     expire_preview_artifacts,
     register_preview_artifact,
 )
