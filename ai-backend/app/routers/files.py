@@ -388,22 +388,36 @@ async def upload_file(
         raise HTTPException(status_code=413, detail="وصلت للحد الأقصى لعدد الملفات")
     current_storage = db.query(func.coalesce(func.sum(FileAttachment.size_bytes), 0)).filter(FileAttachment.user_id == current_user.id).scalar() or 0
 
+    # Persist and capture the operation-scoped backend before creating any
+    # staging path or accepting upload bytes. The same immutable binding owns
+    # local staging, provider I/O, and every compensation path.
+    storage_profile = get_or_create_active_storage_profile(db)
+    try:
+        active_profile_id, upload_binding = capture_active_storage_binding()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="تعذر التحقق من هوية التخزين قبل استقبال الملف",
+        ) from exc
+    if active_profile_id != storage_profile.id:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="تغير إعداد التخزين قبل استقبال الملف؛ أوقفنا العملية",
+        )
+
     extension = Path(file.filename or "").suffix.lower()
     stored_filename = f"{uuid.uuid4().hex}{extension}"
     object_key = f"users/{current_user.id}/{stored_filename}"
-    destination = _user_upload_dir(current_user.id) / stored_filename
-
-    # Capture and persist the immutable backend binding before the first
-    # external storage write. Never infer ownership from config after upload.
-    storage_profile = get_or_create_active_storage_profile(db)
+    upload_root = Path(upload_binding.get("root_path") or settings.UPLOAD_DIR)
+    destination_dir = upload_root / str(current_user.id)
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    destination = destination_dir / stored_filename
 
     # Quotas, ownership and workspace access have been checked. Do not hold a
     # DB checkout while awaiting upload bytes or writing the object to storage.
     commit_and_release_connection(db)
     temp_path = None
-    # Retain the exact operation-scoped binding for every possible compensation
-    # path after the first provider write. Never recapture mutable global config.
-    upload_binding: dict | None = None
+    # Retain the exact operation-scoped binding for every compensation path.
     total = 0
     header = bytearray()
     sniffed = None
@@ -436,17 +450,6 @@ async def upload_file(
         temp_path.replace(destination)
         temp_path = None
         try:
-            try:
-                active_profile_id, binding = capture_active_storage_binding()
-            except Exception as exc:
-                raise StorageError(
-                    "تعذر التحقق من هوية التخزين قبل رفع الملف"
-                ) from exc
-            if active_profile_id != storage_profile.id:
-                raise StorageError(
-                    "تغير إعداد التخزين قبل رفع الملف؛ أوقفنا العملية"
-                )
-            upload_binding = binding
             put_file(destination, object_key, sniffed, binding=upload_binding)
         except StorageError as exc:
             # The provider may have accepted an object before returning an
