@@ -34,6 +34,17 @@ _EXTERNAL_URL_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.IGNORECASE)
 class PreviewArtifactError(RuntimeError):
     """Raised when a built artifact cannot be published or served safely."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        storage_profile_id: str | None = None,
+        cleanup_object_keys: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.storage_profile_id = storage_profile_id
+        self.cleanup_object_keys = cleanup_object_keys
+
 
 @dataclass(frozen=True)
 class PublishedPreview:
@@ -169,17 +180,22 @@ def publish_preview_artifact(
     ):
         raise PreviewArtifactError("نقطة الدخول ليست ضمن المسارات المسموح بها.")
 
+    attempted_object_keys: list[str] = []
     try:
+        # Validate the exact worker binding immediately before the first external write.
+        assert_captured_binding()
         for path, (content, content_type) in files.items():
-            # Re-check the captured binding immediately before each external write.
-            assert_captured_binding()
-            put_bytes(
-                content,
-                _object_key(project_id, artifact_id, path),
-                content_type,
-            )
-    except StorageError as exc:
-        raise PreviewArtifactError("تعذر نشر artifact المعاينة.") from exc
+            object_key = _object_key(project_id, artifact_id, path)
+            # Include the current key too: a provider error may be returned after
+            # the remote side has accepted some or all of the object.
+            attempted_object_keys.append(object_key)
+            put_bytes(content, object_key, content_type)
+    except Exception as exc:
+        raise PreviewArtifactError(
+            "تعذر نشر artifact المعاينة.",
+            storage_profile_id=storage_profile_id,
+            cleanup_object_keys=tuple(attempted_object_keys),
+        ) from exc
 
     artifact_root = entrypoint.rsplit("/", 1)[0] if "/" in entrypoint else ""
     token, expires_at = issue_preview_token(project_id, artifact_id, artifact_root)
