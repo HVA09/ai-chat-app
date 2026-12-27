@@ -6,6 +6,7 @@ import pytest
 from app.config import settings as app_settings
 from app.models.storage_cleanup_outbox import StorageCleanupOutbox
 from app.models.upload_lease import UploadLease
+from app.models.upload_cleanup_intent import UploadCleanupIntent
 from app import tasks
 
 
@@ -924,7 +925,16 @@ def test_successful_compensation_outbox_releases_upload_prefix_barrier(db_sessio
         status="pending",
         available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
     )
-    db_session.add_all([lease, row])
+    intent = UploadCleanupIntent(
+        id=str(uuid4()),
+        idempotency_key=uuid4().hex,
+        lease_id=lease.id,
+        generation=lease.generation,
+        object_key=object_key,
+        storage_profile_id=profile_id,
+        status="pending",
+    )
+    db_session.add_all([lease, row, intent])
     db_session.commit()
     monkeypatch.setattr(tasks, "SessionLocal", _worker_session_factory(db_session))
     monkeypatch.setattr(tasks, "_perform_storage_cleanup", lambda *_args: None)
@@ -933,3 +943,7 @@ def test_successful_compensation_outbox_releases_upload_prefix_barrier(db_sessio
     db_session.expire_all()
     persisted = db_session.query(UploadLease).filter(UploadLease.object_key == object_key).one()
     assert persisted.status == "cleaned"
+    db_session.refresh(intent)
+    assert intent.status == "completed"
+    assert intent.completed_at is not None
+    assert intent.attempt_count == 1
