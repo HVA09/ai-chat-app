@@ -216,7 +216,11 @@ def test_read_preview_fails_closed_when_recorded_binding_is_not_active(monkeypat
 
 
 def test_publish_preview_reuses_one_captured_storage_binding(monkeypatch):
-    captured = {"provider": "s3", "bucket": "bucket-a", "endpoint_url": "https://s3-a.example"}
+    captured = {
+        "provider": "s3",
+        "bucket": "bucket-a",
+        "endpoint_url": "https://s3-a.example",
+    }
     calls = []
 
     monkeypatch.setattr(
@@ -226,7 +230,9 @@ def test_publish_preview_reuses_one_captured_storage_binding(monkeypatch):
     monkeypatch.setattr(
         artifacts,
         "put_bytes",
-        lambda content, key, content_type, *, binding=None: calls.append(binding),
+        lambda content, key, content_type, *, binding=None: calls.append(
+            binding
+        ),
     )
     monkeypatch.setattr(artifacts.settings, "JWT_SECRET_KEY", "test-secret")
 
@@ -245,7 +251,11 @@ def test_publish_preview_reuses_one_captured_storage_binding(monkeypatch):
 
 
 def test_read_preview_passes_captured_storage_binding_to_storage(monkeypatch):
-    captured = {"provider": "s3", "bucket": "bucket-a", "endpoint_url": "https://s3-a.example"}
+    captured = {
+        "provider": "s3",
+        "bucket": "bucket-a",
+        "endpoint_url": "https://s3-a.example",
+    }
     calls = []
 
     monkeypatch.setattr(
@@ -255,7 +265,9 @@ def test_read_preview_passes_captured_storage_binding_to_storage(monkeypatch):
     monkeypatch.setattr(
         artifacts,
         "get_bytes",
-        lambda key, max_bytes=None, *, binding=None: calls.append((key, binding)) or b"content",
+        lambda key, max_bytes=None, *, binding=None: calls.append(
+            (key, binding)
+        ) or b"content",
     )
 
     content, content_type = artifacts.read_preview_file(
