@@ -2048,10 +2048,19 @@ def test_concurrent_delete_requests_create_one_outbox_intent_on_postgres(
 def test_project_upload_does_not_persist_embeddings_after_acl_revocation(
     client, db_session, tmp_path, monkeypatch
 ):
+    from sqlalchemy.orm import sessionmaker
+
     from app.models.project_member import ProjectMember, ProjectMemberRole
     from app.models.user import User
     from app.models.workspace import WorkspaceMember, WorkspaceRole
 
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    if engine.dialect.name != "postgresql":
+        pytest.skip("Independent PostgreSQL sessions are required for ACL race proof")
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
     monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
     owner_token = _register_and_login(client, "project-index-race-owner@example.com")
     owner_headers = {"Authorization": f"Bearer {owner_token}"}
@@ -2086,14 +2095,15 @@ def test_project_upload_does_not_persist_embeddings_after_acl_revocation(
     db_session.commit()
 
     def revoke_during_embedding(attachment):
-        db_session.query(ProjectMember).filter(
-            ProjectMember.project_id == project_id,
-            ProjectMember.user_id == editor.id,
-        ).update(
-            {ProjectMember.role: ProjectMemberRole.viewer},
-            synchronize_session=False,
-        )
-        db_session.commit()
+        with session_factory() as acl_session:
+            acl_session.query(ProjectMember).filter(
+                ProjectMember.project_id == project_id,
+                ProjectMember.user_id == editor.id,
+            ).update(
+                {ProjectMember.role: ProjectMemberRole.viewer},
+                synchronize_session=False,
+            )
+            acl_session.commit()
         return _prepared_index(attachment.extracted_text)
 
     persisted = []
@@ -2112,6 +2122,76 @@ def test_project_upload_does_not_persist_embeddings_after_acl_revocation(
         params={"project_id": project_id},
         files={"file": ("race.txt", b"content requiring embeddings", "text/plain")},
         headers={"Authorization": f"Bearer {editor_token}"},
+    )
+
+    assert response.status_code == 403
+    assert persisted == []
+
+
+def test_workspace_upload_does_not_persist_embeddings_after_membership_removal(
+    client, db_session, tmp_path, monkeypatch
+):
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.user import User
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    if engine.dialect.name != "postgresql":
+        pytest.skip("Independent PostgreSQL sessions are required for ACL race proof")
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+
+    owner_token = _register_and_login(client, "workspace-index-race-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    owner = db_session.query(User).filter_by(
+        email="workspace-index-race-owner@example.com"
+    ).one()
+    workspace = owner.owned_workspaces[0]
+
+    member_token = _register_and_login(client, "workspace-index-race-member@example.com")
+    member = db_session.query(User).filter_by(
+        email="workspace-index-race-member@example.com"
+    ).one()
+    db_session.add(
+        WorkspaceMember(
+            workspace_id=workspace.id,
+            user_id=member.id,
+            role=WorkspaceRole.member,
+        )
+    )
+    db_session.commit()
+
+    def remove_membership_during_embedding(attachment):
+        with session_factory() as acl_session:
+            acl_session.query(WorkspaceMember).filter(
+                WorkspaceMember.workspace_id == workspace.id,
+                WorkspaceMember.user_id == member.id,
+            ).delete(synchronize_session=False)
+            acl_session.commit()
+        return _prepared_index(attachment.extracted_text)
+
+    persisted = []
+    monkeypatch.setattr(files_router, "put_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        files_router,
+        "_prepare_upload_index",
+        remove_membership_during_embedding,
+    )
+    monkeypatch.setattr(
+        files_router,
+        "persist_file_index",
+        lambda *_args: persisted.append("persisted") or 1,
+    )
+
+    response = client.post(
+        "/files/upload",
+        params={"workspace_id": workspace.id},
+        files={"file": ("workspace-race.txt", b"workspace content", "text/plain")},
+        headers={"Authorization": f"Bearer {member_token}"},
     )
 
     assert response.status_code == 403
