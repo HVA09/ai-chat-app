@@ -1121,7 +1121,12 @@ def serve_preview_artifact(
         )
         if not artifact or path not in (artifact.files_manifest or []):
             raise PreviewArtifactError("artifact المعاينة غير متاح أو انتهت صلاحيته.")
-        content, content_type = read_preview_file(project_id, artifact_id, path)
+        content, content_type = read_preview_file(
+            project_id,
+            artifact_id,
+            path,
+            storage_profile_id=artifact.storage_profile_id,
+        )
     except PreviewArtifactError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
