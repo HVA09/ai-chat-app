@@ -47,6 +47,7 @@ from app.services.storage_cleanup_outbox import (
 from app.services.storage_profiles import (
     active_storage_profile_identity,
     get_or_create_active_storage_profile,
+    require_active_storage_profile,
 )
 from app.services.file_read_leases import (
     FileUnavailableError,
@@ -1057,6 +1058,13 @@ def download_file(
 ):
     attachment = _get_accessible_file(file_id, current_user, db)
     path = _user_upload_dir(attachment.user_id) / attachment.stored_filename
+    try:
+        require_active_storage_profile(attachment.storage_profile_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="الملف غير متاح؛ مصدر التخزين يحتاج إلى تسوية.",
+        ) from exc
     # The lease is acquired under the attachment row lock. Deletion marks the
     # row pending under the same lock, so exactly one operation wins this race.
     try:
