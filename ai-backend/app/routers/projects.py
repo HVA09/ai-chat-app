@@ -1023,6 +1023,9 @@ async def build_project_preview(
             published.storage_profile_id if published is not None else None
         )
         cleanup_keys = exc.cleanup_object_keys
+        cleanup_binding = exc.storage_binding or (
+            published.storage_binding if published is not None else None
+        )
         if not cleanup_keys and published is not None:
             from app.services.project_preview_artifacts import _object_key
 
@@ -1030,7 +1033,7 @@ async def build_project_preview(
                 _object_key(project.id, published.artifact_id, file_path)
                 for file_path in published.file_paths
             )
-        if cleanup_keys and cleanup_profile_id:
+        if cleanup_keys and cleanup_profile_id and cleanup_binding:
             try:
                 from app.services.storage import _local_bytes_path
 
@@ -1038,7 +1041,7 @@ async def build_project_preview(
                     enqueue_file_storage_cleanup(
                         db,
                         object_key,
-                        _local_bytes_path(object_key),
+                        _local_bytes_path(object_key, cleanup_binding),
                         storage_profile_id=cleanup_profile_id,
                     )
                 db.commit()
@@ -1074,7 +1077,7 @@ async def build_project_preview(
                     enqueue_file_storage_cleanup(
                         db,
                         object_key,
-                        _local_bytes_path(object_key),
+                        _local_bytes_path(object_key, published.storage_binding),
                         storage_profile_id=published.storage_profile_id,
                     )
                 db.commit()

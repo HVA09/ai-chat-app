@@ -246,6 +246,7 @@ def test_publish_preview_reuses_one_captured_storage_binding(monkeypatch):
     )
 
     assert published.storage_profile_id == "profile-a"
+    assert published.storage_binding is captured
     assert len(calls) == 2
     assert all(binding is captured for binding in calls)
 

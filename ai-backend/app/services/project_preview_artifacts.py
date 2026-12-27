@@ -15,7 +15,7 @@ import mimetypes
 import re
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
@@ -40,10 +40,14 @@ class PreviewArtifactError(RuntimeError):
         *,
         storage_profile_id: str | None = None,
         cleanup_object_keys: tuple[str, ...] = (),
+        storage_binding: dict | None = None,
     ) -> None:
         super().__init__(message)
         self.storage_profile_id = storage_profile_id
         self.cleanup_object_keys = cleanup_object_keys
+        # Process-local credentials are carried only for immediate compensation;
+        # never persist or expose this mapping in logs or representations.
+        self.storage_binding = storage_binding
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,7 @@ class PublishedPreview:
     file_paths: tuple[str, ...]
     size_bytes: int
     storage_profile_id: str
+    storage_binding: dict | None = field(default=None, repr=False, compare=False)
 
 
 def _safe_zip_path(name: str) -> str:
@@ -187,6 +192,7 @@ def publish_preview_artifact(
         raise PreviewArtifactError("نقطة الدخول ليست ضمن المسارات المسموح بها.")
 
     attempted_object_keys: list[str] = []
+    binding: dict | None = None
     try:
         # Capture once and reuse this exact target for every object in this artifact.
         binding = capture_verified_binding()
@@ -203,6 +209,7 @@ def publish_preview_artifact(
             "تعذر نشر artifact المعاينة.",
             storage_profile_id=storage_profile_id,
             cleanup_object_keys=tuple(attempted_object_keys),
+            storage_binding=binding,
         ) from exc
 
     artifact_root = entrypoint.rsplit("/", 1)[0] if "/" in entrypoint else ""
@@ -215,6 +222,7 @@ def publish_preview_artifact(
         file_paths=tuple(sorted(files)),
         size_bytes=len(artifact),
         storage_profile_id=storage_profile_id,
+        storage_binding=binding,
     )
 
 
