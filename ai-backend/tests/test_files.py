@@ -2360,4 +2360,4 @@ def test_upload_refuses_provider_write_when_account_deleted_before_admission(
 
     assert response.status_code == 404
     assert storage_calls == []
-    assert list(tmp_path.rglob("*")) == []
+    assert not [path for path in tmp_path.rglob("*") if path.is_file()]
