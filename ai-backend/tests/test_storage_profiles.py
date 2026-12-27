@@ -153,3 +153,31 @@ def test_s3_credential_version_rotation_changes_binding_id(monkeypatch):
     assert first_id != second_id
     assert first_identity["credential_version_ref"] == "rotation-a"
     assert second_identity["credential_version_ref"] == "rotation-b"
+
+
+def test_local_profile_identity_remains_stable_for_legacy_rows(monkeypatch, tmp_path):
+    import hashlib
+    import json
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", tmp_path)
+    monkeypatch.setattr(storage_profiles, "_s3_enabled", lambda: False)
+
+    profile_id, identity = storage_profiles.active_storage_profile_identity()
+    legacy_identity = {
+        "provider": "local",
+        "bucket": None,
+        "endpoint_url": None,
+        "region": None,
+        "root_path": str(tmp_path),
+        "credential_ref": None,
+    }
+    expected = hashlib.sha256(
+        json.dumps(
+            legacy_identity,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+    assert profile_id == expected
+    assert "credential_version_ref" not in identity
