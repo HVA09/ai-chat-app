@@ -1396,10 +1396,28 @@ def _run_storage_cleanup_outbox_batch(batch_size: int = 50) -> int:
                             complete_db.delete(attachment)
                     elif owned_row.operation == "delete_file" and owned_row.object_key:
                         from app.models.upload_lease import UploadLease
+                        from app.models.upload_cleanup_intent import UploadCleanupIntent
+                        completed_at = datetime.now(timezone.utc)
                         complete_db.query(UploadLease).filter(
                             UploadLease.object_key == owned_row.object_key,
                             UploadLease.status == "cleanup_pending",
-                        ).update({UploadLease.status: "cleaned", UploadLease.updated_at: datetime.now(timezone.utc)}, synchronize_session=False)
+                        ).update(
+                            {UploadLease.status: "cleaned", UploadLease.updated_at: completed_at},
+                            synchronize_session=False,
+                        )
+                        complete_db.query(UploadCleanupIntent).filter(
+                            UploadCleanupIntent.object_key == owned_row.object_key,
+                            UploadCleanupIntent.status == "pending",
+                        ).update(
+                            {
+                                UploadCleanupIntent.status: "completed",
+                                UploadCleanupIntent.attempt_count: UploadCleanupIntent.attempt_count + 1,
+                                UploadCleanupIntent.last_error_code: None,
+                                UploadCleanupIntent.completed_at: completed_at,
+                                UploadCleanupIntent.updated_at: completed_at,
+                            },
+                            synchronize_session=False,
+                        )
                     owned_row.status = "completed"
                     owned_row.locked_at = None
                     owned_row.lease_token = None
