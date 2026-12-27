@@ -741,3 +741,30 @@ def test_unresolved_cleanup_rows_are_not_claimed(db_session, monkeypatch):
     db_session.refresh(row)
     assert row.status == "unresolved"
     assert performed == []
+
+
+def test_user_prefix_cleanup_refuses_missing_or_mismatched_profile(tmp_path, monkeypatch):
+    from app import tasks
+    from app.services import storage as storage_service
+
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+    user_dir = tmp_path / "42"
+    user_dir.mkdir()
+    (user_dir / "keep.bin").write_bytes(b"must remain")
+    calls = []
+    monkeypatch.setattr(
+        storage_service,
+        "delete_user_objects",
+        lambda user_id: calls.append(user_id),
+    )
+
+    with pytest.raises(RuntimeError, match="without verified storage-profile"):
+        tasks._perform_storage_cleanup("delete_user_prefix", 42, None, None)
+    with pytest.raises(RuntimeError, match="does not match"):
+        tasks._perform_storage_cleanup(
+            "delete_user_prefix", 42, None, None, "0" * 64
+        )
+
+    assert user_dir.exists()
+    assert (user_dir / "keep.bin").exists()
+    assert calls == []
