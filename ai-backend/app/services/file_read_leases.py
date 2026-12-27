@@ -606,11 +606,15 @@ def leased_materialize_file(
     """Protect storage reads until the attachment has been materialized and consumed."""
     from app.services.storage_profiles import (
         StorageBindingUnavailableError,
-        require_active_storage_profile,
+        capture_active_storage_binding,
     )
 
     try:
-        require_active_storage_profile(attachment.storage_profile_id)
+        active_profile_id, binding = capture_active_storage_binding()
+        if active_profile_id != attachment.storage_profile_id:
+            raise StorageBindingUnavailableError(
+                "Attachment storage provenance does not match the captured backend"
+            )
     except StorageBindingUnavailableError as exc:
         raise FileUnavailableError(
             "Attachment storage provenance is unresolved on this worker"
@@ -624,7 +628,23 @@ def leased_materialize_file(
         commit_and_release_connection(db)
         from app.services.storage import materialize_file
 
-        with materialize_file(attachment.object_key, fallback_path) as path:
+        # Rebuild the legacy local fallback from the captured root, never
+        # from a mutable process-wide UPLOAD_DIR read after profile validation.
+        bound_fallback_path = fallback_path
+        if binding.get("root_path") and getattr(attachment, "user_id", None) is not None:
+            stored_filename = getattr(attachment, "stored_filename", None)
+            if stored_filename:
+                bound_fallback_path = (
+                    Path(binding["root_path"])
+                    / str(attachment.user_id)
+                    / stored_filename
+                )
+
+        with materialize_file(
+            attachment.object_key,
+            bound_fallback_path,
+            binding=binding,
+        ) as path:
             yield path
         # Reaching this point proves both consumer exit and successful
         # materialization context cleanup. On any exception, retain the lease.

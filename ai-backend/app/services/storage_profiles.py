@@ -87,7 +87,7 @@ def capture_active_storage_binding() -> tuple[str, dict]:
         **identity,
         "access_key_id": settings.S3_ACCESS_KEY_ID,
         "secret_access_key": settings.S3_SECRET_ACCESS_KEY,
-        "root_path": str(settings.UPLOAD_DIR) if identity["provider"] == "local" else None,
+        "root_path": str(settings.UPLOAD_DIR),
     }
     confirmed_id, _confirmed_identity = active_storage_profile_identity()
     if confirmed_id != profile_id:

@@ -167,11 +167,17 @@ def get_bytes(
             body.close()
 
 
-def open_file(object_key: str, fallback_path: Path) -> BinaryIO:
-    if not _s3_enabled():
+def open_file(
+    object_key: str,
+    fallback_path: Path,
+    *,
+    binding: dict | None = None,
+) -> BinaryIO:
+    if not _s3_enabled(binding):
         return fallback_path.open("rb")
     try:
-        response = _client().get_object(Bucket=settings.S3_BUCKET, Key=object_key)
+        bucket = (binding or {}).get("bucket", settings.S3_BUCKET)
+        response = _client(binding).get_object(Bucket=bucket, Key=object_key)
         return response["Body"]
     except ClientError as exc:
         # A local copy is a migration fallback only when the remote object is
@@ -192,16 +198,21 @@ def open_file(object_key: str, fallback_path: Path) -> BinaryIO:
 
 
 @contextmanager
-def materialize_file(object_key: str | None, fallback_path: Path) -> Iterator[Path]:
-    """Provide a temporary local path for APIs that cannot consume a stream."""
-    if not _s3_enabled():
+def materialize_file(
+    object_key: str | None,
+    fallback_path: Path,
+    *,
+    binding: dict | None = None,
+) -> Iterator[Path]:
+    """Materialize a read using one captured storage backend binding."""
+    if not _s3_enabled(binding):
         if not fallback_path.exists():
             raise FileNotFoundError(str(fallback_path))
         yield fallback_path
         return
 
     if object_key:
-        source = open_file(object_key, fallback_path)
+        source = open_file(object_key, fallback_path, binding=binding)
     elif fallback_path.exists():
         source = fallback_path.open("rb")
     else:

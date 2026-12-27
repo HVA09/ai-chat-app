@@ -1400,14 +1400,16 @@ def test_materialize_context_failure_retains_reader_lease(monkeypatch, tmp_path)
     )
 
     @contextmanager
-    def failed_materialization(_object_key, _fallback_path):
+    def failed_materialization(_object_key, _fallback_path, *, binding=None):
         yield tmp_path / "materialized.bin"
         raise OSError("source close failed")
 
     monkeypatch.setattr(storage, "materialize_file", failed_materialization)
     from app.services import storage_profiles
     monkeypatch.setattr(
-        storage_profiles, "require_active_storage_profile", lambda _profile_id: None
+        storage_profiles,
+        "capture_active_storage_binding",
+        lambda: ("captured-profile", {"provider": "s3", "bucket": "captured", "root_path": str(tmp_path)}),
     )
 
     attachment = SimpleNamespace(
