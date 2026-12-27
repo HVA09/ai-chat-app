@@ -52,6 +52,10 @@
 `S3_ACCESS_KEY_ID`
 `S3_SECRET_ACCESS_KEY`
 
+ومتغير Repository غير سري مطلوب:
+
+`S3_CREDENTIAL_VERSION_REF`
+
 الاختبار يقوم برفع ملف صغير، التحقق منه، تنزيله ومقارنته، ثم حذفه.
 
 ## الحالة
