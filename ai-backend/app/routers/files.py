@@ -401,6 +401,9 @@ async def upload_file(
     # DB checkout while awaiting upload bytes or writing the object to storage.
     commit_and_release_connection(db)
     temp_path = None
+    # Retain the exact operation-scoped binding for every possible compensation
+    # path after the first provider write. Never recapture mutable global config.
+    upload_binding: dict | None = None
     total = 0
     header = bytearray()
     sniffed = None
@@ -443,7 +446,8 @@ async def upload_file(
                 raise StorageError(
                     "تغير إعداد التخزين قبل رفع الملف؛ أوقفنا العملية"
                 )
-            put_file(destination, object_key, sniffed, binding=binding)
+            upload_binding = binding
+            put_file(destination, object_key, sniffed, binding=upload_binding)
         except StorageError as exc:
             # The provider may have accepted an object before returning an
             # error. Persist compensation against the captured binding first.
@@ -456,25 +460,25 @@ async def upload_file(
                 )
                 if intent is not None and intent.status == "pending":
                     db.commit()
-                    if intent.storage_profile_id != storage_profile.id:
-                        destination.unlink(missing_ok=True)
+                    if (
+                        intent.storage_profile_id != storage_profile.id
+                        or upload_binding is None
+                    ):
+                        # Do not guess a backend or unlink a path whose ownership
+                        # cannot be proven after a possibly partial provider write.
                         intent.status = "blocked"
-                        intent.last_error_code = "storage_binding_mismatch"
+                        intent.last_error_code = (
+                            "storage_binding_unavailable"
+                            if upload_binding is None
+                            else "storage_binding_mismatch"
+                        )
                         db.commit()
                     else:
                         try:
-                            active_profile_id, binding = capture_active_storage_binding()
-                        except Exception:
-                            active_profile_id = None
-                        if active_profile_id != storage_profile.id:
-                            destination.unlink(missing_ok=True)
-                            intent.status = "blocked"
-                            intent.last_error_code = "storage_binding_mismatch"
-                            db.commit()
-                        else:
-                            try:
-                                delete_stored_file(object_key, destination, binding=binding)
-                            except StorageError:
+                            delete_stored_file(
+                                object_key, destination, binding=upload_binding
+                            )
+                        except StorageError:
                                 record_upload_cleanup_attempt(
                                     db,
                                     intent_id=intent.id,
@@ -525,30 +529,23 @@ async def upload_file(
         if intent.status in {"completed", "blocked"}:
             db.rollback()
             return
-        if intent.storage_profile_id != storage_profile.id:
-            destination.unlink(missing_ok=True)
+        if intent.storage_profile_id != storage_profile.id or upload_binding is None:
+            # The original upload binding is the only valid compensation target.
+            # Keep the object/path untouched if that binding is unavailable.
             intent.status = "blocked"
-            intent.last_error_code = "storage_binding_mismatch"
+            intent.last_error_code = (
+                "storage_binding_unavailable"
+                if upload_binding is None
+                else "storage_binding_mismatch"
+            )
             db.commit()
             return
         db.commit()
 
         try:
-            try:
-                active_profile_id, binding = capture_active_storage_binding()
-            except Exception:
-                destination.unlink(missing_ok=True)
-                intent.status = "blocked"
-                intent.last_error_code = "storage_binding_unavailable"
-                db.commit()
-                return
-            if active_profile_id != storage_profile.id:
-                destination.unlink(missing_ok=True)
-                intent.status = "blocked"
-                intent.last_error_code = "storage_binding_mismatch"
-                db.commit()
-                return
-            delete_stored_file(object_key, destination, binding=binding)
+            delete_stored_file(
+                object_key, destination, binding=upload_binding
+            )
         except StorageError as exc:
             record_upload_cleanup_attempt(
                 db,
