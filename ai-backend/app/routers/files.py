@@ -479,19 +479,19 @@ async def upload_file(
                                 object_key, destination, binding=upload_binding
                             )
                         except StorageError:
-                                record_upload_cleanup_attempt(
-                                    db,
-                                    intent_id=intent.id,
-                                    succeeded=False,
-                                    error_code="storage_delete_failed",
-                                )
-                            else:
-                                record_upload_cleanup_attempt(
-                                    db,
-                                    intent_id=intent.id,
-                                    succeeded=True,
-                                )
-                            db.commit()
+                            record_upload_cleanup_attempt(
+                                db,
+                                intent_id=intent.id,
+                                succeeded=False,
+                                error_code="storage_delete_failed",
+                            )
+                        else:
+                            record_upload_cleanup_attempt(
+                                db,
+                                intent_id=intent.id,
+                                succeeded=True,
+                            )
+                        db.commit()
                 else:
                     db.commit()
             except Exception:
