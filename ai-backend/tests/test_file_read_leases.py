@@ -1550,7 +1550,7 @@ def test_materialize_file_unlinks_temp_when_source_close_fails(monkeypatch, tmp_
         return temporary
 
     monkeypatch.setattr(storage, "_s3_enabled", lambda: True)
-    monkeypatch.setattr(storage, "open_file", lambda *_args: source)
+    monkeypatch.setattr(storage, "open_file", lambda *_args, **_kwargs: source)
     monkeypatch.setattr(storage, "NamedTemporaryFile", capture_temp_file)
 
     with pytest.raises(OSError, match="source close failed"):

@@ -116,7 +116,7 @@ def test_materialize_file_uses_and_cleans_temporary_remote_file(monkeypatch, tmp
     fallback = tmp_path / "example.csv"
     fallback.write_bytes(b"stale local data")
     body = io.BytesIO(b"remote data")
-    monkeypatch.setattr(storage, "open_file", lambda key, path: body)
+    monkeypatch.setattr(storage, "open_file", lambda key, path, *, binding=None: body)
 
     with storage.materialize_file("users/1/example.csv", fallback) as materialized:
         assert materialized != fallback
