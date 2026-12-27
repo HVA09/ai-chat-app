@@ -19,12 +19,8 @@ def upgrade() -> None:
         "storage_profiles",
         sa.Column("credential_version_ref", sa.String(length=128), nullable=True),
     )
-    # Outbox provenance was present in the ORM contract but had not yet been
-    # persisted by the prior storage-profile migration.
-    op.add_column(
-        "storage_cleanup_outbox",
-        sa.Column("storage_profile_id", sa.String(length=64), nullable=True),
-    )
+    # storage_cleanup_outbox.storage_profile_id, its FK and index were
+    # introduced by 0088_transactional_file_delete; do not add them twice.
     op.add_column(
         "upload_cleanup_intents",
         sa.Column("storage_profile_id", sa.String(length=64), nullable=True),
@@ -40,19 +36,6 @@ def upgrade() -> None:
     op.create_index(
         "ix_upload_cleanup_intents_storage_profile_id",
         "upload_cleanup_intents",
-        ["storage_profile_id"],
-    )
-    op.create_foreign_key(
-        "fk_storage_cleanup_outbox_storage_profile_id",
-        "storage_cleanup_outbox",
-        "storage_profiles",
-        ["storage_profile_id"],
-        ["id"],
-        ondelete="RESTRICT",
-    )
-    op.create_index(
-        "ix_storage_cleanup_outbox_storage_profile_id",
-        "storage_cleanup_outbox",
         ["storage_profile_id"],
     )
     op.drop_constraint(
@@ -129,14 +112,5 @@ def downgrade() -> None:
         type_="foreignkey",
     )
     op.drop_column("upload_cleanup_intents", "storage_profile_id")
-    op.drop_index(
-        "ix_storage_cleanup_outbox_storage_profile_id",
-        table_name="storage_cleanup_outbox",
-    )
-    op.drop_constraint(
-        "fk_storage_cleanup_outbox_storage_profile_id",
-        "storage_cleanup_outbox",
-        type_="foreignkey",
-    )
-    op.drop_column("storage_cleanup_outbox", "storage_profile_id")
+    # Preserve the outbox profile column/FK/index owned by migration 0088.
     op.drop_column("storage_profiles", "credential_version_ref")
