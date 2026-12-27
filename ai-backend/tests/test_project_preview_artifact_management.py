@@ -380,3 +380,67 @@ def test_delete_project_fails_closed_for_legacy_preview_without_storage_provenan
     assert db_session.query(ProjectPreviewArtifact).filter(
         ProjectPreviewArtifact.project_id == project["id"]
     ).count() == 1
+
+
+def test_partial_preview_publication_queues_cleanup_on_captured_profile(
+    client, db_session, monkeypatch
+):
+    token = _register_and_login(client, "preview-partial-write@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    workspace = client.post(
+        "/workspaces",
+        json={"name": "Partial Preview Cleanup"},
+        headers=headers,
+    ).json()
+    project = client.post(
+        "/projects",
+        json={"workspace_id": workspace["id"], "name": "Partial Publish"},
+        headers=headers,
+    ).json()
+    for path, content in (
+        ("package.json", '{"name":"demo","scripts":{"build":"vite build"}}'),
+        ("src/main.jsx", "export default 1;"),
+    ):
+        assert client.post(
+            f"/projects/{project['id']}/files",
+            json={"path": path, "content": content},
+            headers=headers,
+        ).status_code == 201
+
+    build = _build_response(b"<html>partial</html>")
+    monkeypatch.setattr(projects_router, "build_javascript_preview", AsyncMock(return_value=build))
+    attempted = {}
+
+    def fail_after_first_write(project_id, _build, *, storage_profile_id):
+        object_key = f"previews/{project_id}/partial-artifact/dist/index.html"
+        attempted["key"] = object_key
+        attempted["profile"] = storage_profile_id
+        raise projects_router.PreviewArtifactError(
+            "simulated provider failure after first write",
+            storage_profile_id=storage_profile_id,
+            cleanup_object_keys=(object_key,),
+        )
+
+    monkeypatch.setattr(projects_router, "publish_preview_artifact", fail_after_first_write)
+    dispatches = []
+    monkeypatch.setattr(
+        projects_router,
+        "dispatch_storage_cleanup",
+        lambda: dispatches.append("wake"),
+    )
+
+    response = client.post(
+        f"/projects/{project['id']}/preview-build",
+        headers=headers,
+    )
+
+    assert response.status_code == 503
+    assert dispatches == ["wake"]
+    from app.models.storage_cleanup_outbox import StorageCleanupOutbox
+
+    row = db_session.query(StorageCleanupOutbox).filter_by(
+        object_key=attempted["key"]
+    ).one()
+    assert row.storage_profile_id == attempted["profile"]
+    assert row.status == "pending"
+    assert row.fallback_path.startswith(".generated-objects/")
