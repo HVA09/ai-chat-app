@@ -1516,11 +1516,18 @@ def test_expired_reader_lease_is_preserved_and_blocks_destructive_cleanup(
 
         deleted = []
         monkeypatch.setattr(
-            storage, "delete_file", lambda *args: deleted.append(("file", args))
+            storage,
+            "delete_file",
+            lambda *args, **kwargs: deleted.append(("file", args, kwargs)),
         )
         monkeypatch.setattr(
-            storage, "delete_user_objects", lambda *args: deleted.append(("user", args))
+            storage,
+            "delete_user_objects",
+            lambda *args, **kwargs: deleted.append(("user", args, kwargs)),
         )
+        from app.services.storage_profiles import active_storage_profile_identity
+
+        storage_profile_id, _identity = active_storage_profile_identity()
 
         with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
             tasks._perform_storage_cleanup(
@@ -1528,10 +1535,13 @@ def test_expired_reader_lease_is_preserved_and_blocks_destructive_cleanup(
                 owner_id,
                 object_key,
                 str(tmp_path / "expired-reader.txt"),
-                file_attachment_id=file_id,
+                storage_profile_id,
+                file_id,
             )
         with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
-            tasks._perform_storage_cleanup("delete_user_prefix", owner_id, None, None)
+            tasks._perform_storage_cleanup(
+                "delete_user_prefix", owner_id, None, None, storage_profile_id
+            )
 
         assert deleted == []
     finally:
