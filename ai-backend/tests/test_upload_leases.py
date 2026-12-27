@@ -3,6 +3,8 @@ from app.models import FileAttachment, User, UploadLease
 from app.services.upload_leases import (
     claim_upload_lease,
     create_upload_lease,
+    complete_ingress_upload_lease,
+    mark_upload_lease_cleaned,
     finalize_upload_lease,
     heartbeat_upload_lease,
     mark_upload_lease_cleanup_pending,
@@ -232,3 +234,82 @@ def test_heartbeat_rejects_nonpositive_lease_duration(db_session, duration):
             owner_token="token",
             lease_seconds=duration,
         )
+
+
+
+def test_direct_ingress_lease_tracks_account_and_storage_profile(client, db_session):
+    email = "upload-lease-admission@example.com"
+    _create_user(client, email)
+    user = db_session.query(User).filter(User.email == email).one()
+    from app.services.storage_profiles import get_or_create_active_storage_profile
+
+    profile = get_or_create_active_storage_profile(db_session)
+    object_key = f"users/{user.id}/ingress-admission.bin"
+    lease, token = create_upload_lease(
+        db_session,
+        user_id=user.id,
+        object_key=object_key,
+        storage_profile_id=profile.id,
+    )
+    assert lease.account_user_id == user.id
+    assert lease.storage_profile_id == profile.id
+    assert lease.status == "receiving"
+
+    attachment = FileAttachment(
+        user_id=user.id,
+        original_filename="ingress-admission.bin",
+        stored_filename="ingress-admission.bin",
+        object_key=object_key,
+        storage_profile_id=profile.id,
+        content_type="application/octet-stream",
+        size_bytes=1,
+    )
+    db_session.add(attachment)
+    db_session.flush()
+    assert complete_ingress_upload_lease(
+        db_session,
+        lease_id=lease.id,
+        generation=lease.generation,
+        owner_token=token,
+        attachment_id=attachment.id,
+    )
+    db_session.commit()
+    db_session.refresh(lease)
+    assert lease.status == "committed"
+    assert lease.attachment_id == attachment.id
+    assert lease.owner_token_hash is None
+
+
+def test_cleanup_pending_upload_lease_releases_barrier_only_after_delete(db_session):
+    user = User(
+        email="upload-lease-cleanup-barrier@example.com",
+        hashed_password="test-only-hash",
+    )
+    db_session.add(user)
+    db_session.flush()
+    from app.services.storage_profiles import get_or_create_active_storage_profile
+    profile = get_or_create_active_storage_profile(db_session)
+    lease, token = create_upload_lease(
+        db_session,
+        user_id=user.id,
+        object_key=f"users/{user.id}/cleanup-barrier.bin",
+        storage_profile_id=profile.id,
+    )
+    assert mark_upload_lease_cleanup_pending(
+        db_session,
+        lease_id=lease.id,
+        generation=lease.generation,
+        owner_token=token,
+    )
+    db_session.commit()
+    db_session.refresh(lease)
+    assert lease.status == "cleanup_pending"
+    assert lease.account_user_id == user.id
+
+    assert mark_upload_lease_cleaned(
+        db_session, lease_id=lease.id, generation=lease.generation
+    )
+    db_session.commit()
+    db_session.refresh(lease)
+    assert lease.status == "cleaned"
+    assert lease.account_user_id == user.id
