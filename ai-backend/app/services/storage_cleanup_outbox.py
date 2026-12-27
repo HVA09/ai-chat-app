@@ -11,12 +11,23 @@ from app.models.storage_cleanup_outbox import StorageCleanupOutbox
 logger = logging.getLogger(__name__)
 
 
-def enqueue_user_storage_cleanup(db: Session, user_id: int) -> StorageCleanupOutbox:
-    """Add a prefix cleanup instruction to the caller's current transaction."""
+def enqueue_user_storage_cleanup(
+    db: Session,
+    user_id: int,
+    *,
+    storage_profile_id: str | None = None,
+) -> StorageCleanupOutbox:
+    """Queue account cleanup only when its backend provenance is explicitly known."""
     row = StorageCleanupOutbox(
         user_id=user_id,
         operation="delete_user_prefix",
-        status="pending",
+        storage_profile_id=storage_profile_id,
+        status="pending" if storage_profile_id else "unresolved",
+        last_error=(
+            None
+            if storage_profile_id
+            else "Account-prefix cleanup requires per-profile inventory reconciliation"
+        ),
     )
     db.add(row)
     return row
@@ -43,14 +54,19 @@ def enqueue_file_storage_cleanup(
         fallback_path=relative.as_posix(),
         storage_profile_id=storage_profile_id,
         file_attachment_id=file_attachment_id,
-        status="pending",
+        status="pending" if storage_profile_id else "unresolved",
+        last_error=(
+            None
+            if storage_profile_id
+            else "File cleanup has no verified storage provenance"
+        ),
     )
     db.add(row)
     return row
 
 
 def record_file_cleanup_failure(object_key: str, fallback_path: Path) -> None:
-    """Persist cleanup after the upload transaction has already rolled back."""
+    """Persist cleanup after upload rollback; unknown provenance is quarantined."""
     db = SessionLocal()
     try:
         enqueue_file_storage_cleanup(db, object_key, fallback_path)
