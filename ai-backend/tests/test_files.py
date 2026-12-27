@@ -81,7 +81,7 @@ def test_upload_uses_captured_storage_root_when_global_setting_changes(
     token = _register_and_login(client, "captured-storage-root@example.com")
     response = client.post(
         "/files/upload",
-        files={"file": ("bound.png", b"\\x89PNG\\r\\n\\x1a\\n" + b"bound", "image/png")},
+        files={"file": ("bound.png", b"\x89PNG\r\n\x1a\n" + b"bound", "image/png")},
         headers={"Authorization": f"Bearer {token}"},
     )
 
