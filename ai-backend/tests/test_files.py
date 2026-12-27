@@ -739,6 +739,7 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
     file_id = uploaded.json()["id"]
     attachment = db_session.get(FileAttachment, file_id)
     assert attachment is not None
+    assert attachment.storage_profile_id is not None
     object_key = attachment.object_key
     assert object_key in objects
     assert objects[object_key] == original_bytes
@@ -859,6 +860,12 @@ def test_upload_failure_cleans_partial_file_and_allows_retry(
         == 0
     )
     assert not any(path.is_file() for path in tmp_path.rglob("*"))
+    from app.models.upload_cleanup_intent import UploadCleanupIntent
+    failed_intent = db_session.query(UploadCleanupIntent).filter(
+        UploadCleanupIntent.user_id == user.id
+    ).one()
+    assert failed_intent.status == "completed"
+    assert failed_intent.storage_profile_id is not None
 
     retried = client.post("/files/upload", files=upload, headers=headers)
     assert retried.status_code == 201
