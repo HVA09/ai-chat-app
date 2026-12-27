@@ -80,7 +80,11 @@ def test_upload_lock_failure_attempts_cleanup_without_masking_original_error(
     monkeypatch.setattr(
         files_router,
         "enqueue_upload_cleanup_intent",
-        lambda *_args, **_kwargs: SimpleNamespace(id="intent-1", status="pending"),
+        lambda *_args, **_kwargs: SimpleNamespace(
+            id="intent-1",
+            status="pending",
+            storage_profile_id=_kwargs.get("storage_profile_id"),
+        ),
     )
     monkeypatch.setattr(
         files_router,
