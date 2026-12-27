@@ -126,3 +126,30 @@ def test_concurrent_profile_creation_converges_to_one_postgres_row(
                 StorageProfile.root_path == str(tmp_path / "concurrent-profile")
             ).delete(synchronize_session=False)
             session.commit()
+
+
+def test_s3_profile_requires_non_secret_credential_version_ref(monkeypatch):
+    monkeypatch.setattr(settings, "S3_BUCKET", "private-bucket")
+    monkeypatch.setattr(settings, "S3_ENDPOINT_URL", "https://objects.example.test/s3")
+    monkeypatch.setattr(settings, "S3_REGION", "us-east-1")
+    monkeypatch.delenv("S3_CREDENTIAL_VERSION_REF", raising=False)
+    monkeypatch.setattr(storage_profiles, "_s3_enabled", lambda: True)
+
+    with pytest.raises(RuntimeError, match="S3_CREDENTIAL_VERSION_REF is required"):
+        storage_profiles.active_storage_profile_identity()
+
+
+def test_s3_credential_version_rotation_changes_binding_id(monkeypatch):
+    monkeypatch.setattr(settings, "S3_BUCKET", "private-bucket")
+    monkeypatch.setattr(settings, "S3_ENDPOINT_URL", "https://objects.example.test/s3")
+    monkeypatch.setattr(settings, "S3_REGION", "us-east-1")
+    monkeypatch.setattr(storage_profiles, "_s3_enabled", lambda: True)
+
+    monkeypatch.setenv("S3_CREDENTIAL_VERSION_REF", "rotation-a")
+    first_id, first_identity = storage_profiles.active_storage_profile_identity()
+    monkeypatch.setenv("S3_CREDENTIAL_VERSION_REF", "rotation-b")
+    second_id, second_identity = storage_profiles.active_storage_profile_identity()
+
+    assert first_id != second_id
+    assert first_identity["credential_version_ref"] == "rotation-a"
+    assert second_identity["credential_version_ref"] == "rotation-b"
