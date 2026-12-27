@@ -1,7 +1,7 @@
 """Add credential-version provenance and unresolved cleanup quarantine.
 
 Revision ID: 0095_storage_binding_provenance
-Revises: 0094_preview_artifact_storage_provenance
+Revises: 0094_preview_storage_provenance
 """
 from typing import Sequence, Union
 
@@ -9,7 +9,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision: str = "0095_storage_binding_provenance"
-down_revision: Union[str, None] = "0094_preview_artifact_storage_provenance"
+down_revision: Union[str, None] = "0094_preview_storage_provenance"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
