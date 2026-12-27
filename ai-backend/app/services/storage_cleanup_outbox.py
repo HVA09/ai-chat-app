@@ -75,6 +75,17 @@ def enqueue_account_storage_cleanup(
         for intent in upload_intents
         if intent.storage_profile_id
     )
+    existing_file_cleanup = (
+        db.query(StorageCleanupOutbox)
+        .filter(
+            StorageCleanupOutbox.operation == "delete_file",
+            StorageCleanupOutbox.object_key.like(f"users/{user_id}/%"),
+        )
+        .all()
+    )
+    profile_ids.update(
+        row.storage_profile_id for row in existing_file_cleanup if row.storage_profile_id
+    )
     has_unresolved_files = (
         db.query(FileAttachment.id)
         .filter(
@@ -91,6 +102,9 @@ def enqueue_account_storage_cleanup(
     ) or any(
         intent.storage_profile_id is None and intent.status in {"pending", "blocked"}
         for intent in upload_intents
+    ) or any(
+        row.storage_profile_id is None and row.status in {"pending", "running", "unresolved"}
+        for row in existing_file_cleanup
     )
     rows = [
         enqueue_user_storage_cleanup(db, user_id, storage_profile_id=profile_id)
