@@ -768,3 +768,37 @@ def test_user_prefix_cleanup_refuses_missing_or_mismatched_profile(tmp_path, mon
     assert user_dir.exists()
     assert (user_dir / "keep.bin").exists()
     assert calls == []
+
+
+def test_cleanup_worker_quarantines_profile_not_available_on_this_worker(
+    db_session, monkeypatch
+):
+    from app.models.storage_profile import StorageProfile
+
+    _clear_pending_cleanup_rows(db_session)
+    profile = StorageProfile(
+        id="historical-profile-not-active",
+        provider="local",
+        root_path="/legacy/storage/root",
+    )
+    db_session.add(profile)
+    row = StorageCleanupOutbox(
+        operation="delete_user_prefix",
+        user_id=987654397,
+        storage_profile_id=profile.id,
+        status="pending",
+        available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+    )
+    db_session.add(row)
+    db_session.commit()
+    row_id = row.id
+
+    monkeypatch.setattr(tasks, "SessionLocal", _worker_session_factory(db_session))
+
+    assert tasks._run_storage_cleanup_outbox_batch(batch_size=5) == 1
+    db_session.expire_all()
+    saved = db_session.get(StorageCleanupOutbox, row_id)
+    assert saved.status == "unresolved"
+    assert saved.locked_at is None
+    assert saved.lease_token is None
+    assert "not active on this worker" in saved.last_error
