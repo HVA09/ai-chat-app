@@ -54,6 +54,50 @@ def test_upload_file_success(client, tmp_path, monkeypatch):
     assert body["size_bytes"] == len(b"\x89PNG\r\n\x1a\n" + b"fake")
 
 
+def test_upload_uses_captured_storage_root_when_global_setting_changes(
+    client, tmp_path, monkeypatch
+):
+    captured_root = tmp_path / "captured-root"
+    changed_root = tmp_path / "changed-root"
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(captured_root))
+    original_capture = files_router.capture_active_storage_binding
+    captured = []
+    writes = []
+
+    def capture_then_change_global_root():
+        profile_id, binding = original_capture()
+        captured.append((profile_id, dict(binding)))
+        monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(changed_root))
+        return profile_id, binding
+
+    def record_put(path, object_key, content_type, *, binding=None):
+        writes.append((path, object_key, content_type, dict(binding or {})))
+
+    monkeypatch.setattr(
+        files_router, "capture_active_storage_binding", capture_then_change_global_root
+    )
+    monkeypatch.setattr(files_router, "put_file", record_put)
+
+    token = _register_and_login(client, "captured-storage-root@example.com")
+    response = client.post(
+        "/files/upload",
+        files={"file": ("bound.png", b"\\x89PNG\\r\\n\\x1a\\n" + b"bound", "image/png")},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 201, response.text
+    assert len(captured) == 1
+    assert len(writes) == 1
+    path, object_key, content_type, binding = writes[0]
+    assert str(path).startswith(str(captured_root))
+    assert path.exists()
+    assert binding["root_path"] == str(captured_root)
+    assert object_key.startswith("users/")
+    assert content_type == "image/png"
+    assert not changed_root.exists()
+
+
+
 
 def test_upload_lock_failure_attempts_cleanup_without_masking_original_error(
     client, tmp_path, monkeypatch
@@ -70,8 +114,8 @@ def test_upload_lock_failure_attempts_cleanup_without_masking_original_error(
     from types import SimpleNamespace
     from app.services.storage import StorageError
 
-    def fail_cleanup(_object_key, _fallback_path):
-        events.append(("cleanup_failed", None))
+    def fail_cleanup(_object_key, _fallback_path, *, binding=None):
+        events.append(("cleanup_failed", binding is not None))
         raise StorageError("storage cleanup unavailable")
 
     monkeypatch.setattr(files_router, "lock_user_for_update", fail_user_lock)
