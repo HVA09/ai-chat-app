@@ -2196,3 +2196,79 @@ def test_workspace_upload_does_not_persist_embeddings_after_membership_removal(
 
     assert response.status_code == 403
     assert persisted == []
+
+
+def test_project_upload_does_not_persist_embeddings_after_workspace_role_downgrade(
+    client, db_session, tmp_path, monkeypatch
+):
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.user import User
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    if engine.dialect.name != "postgresql":
+        pytest.skip("Independent PostgreSQL sessions are required for ACL race proof")
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+
+    owner_token = _register_and_login(client, "workspace-role-race-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    owner = db_session.query(User).filter_by(
+        email="workspace-role-race-owner@example.com"
+    ).one()
+    workspace = owner.owned_workspaces[0]
+    project_id = client.post(
+        "/projects",
+        json={"workspace_id": workspace.id, "name": "Workspace Role Race"},
+        headers=owner_headers,
+    ).json()["id"]
+
+    admin_token = _register_and_login(client, "workspace-role-race-admin@example.com")
+    admin = db_session.query(User).filter_by(
+        email="workspace-role-race-admin@example.com"
+    ).one()
+    db_session.add(
+        WorkspaceMember(
+            workspace_id=workspace.id,
+            user_id=admin.id,
+            role=WorkspaceRole.admin,
+        )
+    )
+    db_session.commit()
+
+    def downgrade_during_embedding(attachment):
+        with session_factory() as acl_session:
+            acl_session.query(WorkspaceMember).filter(
+                WorkspaceMember.workspace_id == workspace.id,
+                WorkspaceMember.user_id == admin.id,
+            ).update(
+                {WorkspaceMember.role: WorkspaceRole.member},
+                synchronize_session=False,
+            )
+            acl_session.commit()
+        return _prepared_index(attachment.extracted_text)
+
+    persisted = []
+    monkeypatch.setattr(files_router, "put_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        files_router, "_prepare_upload_index", downgrade_during_embedding
+    )
+    monkeypatch.setattr(
+        files_router,
+        "persist_file_index",
+        lambda *_args: persisted.append("persisted") or 1,
+    )
+
+    response = client.post(
+        "/files/upload",
+        params={"project_id": project_id},
+        files={"file": ("workspace-role.txt", b"workspace admin content", "text/plain")},
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+
+    assert response.status_code == 403
+    assert persisted == []
