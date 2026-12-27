@@ -604,6 +604,17 @@ def leased_materialize_file(
     reader_user_id: int | None = None,
 ) -> Iterator[Path]:
     """Protect storage reads until the attachment has been materialized and consumed."""
+    from app.services.storage_profiles import (
+        StorageBindingUnavailableError,
+        require_active_storage_profile,
+    )
+
+    try:
+        require_active_storage_profile(attachment.storage_profile_id)
+    except StorageBindingUnavailableError as exc:
+        raise FileUnavailableError(
+            "Attachment storage provenance is unresolved on this worker"
+        ) from exc
     lease_id = acquire_file_read_lease(
         attachment.id, db, reader_user_id=reader_user_id
     )
