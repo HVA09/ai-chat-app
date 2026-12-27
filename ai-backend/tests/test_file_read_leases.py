@@ -1405,8 +1405,16 @@ def test_materialize_context_failure_retains_reader_lease(monkeypatch, tmp_path)
         raise OSError("source close failed")
 
     monkeypatch.setattr(storage, "materialize_file", failed_materialization)
+    from app.services import storage_profiles
+    monkeypatch.setattr(
+        storage_profiles, "require_active_storage_profile", lambda _profile_id: None
+    )
 
-    attachment = SimpleNamespace(id=123, object_key="users/1/file.bin")
+    attachment = SimpleNamespace(
+        id=123,
+        object_key="users/1/file.bin",
+        storage_profile_id="captured-profile",
+    )
     with pytest.raises(OSError, match="source close failed"):
         with file_read_leases.leased_materialize_file(
             attachment, object(), Path("fallback.bin")
