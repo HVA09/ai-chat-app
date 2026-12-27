@@ -214,16 +214,17 @@ def materialize_file(object_key: str | None, fallback_path: Path) -> Iterator[Pa
                 temp_path.unlink(missing_ok=True)
 
 
-def delete_user_objects(user_id: int) -> None:
+def delete_user_objects(user_id: int, *, binding: dict | None = None) -> None:
     """Delete every remote object owned by a user, including orphaned uploads."""
-    if not _s3_enabled():
+    if not _s3_enabled(binding):
         return
 
     prefix = f"users/{user_id}/"
     try:
-        client = _client()
+        client = _client(binding)
+        bucket = (binding or {}).get("bucket", settings.S3_BUCKET)
         paginator = client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=settings.S3_BUCKET, Prefix=prefix):
+        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
             contents = page.get("Contents") or []
             for start in range(0, len(contents), 1000):
                 objects = [
@@ -231,7 +232,7 @@ def delete_user_objects(user_id: int) -> None:
                     for item in contents[start : start + 1000]
                 ]
                 response = client.delete_objects(
-                    Bucket=settings.S3_BUCKET,
+                    Bucket=bucket,
                     Delete={"Objects": objects, "Quiet": True},
                 )
                 if response.get("Errors"):
@@ -244,10 +245,11 @@ def delete_user_objects(user_id: int) -> None:
         ) from exc
 
 
-def delete_file(object_key: str, fallback_path: Path) -> None:
-    if _s3_enabled():
+def delete_file(object_key: str, fallback_path: Path, *, binding: dict | None = None) -> None:
+    if _s3_enabled(binding):
         try:
-            _client().delete_object(Bucket=settings.S3_BUCKET, Key=object_key)
+            bucket = (binding or {}).get("bucket", settings.S3_BUCKET)
+            _client(binding).delete_object(Bucket=bucket, Key=object_key)
         except (BotoCoreError, ClientError) as exc:
             raise StorageError("فشل حذف الملف من Object Storage") from exc
     fallback_path.unlink(missing_ok=True)
