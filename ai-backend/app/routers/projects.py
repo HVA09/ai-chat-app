@@ -990,6 +990,7 @@ async def build_project_preview(
     # The isolated builder may run for up to two minutes. All required source
     # content is now in memory, so return the PostgreSQL checkout before HTTP I/O.
     commit_and_release_connection(db)
+    published = None
     try:
         build = await build_javascript_preview(project.id, payload_files)
 
@@ -1046,6 +1047,33 @@ async def build_project_preview(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="خدمة بناء أو نشر المعاينة غير متاحة أو رفضت الطلب.",
         ) from exc
+    except Exception:
+        # Registration can fail after all objects were published. Queue exact-key
+        # compensation against the binding returned by the publisher.
+        if published is not None:
+            try:
+                from app.services.project_preview_artifacts import _object_key
+                from app.services.storage import _local_bytes_path
+
+                for file_path in published.file_paths:
+                    object_key = _object_key(
+                        project.id, published.artifact_id, file_path
+                    )
+                    enqueue_file_storage_cleanup(
+                        db,
+                        object_key,
+                        _local_bytes_path(object_key),
+                        storage_profile_id=published.storage_profile_id,
+                    )
+                db.commit()
+                dispatch_storage_cleanup()
+            except Exception:
+                db.rollback()
+                logger.exception(
+                    "Could not persist compensation after preview registration failed for project %s",
+                    project_id,
+                )
+        raise
 
     preview_path = preview_url_path(
         project.id,
