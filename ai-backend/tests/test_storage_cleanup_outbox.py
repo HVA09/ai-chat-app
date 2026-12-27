@@ -32,11 +32,20 @@ def _worker_session_factory(db_session):
     return factory
 
 
+
+def _active_storage_profile_id(db):
+    """Persist the active profile so worker fixtures satisfy the provenance FK."""
+    from app.services.storage_profiles import get_or_create_active_storage_profile
+
+    return get_or_create_active_storage_profile(db).id
+
+
 def test_storage_cleanup_worker_marks_successful_item_completed(db_session, monkeypatch):
     _clear_pending_cleanup_rows(db_session)
     row = StorageCleanupOutbox(
         operation="delete_user_prefix",
         user_id=987654321,
+        storage_profile_id=_active_storage_profile_id(db_session),
         status="pending",
         available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
     )
@@ -66,6 +75,7 @@ def test_storage_cleanup_worker_schedules_retry_after_storage_failure(db_session
     row = StorageCleanupOutbox(
         operation="delete_user_prefix",
         user_id=987654322,
+        storage_profile_id=_active_storage_profile_id(db_session),
         status="pending",
         available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
     )
@@ -148,6 +158,7 @@ def test_active_reader_deferral_does_not_consume_cleanup_retry_budget(db_session
     row = StorageCleanupOutbox(
         operation="delete_user_prefix",
         user_id=987654329,
+        storage_profile_id=_active_storage_profile_id(db_session),
         status="pending",
         attempt_count=4,
         available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
@@ -178,6 +189,7 @@ def test_storage_cleanup_worker_recovers_expired_running_lease(db_session, monke
     row = StorageCleanupOutbox(
         operation="delete_user_prefix",
         user_id=987654324,
+        storage_profile_id=_active_storage_profile_id(db_session),
         status="running",
         attempt_count=1,
         available_at=datetime.now(timezone.utc) - timedelta(minutes=16),
@@ -225,6 +237,7 @@ def test_storage_cleanup_moves_repeated_failures_to_dead_letter(db_session, monk
     row = StorageCleanupOutbox(
         operation="delete_user_prefix",
         user_id=987654323,
+        storage_profile_id=_active_storage_profile_id(db_session),
         status="pending",
         attempt_count=11,
         available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
@@ -253,6 +266,7 @@ def test_stale_worker_cannot_mark_reclaimed_item_completed(db_session, monkeypat
     row = StorageCleanupOutbox(
         operation="delete_user_prefix",
         user_id=987654325,
+        storage_profile_id=_active_storage_profile_id(db_session),
         status="pending",
         available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
     )
@@ -282,6 +296,7 @@ def test_stale_worker_cannot_schedule_retry_after_lease_reclaim(db_session, monk
     row = StorageCleanupOutbox(
         operation="delete_user_prefix",
         user_id=987654326,
+        storage_profile_id=_active_storage_profile_id(db_session),
         status="pending",
         available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
     )
@@ -319,6 +334,7 @@ def test_postgres_independent_workers_reclaim_and_fence_stale_completion(monkeyp
     )
     with IndependentSessionLocal() as setup_db:
         _clear_pending_cleanup_rows(setup_db)
+        row.storage_profile_id = _active_storage_profile_id(setup_db)
         setup_db.add(row)
         setup_db.commit()
         row_id = row.id
@@ -361,6 +377,7 @@ def test_postgres_independent_workers_ignore_stale_failure_after_reclaim(monkeyp
     )
     with IndependentSessionLocal() as setup_db:
         _clear_pending_cleanup_rows(setup_db)
+        row.storage_profile_id = _active_storage_profile_id(setup_db)
         setup_db.add(row)
         setup_db.commit()
         row_id = row.id
@@ -403,10 +420,12 @@ def test_postgres_two_workers_claim_distinct_outbox_rows_concurrently(monkeypatc
         _clear_pending_cleanup_rows(setup_db)
         if setup_db.get_bind().dialect.name != "postgresql":
             pytest.skip("PostgreSQL SKIP LOCKED behavior is required")
+        active_profile_id = _active_storage_profile_id(setup_db)
         rows = [
             StorageCleanupOutbox(
                 operation="delete_user_prefix",
                 user_id=987654329 + index,
+                storage_profile_id=active_profile_id,
                 status="pending",
                 available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
             )
@@ -480,6 +499,7 @@ def test_postgres_recovers_after_storage_cleanup_succeeds_but_completion_commit_
         row = StorageCleanupOutbox(
             operation="delete_user_prefix",
             user_id=987654331,
+            storage_profile_id=_active_storage_profile_id(setup_db),
             status="pending",
             available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
         )
@@ -715,6 +735,46 @@ def test_file_cleanup_without_profile_is_quarantined(db_session, tmp_path, monke
     assert row.storage_profile_id is None
     assert row.status == "unresolved"
     assert "no verified storage provenance" in row.last_error
+
+
+def test_cleanup_worker_quarantines_pending_row_without_profile_before_storage_io(
+    db_session, monkeypatch, tmp_path
+):
+    """A pending legacy intent without provenance must never reach storage I/O."""
+    from app.services import storage as storage_service
+
+    _clear_pending_cleanup_rows(db_session)
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+    user_dir = tmp_path / "987654396"
+    user_dir.mkdir()
+    (user_dir / "keep.bin").write_bytes(b"must remain")
+    row = StorageCleanupOutbox(
+        operation="delete_user_prefix",
+        user_id=987654396,
+        status="pending",
+        available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+    )
+    db_session.add(row)
+    db_session.commit()
+    row_id = row.id
+
+    storage_calls = []
+    monkeypatch.setattr(
+        storage_service, "delete_user_objects",
+        lambda user_id: storage_calls.append(user_id),
+    )
+    monkeypatch.setattr(tasks, "SessionLocal", _worker_session_factory(db_session))
+
+    assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 1
+    db_session.expire_all()
+    saved = db_session.get(StorageCleanupOutbox, row_id)
+    assert saved.status == "unresolved"
+    assert saved.locked_at is None
+    assert saved.lease_token is None
+    assert "no verified storage provenance" in saved.last_error
+    assert user_dir.exists()
+    assert (user_dir / "keep.bin").read_bytes() == b"must remain"
+    assert storage_calls == []
 
 
 def test_unresolved_cleanup_rows_are_not_claimed(db_session, monkeypatch):
