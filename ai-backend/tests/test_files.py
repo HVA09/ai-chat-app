@@ -803,6 +803,7 @@ def test_upload_failure_cleans_partial_file_and_allows_retry(
         ("S3_SECRET_ACCESS_KEY", "test-secret-key"),
     ):
         monkeypatch.setattr(app_settings, name, value)
+    monkeypatch.setenv("S3_CREDENTIAL_VERSION_REF", "test-credential-version")
 
     payload = b"file content that should survive a successful retry"
     attempts = 0
