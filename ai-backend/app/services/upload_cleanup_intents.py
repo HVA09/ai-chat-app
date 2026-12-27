@@ -29,6 +29,7 @@ def enqueue_upload_cleanup_intent(
     object_key: str,
     lease_id: str | None = None,
     generation: int | None = None,
+    storage_profile_id: str | None = None,
 ) -> UploadCleanupIntent | None:
     """Persist a cleanup request, returning None if a committed attachment owns the key.
 
@@ -77,7 +78,11 @@ def enqueue_upload_cleanup_intent(
         lease_id=lease_id,
         generation=generation,
         object_key=object_key,
-        status="pending",
+        storage_profile_id=storage_profile_id,
+        status="pending" if storage_profile_id else "blocked",
+        last_error_code=(
+            None if storage_profile_id else "missing_storage_provenance"
+        ),
         attempt_count=0,
         next_attempt_at=datetime.now(timezone.utc),
     )
