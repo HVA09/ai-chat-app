@@ -465,17 +465,24 @@ async def upload_file(
             db,
             user_id=upload_user_id,
             object_key=object_key,
+            storage_profile_id=storage_profile.id,
         )
         if intent is None:
             # A committed attachment still owns this key; fail closed.
             db.rollback()
             return
-        if intent.status == "completed":
+        if intent.status in {"completed", "blocked"}:
             db.rollback()
             return
         db.commit()
 
         try:
+            active_profile_id, _identity = active_storage_profile_identity()
+            if active_profile_id != storage_profile.id:
+                intent.status = "blocked"
+                intent.last_error_code = "storage_binding_mismatch"
+                db.commit()
+                return
             delete_stored_file(object_key, destination)
         except StorageError as exc:
             record_upload_cleanup_attempt(
