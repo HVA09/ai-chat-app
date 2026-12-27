@@ -4,6 +4,8 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
+import pytest
+
 from app.models.project_preview_artifact import ProjectPreviewArtifact
 from app.routers import projects as projects_router
 from app.schemas.project_preview import PreviewBuildResponse
@@ -444,3 +446,65 @@ def test_partial_preview_publication_queues_cleanup_on_captured_profile(
     assert row.storage_profile_id == attempted["profile"]
     assert row.status == "pending"
     assert row.fallback_path.startswith(".generated-objects/")
+
+
+def test_preview_registry_refuses_to_relabel_same_artifact_across_profiles(
+    client, db_session, tmp_path, monkeypatch
+):
+    from app.config import settings
+    from app.services.storage_profiles import get_or_create_active_storage_profile
+    from app.services.project_preview_artifact_registry import register_preview_artifact
+
+    token = _register_and_login(client, "preview-binding-conflict@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    workspace = client.post(
+        "/workspaces",
+        json={"name": "Preview Binding Conflict"},
+        headers=headers,
+    ).json()
+    project = client.post(
+        "/projects",
+        json={"workspace_id": workspace["id"], "name": "Binding Conflict"},
+        headers=headers,
+    ).json()
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "profile-one"))
+    profile_one = get_or_create_active_storage_profile(db_session)
+    db_session.commit()
+    first = PublishedPreview(
+        artifact_id="same-artifact-id",
+        token="v1.one",
+        expires_at=int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp()),
+        entrypoint="dist/index.html",
+        file_paths=("dist/index.html",),
+        size_bytes=10,
+        storage_profile_id=profile_one.id,
+    )
+    register_preview_artifact(
+        db_session, project["id"], first, first.size_bytes, list(first.file_paths)
+    )
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "profile-two"))
+    profile_two = get_or_create_active_storage_profile(db_session)
+    db_session.commit()
+    second = PublishedPreview(
+        artifact_id="same-artifact-id",
+        token="v1.two",
+        expires_at=int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp()),
+        entrypoint="dist/index.html",
+        file_paths=("dist/index.html",),
+        size_bytes=10,
+        storage_profile_id=profile_two.id,
+    )
+
+    with pytest.raises(projects_router.PreviewArtifactError, match="different storage profile"):
+        register_preview_artifact(
+            db_session, project["id"], second, second.size_bytes, list(second.file_paths)
+        )
+
+    db_session.rollback()
+    saved = db_session.query(ProjectPreviewArtifact).filter_by(
+        project_id=project["id"],
+        artifact_id="same-artifact-id",
+    ).one()
+    assert saved.storage_profile_id == profile_one.id
