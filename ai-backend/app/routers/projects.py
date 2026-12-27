@@ -1047,8 +1047,7 @@ async def build_project_preview(
             except Exception:
                 db.rollback()
                 logger.exception(
-                    "Could not persist compensation for partially published preview %s",
-                    project_id,
+                    "Could not persist compensation for partially published preview"
                 )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1083,8 +1082,7 @@ async def build_project_preview(
             except Exception:
                 db.rollback()
                 logger.exception(
-                    "Could not persist compensation after preview registration failed for project %s",
-                    project_id,
+                    "Could not persist compensation after preview registration failed"
                 )
         raise
 
