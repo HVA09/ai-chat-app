@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy.dialects.postgresql import insert
@@ -38,8 +39,16 @@ def _safe_endpoint(value: str) -> str:
 
 
 def active_storage_profile_identity() -> tuple[str, dict]:
-    """Return the deterministic identity and safe persisted fields for current config."""
+    """Return a deterministic identity; S3 writes require an explicit version label."""
     if _s3_enabled():
+        credential_version_ref = os.getenv("S3_CREDENTIAL_VERSION_REF", "").strip()
+        if not credential_version_ref:
+            raise RuntimeError(
+                "S3_CREDENTIAL_VERSION_REF is required to bind storage operations "
+                "to a credential version; it must be a non-secret opaque label"
+            )
+        if len(credential_version_ref) > 128:
+            raise ValueError("S3_CREDENTIAL_VERSION_REF must be at most 128 characters")
         identity = {
             "provider": "s3",
             "bucket": settings.S3_BUCKET,
@@ -47,6 +56,7 @@ def active_storage_profile_identity() -> tuple[str, dict]:
             "region": settings.S3_REGION,
             "root_path": None,
             "credential_ref": "env:S3_ACCESS_KEY_ID+S3_SECRET_ACCESS_KEY",
+            "credential_version_ref": credential_version_ref,
         }
     else:
         identity = {
@@ -56,6 +66,7 @@ def active_storage_profile_identity() -> tuple[str, dict]:
             "region": None,
             "root_path": str(settings.UPLOAD_DIR),
             "credential_ref": None,
+            "credential_version_ref": None,
         }
     profile_id = hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
