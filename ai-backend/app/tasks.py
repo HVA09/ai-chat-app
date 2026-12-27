@@ -1217,8 +1217,7 @@ def _perform_storage_cleanup(
                 "User-prefix cleanup deferred while an active reader lease exists"
             )
         from app.models.upload_lease import UploadLease
-        from app.database import SessionLocal as _SessionLocal
-        barrier_db = _SessionLocal()
+        barrier_db = SessionLocal()
         try:
             active_upload = (
                 barrier_db.query(UploadLease.id)
