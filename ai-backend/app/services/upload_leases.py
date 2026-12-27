@@ -205,29 +205,6 @@ def finalize_upload_lease(
 
 
 
-def mark_upload_lease_cleanup_pending(
-    db: Session, *, lease_id: str, generation: int, owner_token: str
-) -> bool:
-    """Retain account-prefix cleanup protection until object compensation completes."""
-    result = db.execute(
-        update(UploadLease)
-        .where(
-            UploadLease.id == lease_id,
-            UploadLease.generation == generation,
-            UploadLease.owner_token_hash == _token_hash(owner_token),
-            UploadLease.status == "receiving",
-        )
-        .values(
-            status="cleanup_pending",
-            owner_token_hash=None,
-            expires_at=None,
-            updated_at=datetime.now(timezone.utc),
-        )
-        .execution_options(synchronize_session=False)
-    )
-    return result.rowcount == 1
-
-
 def mark_upload_lease_cleaned(
     db: Session, *, lease_id: str, generation: int
 ) -> bool:
