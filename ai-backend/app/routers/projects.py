@@ -1017,18 +1017,29 @@ async def build_project_preview(
             list(published.file_paths),
         )
     except PreviewArtifactError as exc:
-        # If a provider failed after accepting any object, durably queue an
+        # If a provider or registry failed after publication, durably queue an
         # idempotent delete against the exact profile captured before publishing.
-        if exc.cleanup_object_keys and exc.storage_profile_id:
+        cleanup_profile_id = exc.storage_profile_id or (
+            published.storage_profile_id if published is not None else None
+        )
+        cleanup_keys = exc.cleanup_object_keys
+        if not cleanup_keys and published is not None:
+            from app.services.project_preview_artifacts import _object_key
+
+            cleanup_keys = tuple(
+                _object_key(project.id, published.artifact_id, file_path)
+                for file_path in published.file_paths
+            )
+        if cleanup_keys and cleanup_profile_id:
             try:
                 from app.services.storage import _local_bytes_path
 
-                for object_key in exc.cleanup_object_keys:
+                for object_key in cleanup_keys:
                     enqueue_file_storage_cleanup(
                         db,
                         object_key,
                         _local_bytes_path(object_key),
-                        storage_profile_id=exc.storage_profile_id,
+                        storage_profile_id=cleanup_profile_id,
                     )
                 db.commit()
                 dispatch_storage_cleanup()
