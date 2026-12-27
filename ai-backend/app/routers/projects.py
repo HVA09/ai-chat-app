@@ -1052,6 +1052,7 @@ async def build_project_preview(
         # compensation against the binding returned by the publisher.
         if published is not None:
             try:
+                db.rollback()
                 from app.services.project_preview_artifacts import _object_key
                 from app.services.storage import _local_bytes_path
 
