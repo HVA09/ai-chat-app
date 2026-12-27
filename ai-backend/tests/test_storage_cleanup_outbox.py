@@ -3,13 +3,11 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app import tasks
 from app.config import settings as app_settings
 from app.models.storage_cleanup_outbox import StorageCleanupOutbox
 from app.models.upload_cleanup_intent import UploadCleanupIntent
 from app.models.upload_lease import UploadLease
-from app.models.upload_cleanup_intent import UploadCleanupIntent
-from app.models.upload_lease import UploadLease
-from app import tasks
 
 
 
@@ -1006,3 +1004,43 @@ def test_account_cleanup_includes_upload_lease_profile_and_unknown_provenance(
         row.storage_profile_id is None and row.status == "unresolved"
         for row in rows
     )
+
+
+def test_user_prefix_cleanup_defers_for_pending_upload_cleanup_intent(
+    db_session, monkeypatch, tmp_path
+):
+    from uuid import uuid4
+
+    from app.services import file_read_leases, storage, storage_profiles
+
+    profile_id = _active_storage_profile_id(db_session)
+    intent = UploadCleanupIntent(
+        id=str(uuid4()),
+        idempotency_key=uuid4().hex,
+        lease_id=None,
+        generation=None,
+        object_key="users/43/pending-compensation.bin",
+        storage_profile_id=profile_id,
+        status="pending",
+    )
+    db_session.add(intent)
+    db_session.commit()
+    monkeypatch.setattr(tasks, "SessionLocal", _worker_session_factory(db_session))
+    monkeypatch.setattr(
+        file_read_leases, "has_active_user_read_leases", lambda _user_id: False
+    )
+    monkeypatch.setattr(
+        storage_profiles,
+        "capture_active_storage_binding",
+        lambda: (profile_id, {"root_path": str(tmp_path)}),
+    )
+    storage_calls = []
+    monkeypatch.setattr(
+        storage, "delete_user_objects",
+        lambda user_id, **_kwargs: storage_calls.append(user_id),
+    )
+
+    with pytest.raises(RuntimeError, match="admitted upload or compensation"):
+        tasks._perform_storage_cleanup("delete_user_prefix", 43, None, None, profile_id)
+
+    assert storage_calls == []
