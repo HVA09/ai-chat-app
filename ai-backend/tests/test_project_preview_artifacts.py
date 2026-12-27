@@ -48,8 +48,8 @@ def test_publish_preview_rejects_zip_path_traversal(monkeypatch):
 def test_publish_preview_stores_only_regular_files(monkeypatch):
     stored = {}
 
-    def fake_put(content, key, content_type):
-        stored[key] = (content, content_type)
+    def fake_put(content, key, content_type, *, binding=None):
+        stored[key] = (content, content_type, binding)
 
     monkeypatch.setattr(artifacts, "put_bytes", fake_put)
     monkeypatch.setattr(artifacts.settings, "JWT_SECRET_KEY", "test-secret")
@@ -213,3 +213,59 @@ def test_read_preview_fails_closed_when_recorded_binding_is_not_active(monkeypat
         )
 
     assert reads == []
+
+
+def test_publish_preview_reuses_one_captured_storage_binding(monkeypatch):
+    captured = {"provider": "s3", "bucket": "bucket-a", "endpoint_url": "https://s3-a.example"}
+    calls = []
+
+    monkeypatch.setattr(
+        "app.services.storage_profiles.capture_active_storage_binding",
+        lambda: ("profile-a", captured),
+    )
+    monkeypatch.setattr(
+        artifacts,
+        "put_bytes",
+        lambda content, key, content_type, *, binding=None: calls.append(binding),
+    )
+    monkeypatch.setattr(artifacts.settings, "JWT_SECRET_KEY", "test-secret")
+
+    published = artifacts.publish_preview_artifact(
+        1,
+        _build_response({
+            "dist/index.html": b"<html></html>",
+            "dist/assets/app.js": b"console.log('ok')",
+        }),
+        storage_profile_id="profile-a",
+    )
+
+    assert published.storage_profile_id == "profile-a"
+    assert len(calls) == 2
+    assert all(binding is captured for binding in calls)
+
+
+def test_read_preview_passes_captured_storage_binding_to_storage(monkeypatch):
+    captured = {"provider": "s3", "bucket": "bucket-a", "endpoint_url": "https://s3-a.example"}
+    calls = []
+
+    monkeypatch.setattr(
+        "app.services.storage_profiles.capture_active_storage_binding",
+        lambda: ("profile-a", captured),
+    )
+    monkeypatch.setattr(
+        artifacts,
+        "get_bytes",
+        lambda key, max_bytes=None, *, binding=None: calls.append((key, binding)) or b"content",
+    )
+
+    content, content_type = artifacts.read_preview_file(
+        1,
+        "artifact",
+        "dist/index.html",
+        storage_profile_id="profile-a",
+    )
+
+    assert content == b"content"
+    assert content_type == "text/html"
+    assert len(calls) == 1
+    assert calls[0][1] is captured
