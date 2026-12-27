@@ -16,7 +16,7 @@ class StorageCleanupOutbox(Base):
             name="ck_storage_cleanup_outbox_operation",
         ),
         CheckConstraint(
-            "status IN ('pending', 'running', 'completed', 'failed')",
+            "status IN ('pending', 'running', 'completed', 'failed', 'unresolved')",
             name="ck_storage_cleanup_outbox_status",
         ),
         CheckConstraint(
@@ -42,7 +42,10 @@ class StorageCleanupOutbox(Base):
     operation: Mapped[str] = mapped_column(String(32), nullable=False)
     object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     fallback_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", server_default="pending")
+    # unresolved rows are quarantined and never claimed by the cleanup worker.
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", server_default="pending"
+    )
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     available_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
