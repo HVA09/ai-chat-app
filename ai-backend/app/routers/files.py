@@ -34,10 +34,10 @@ from app.schemas.file import FileOut
 from app.services.embeddings import EmbeddingServiceError
 from app.services.file_text_extractor import FileTextExtractionError, extract_text
 from app.services.rag import (
-    index_file_chunks,
     persist_file_index,
     prepare_file_index,
 )
+from app.models.file_attachment import extracted_text_fingerprint
 from app.services.image_rag import index_image_file
 from app.services.storage import StorageError, delete_file as delete_stored_file, open_file, put_file
 from app.services.storage_cleanup_outbox import (
@@ -644,7 +644,9 @@ async def upload_file(
             raise
         attachment_committed = True
         try:
-            indexed_chunks = index_file_chunks(db, attachment)
+            # Embeddings are provider I/O: prepare them without a DB checkout,
+            # then serialize the final authorization check with ACL mutations.
+            prepared = prepare_file_index(extracted_text)
             if not lock_user_for_update(db, upload_user_id):
                 db.rollback()
                 cleanup_unfinalized_upload()
@@ -652,6 +654,69 @@ async def upload_file(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="الحساب غير موجود",
                 )
+
+            # Match the global lifecycle order: User -> Workspace -> FileAttachment.
+            # Never retain the pre-provider ORM snapshot across this boundary.
+            expected_scope = (workspace_id, project_id, upload_user_id)
+            if workspace_id is not None:
+                lock_workspaces_for_update(db, [workspace_id])
+            db.expire_all()
+            latest_attachment = (
+                db.query(FileAttachment)
+                .populate_existing()
+                .with_for_update()
+                .filter(FileAttachment.id == attachment.id)
+                .first()
+            )
+            if (
+                latest_attachment is None
+                or (
+                    latest_attachment.workspace_id,
+                    latest_attachment.project_id,
+                    latest_attachment.user_id,
+                ) != expected_scope
+                or latest_attachment.deletion_status != "available"
+            ):
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="تغير نطاق الملف أو لم يعد متاحًا أثناء الفهرسة",
+                )
+
+            # Project ACL is checked again after provider I/O and while the
+            # workspace lock is held, so role downgrade/removal cannot race
+            # with chunk persistence.
+            if project_id is not None:
+                project_now = (
+                    db.query(WorkspaceProject)
+                    .populate_existing()
+                    .filter(
+                        WorkspaceProject.id == project_id,
+                        WorkspaceProject.workspace_id == workspace_id,
+                    )
+                    .first()
+                )
+                user_now = db.get(User, upload_user_id)
+                if (
+                    project_now is None
+                    or user_now is None
+                    or not can_edit_project(project_now, user_now, db)
+                ):
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="تم سحب صلاحية تعديل المشروع أثناء فهرسة الملف",
+                    )
+
+            if extracted_text_fingerprint(latest_attachment.extracted_text) != prepared.text_fingerprint:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="تغير نص الملف أثناء تجهيز الفهرس؛ أعد المحاولة",
+                )
+
+            indexed_chunks = persist_file_index(db, latest_attachment, prepared)
+            attachment = latest_attachment
             if indexed_chunks:
                 log_event(
                     db,
