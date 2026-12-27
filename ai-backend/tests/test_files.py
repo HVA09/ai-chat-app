@@ -1069,6 +1069,11 @@ def test_personal_upload_cannot_orphan_object_during_account_deletion(
         "dispatch_storage_cleanup",
         lambda: tasks._run_storage_cleanup_outbox_batch(),
     )
+    monkeypatch.setattr(
+        files_router,
+        "dispatch_storage_cleanup",
+        lambda: tasks._run_storage_cleanup_outbox_batch(),
+    )
 
     def run_upload():
         try:
