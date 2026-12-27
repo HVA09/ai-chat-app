@@ -1138,14 +1138,14 @@ def test_storage_cleanup_cannot_race_a_new_project_reader_lease(
         setup_db.commit()
         owner_id, workspace_id, file_id = owner.id, workspace.id, attachment.id
 
-    def pause_physical_delete(_object_key, _fallback_path):
+    def pause_physical_delete(_object_key, _fallback_path, *, binding=None):
         cleanup_entered.set()
         if not allow_cleanup.wait(10):
             raise TimeoutError("test did not resume physical cleanup")
 
     monkeypatch.setattr("app.services.storage.delete_file", pause_physical_delete)
     monkeypatch.setattr(
-        tasks, "_storage_cleanup_fallback_path", lambda path: Path(path)
+        tasks, "_storage_cleanup_fallback_path", lambda path, *, binding=None: Path(path)
     )
 
     def run_cleanup():
@@ -1279,14 +1279,14 @@ def test_storage_cleanup_defers_until_active_reader_lease_is_released(
         owner_id, workspace_id = owner.id, workspace.id
         project_id, file_id = project.id, attachment.id
 
-    def record_physical_delete(key, path):
+    def record_physical_delete(key, path, *, binding=None):
         delete_calls.append((key, path))
 
     monkeypatch.setattr(
         "app.services.storage.delete_file", record_physical_delete
     )
     monkeypatch.setattr(
-        tasks, "_storage_cleanup_fallback_path", lambda path: Path(path)
+        tasks, "_storage_cleanup_fallback_path", lambda path, *, binding=None: Path(path)
     )
 
     try:
