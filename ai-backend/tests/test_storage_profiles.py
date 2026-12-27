@@ -56,6 +56,7 @@ def test_get_or_create_active_profile_uses_s3_identity_without_secret_values(mon
     monkeypatch.setattr(settings, "S3_REGION", "us-east-1")
     monkeypatch.setattr(settings, "S3_ACCESS_KEY_ID", "do-not-persist-access")
     monkeypatch.setattr(settings, "S3_SECRET_ACCESS_KEY", "do-not-persist-secret")
+    monkeypatch.setenv("S3_CREDENTIAL_VERSION_REF", "credential-version-2026-12")
     monkeypatch.setattr(storage_profiles, "_s3_enabled", lambda: True)
     db = MagicMock()
     profile = MagicMock()
@@ -64,6 +65,7 @@ def test_get_or_create_active_profile_uses_s3_identity_without_secret_values(mon
     assert storage_profiles.get_or_create_active_storage_profile(db) is profile
     params = db.execute.call_args.args[0].compile().params
     assert params["provider"] == "s3"
+    assert params["credential_version_ref"] == "credential-version-2026-12"
     assert params["bucket"] == "private-bucket"
     assert params["endpoint_url"] == "https://objects.example.test/s3"
     assert "do-not-persist-access" not in repr(params)
