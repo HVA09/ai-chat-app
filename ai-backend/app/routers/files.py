@@ -81,6 +81,11 @@ router = APIRouter(prefix="/files", tags=["Files"])
 
 logger = logging.getLogger(__name__)
 
+
+def _prepare_upload_index(file: FileAttachment):
+    """Prepare provider embeddings for an already committed upload without persisting."""
+    return prepare_file_index(file.extracted_text)
+
 ALLOWED_CONTENT_TYPES = {
     "image/jpeg",
     "image/png",
@@ -646,7 +651,7 @@ async def upload_file(
         try:
             # Embeddings are provider I/O: prepare them without a DB checkout,
             # then serialize the final authorization check with ACL mutations.
-            prepared = prepare_file_index(extracted_text)
+            prepared = _prepare_upload_index(attachment)
             if not lock_user_for_update(db, upload_user_id):
                 db.rollback()
                 cleanup_unfinalized_upload()
