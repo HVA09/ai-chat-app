@@ -1216,6 +1216,26 @@ def _perform_storage_cleanup(
             raise ActiveFileReadLeaseError(
                 "User-prefix cleanup deferred while an active reader lease exists"
             )
+        from app.models.upload_lease import UploadLease
+
+        barrier_db = SessionLocal()
+        try:
+            admitted_upload = (
+                barrier_db.query(UploadLease.id)
+                .filter(
+                    UploadLease.account_user_id == int(user_id),
+                    UploadLease.status.in_(
+                        ("receiving", "queued", "processing", "cleanup_pending")
+                    ),
+                )
+                .first()
+            )
+        finally:
+            barrier_db.close()
+        if admitted_upload is not None:
+            raise ActiveFileReadLeaseError(
+                "User-prefix cleanup deferred while an admitted upload or compensation remains unresolved"
+            )
         delete_user_objects(int(user_id), binding=binding)
         root = Path(binding.get("root_path") or settings.UPLOAD_DIR).resolve()
         user_dir = (root / str(int(user_id))).resolve()
@@ -1377,6 +1397,39 @@ def _run_storage_cleanup_outbox_batch(batch_size: int = 50) -> int:
                         )
                         if attachment is not None:
                             complete_db.delete(attachment)
+                    if owned_row.operation == "delete_file" and owned_row.object_key:
+                        from app.models.upload_cleanup_intent import UploadCleanupIntent
+                        from app.models.upload_lease import UploadLease
+
+                        completed_at = datetime.now(timezone.utc)
+                        intents = (
+                            complete_db.query(UploadCleanupIntent)
+                            .filter(
+                                UploadCleanupIntent.object_key == owned_row.object_key,
+                                UploadCleanupIntent.status == "pending",
+                                UploadCleanupIntent.storage_profile_id
+                                == owned_row.storage_profile_id,
+                            )
+                            .all()
+                        )
+                        for intent in intents:
+                            if intent.lease_id and intent.generation is not None:
+                                complete_db.query(UploadLease).filter(
+                                    UploadLease.id == intent.lease_id,
+                                    UploadLease.generation == intent.generation,
+                                    UploadLease.status == "cleanup_pending",
+                                ).update(
+                                    {
+                                        UploadLease.status: "cleaned",
+                                        UploadLease.updated_at: completed_at,
+                                    },
+                                    synchronize_session=False,
+                                )
+                            intent.status = "completed"
+                            intent.attempt_count += 1
+                            intent.last_error_code = None
+                            intent.completed_at = completed_at
+                            intent.updated_at = completed_at
                     owned_row.status = "completed"
                     owned_row.locked_at = None
                     owned_row.lease_token = None
