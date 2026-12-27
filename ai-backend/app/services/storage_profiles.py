@@ -14,6 +14,10 @@ from app.models.storage_profile import StorageProfile
 from app.services.storage import _s3_enabled
 
 
+class StorageBindingUnavailableError(RuntimeError):
+    """Raised when an operation cannot safely address its recorded backend."""
+
+
 def _safe_endpoint(value: str) -> str:
     """Preserve endpoint base paths without persisting URL credentials."""
     parsed = urlsplit(value)
