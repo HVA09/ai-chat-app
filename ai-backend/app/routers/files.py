@@ -37,7 +37,6 @@ from app.services.rag import (
     persist_file_index,
     prepare_file_index,
 )
-from app.models.file_attachment import extracted_text_fingerprint
 from app.services.image_rag import index_image_file
 from app.services.storage import StorageError, delete_file as delete_stored_file, open_file, put_file
 from app.services.storage_cleanup_outbox import (
