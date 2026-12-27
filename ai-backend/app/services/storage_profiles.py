@@ -70,7 +70,6 @@ def active_storage_profile_identity() -> tuple[str, dict]:
             "region": None,
             "root_path": str(settings.UPLOAD_DIR),
             "credential_ref": None,
-            "credential_version_ref": None,
         }
     profile_id = hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
