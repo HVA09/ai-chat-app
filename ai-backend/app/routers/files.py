@@ -472,6 +472,8 @@ async def upload_file(
             db,
             user_id=upload_user_id,
             object_key=object_key,
+            lease_id=upload_lease_id,
+            generation=upload_lease_generation,
             storage_profile_id=storage_profile.id,
         )
         upload_lease_id = upload_lease.id
@@ -491,6 +493,8 @@ async def upload_file(
                     db,
                     user_id=upload_user_id,
                     object_key=object_key,
+                    lease_id=upload_lease_id,
+                    generation=upload_lease_generation,
                     storage_profile_id=storage_profile.id,
                 )
                 if intent is not None and intent.status == "pending":

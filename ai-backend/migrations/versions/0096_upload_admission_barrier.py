@@ -47,6 +47,14 @@ def upgrade() -> None:
             "WHERE account_user_id IS NULL AND user_id IS NOT NULL"
         )
     )
+    # Recover owner identity for legacy leases whose user FK was already nulled.
+    op.execute(
+        sa.text(
+            "UPDATE upload_leases SET account_user_id = "
+            "substring(object_key from '^users/([0-9]+)/')::integer "
+            "WHERE account_user_id IS NULL AND object_key ~ '^users/[0-9]+/'"
+        )
+    )
     # Historical leases without a known profile remain provenance-unknown.
     # They must not be used to authorize destructive cleanup.
 
