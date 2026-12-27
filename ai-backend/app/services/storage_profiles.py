@@ -93,7 +93,7 @@ def get_or_create_active_storage_profile(db: Session) -> StorageProfile:
     return profile
 
 
-def require_active_storage_profile(storage_profile_id: str | None) -> StorageProfile | None:
+def require_active_storage_profile(storage_profile_id: str | None) -> None:
     """Fail closed unless the exact recorded backend is active on this worker."""
     if not storage_profile_id:
         raise StorageBindingUnavailableError(
@@ -109,4 +109,3 @@ def require_active_storage_profile(storage_profile_id: str | None) -> StoragePro
         raise StorageBindingUnavailableError(
             "The recorded storage backend is not active on this worker"
         )
-    return None
