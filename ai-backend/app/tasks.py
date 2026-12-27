@@ -1184,6 +1184,19 @@ def _perform_storage_cleanup(
 ) -> None:
     from app.services.storage import delete_file, delete_user_objects
 
+    if not storage_profile_id:
+        raise RuntimeError(
+            "Refusing storage cleanup without verified storage-profile provenance"
+        )
+    from app.services.storage_profiles import active_storage_profile_identity
+
+    active_profile_id, _identity = active_storage_profile_identity()
+    if active_profile_id != storage_profile_id:
+        raise RuntimeError(
+            "Refusing cleanup because the active storage configuration "
+            "does not match the queued storage profile"
+        )
+
     if operation == "delete_user_prefix":
         if user_id is None or int(user_id) < 1:
             raise RuntimeError("Invalid user id in storage cleanup outbox")
@@ -1211,15 +1224,6 @@ def _perform_storage_cleanup(
                 raise ActiveFileReadLeaseError("File cleanup deferred while an active reader lease exists")
         if not object_key or not fallback_path:
             raise RuntimeError("Incomplete file cleanup outbox payload")
-        if storage_profile_id is not None:
-            from app.services.storage_profiles import active_storage_profile_identity
-
-            active_profile_id, _identity = active_storage_profile_identity()
-            if active_profile_id != storage_profile_id:
-                raise RuntimeError(
-                    "Refusing cleanup because the active storage configuration "
-                    "does not match the attachment's persisted storage profile"
-                )
         delete_file(object_key, _storage_cleanup_fallback_path(fallback_path))
         return
 
