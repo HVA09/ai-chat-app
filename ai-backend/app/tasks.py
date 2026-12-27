@@ -1216,6 +1216,7 @@ def _perform_storage_cleanup(
             raise ActiveFileReadLeaseError(
                 "User-prefix cleanup deferred while an active reader lease exists"
             )
+        from app.models.upload_cleanup_intent import UploadCleanupIntent
         from app.models.upload_lease import UploadLease
 
         barrier_db = SessionLocal()
@@ -1223,16 +1224,27 @@ def _perform_storage_cleanup(
             admitted_upload = (
                 barrier_db.query(UploadLease.id)
                 .filter(
-                    UploadLease.account_user_id == int(user_id),
+                    or_(
+                        UploadLease.account_user_id == int(user_id),
+                        UploadLease.user_id == int(user_id),
+                    ),
                     UploadLease.status.in_(
                         ("receiving", "queued", "processing", "cleanup_pending")
                     ),
                 )
                 .first()
             )
+            pending_compensation = (
+                barrier_db.query(UploadCleanupIntent.id)
+                .filter(
+                    UploadCleanupIntent.object_key.like(f"users/{int(user_id)}/%"),
+                    UploadCleanupIntent.status == "pending",
+                )
+                .first()
+            )
         finally:
             barrier_db.close()
-        if admitted_upload is not None:
+        if admitted_upload is not None or pending_compensation is not None:
             raise ActiveFileReadLeaseError(
                 "User-prefix cleanup deferred while an admitted upload or compensation remains unresolved"
             )

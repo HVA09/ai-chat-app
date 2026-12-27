@@ -57,6 +57,18 @@ def upgrade() -> None:
         )
     )
 
+    # Link legacy intents to their matching lease by immutable object key
+    # when the old request did not persist an explicit lease foreign key.
+    op.execute(
+        sa.text(
+            "UPDATE upload_cleanup_intents AS intent "
+            "SET lease_id = lease.id, generation = lease.generation "
+            "FROM upload_leases AS lease "
+            "WHERE intent.lease_id IS NULL "
+            "AND intent.object_key = lease.object_key"
+        )
+    )
+
     # Recover provenance only from an intent that explicitly recorded it.
     op.execute(
         sa.text(
@@ -67,18 +79,6 @@ def upgrade() -> None:
             "AND intent.generation = lease.generation "
             "AND intent.storage_profile_id IS NOT NULL "
             "AND lease.storage_profile_id IS NULL"
-        )
-    )
-
-    # Link legacy intents to their matching lease by immutable object key
-    # when the old request did not persist an explicit lease foreign key.
-    op.execute(
-        sa.text(
-            "UPDATE upload_cleanup_intents AS intent "
-            "SET lease_id = lease.id, generation = lease.generation "
-            "FROM upload_leases AS lease "
-            "WHERE intent.lease_id IS NULL "
-            "AND intent.object_key = lease.object_key"
         )
     )
 

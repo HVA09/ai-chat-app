@@ -39,6 +39,7 @@ def enqueue_account_storage_cleanup(
 ) -> list[StorageCleanupOutbox]:
     """Enqueue per-profile account cleanup, including admitted upload provenance."""
     from app.models.file_attachment import FileAttachment
+    from app.models.upload_cleanup_intent import UploadCleanupIntent
     from app.models.upload_lease import UploadLease
 
     profile_ids = {
@@ -64,6 +65,16 @@ def enqueue_account_storage_cleanup(
     profile_ids.update(
         lease.storage_profile_id for lease in upload_leases if lease.storage_profile_id
     )
+    upload_intents = (
+        db.query(UploadCleanupIntent)
+        .filter(UploadCleanupIntent.object_key.like(f"users/{user_id}/%"))
+        .all()
+    )
+    profile_ids.update(
+        intent.storage_profile_id
+        for intent in upload_intents
+        if intent.storage_profile_id
+    )
     has_unresolved_files = (
         db.query(FileAttachment.id)
         .filter(
@@ -77,6 +88,9 @@ def enqueue_account_storage_cleanup(
         lease.storage_profile_id is None
         and lease.status in {"receiving", "queued", "processing", "cleanup_pending"}
         for lease in upload_leases
+    ) or any(
+        intent.storage_profile_id is None and intent.status == "pending"
+        for intent in upload_intents
     )
     rows = [
         enqueue_user_storage_cleanup(db, user_id, storage_profile_id=profile_id)
