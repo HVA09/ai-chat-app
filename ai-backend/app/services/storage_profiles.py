@@ -91,3 +91,22 @@ def get_or_create_active_storage_profile(db: Session) -> StorageProfile:
     if profile is None:
         raise RuntimeError("Storage profile insert did not produce a readable row")
     return profile
+
+
+def require_active_storage_profile(storage_profile_id: str | None) -> StorageProfile | None:
+    """Fail closed unless the exact recorded backend is active on this worker."""
+    if not storage_profile_id:
+        raise StorageBindingUnavailableError(
+            "Storage resource has no verified backend provenance"
+        )
+    try:
+        active_id, _identity = active_storage_profile_identity()
+    except Exception as exc:
+        raise StorageBindingUnavailableError(
+            "The recorded storage backend cannot be resolved on this worker"
+        ) from exc
+    if active_id != storage_profile_id:
+        raise StorageBindingUnavailableError(
+            "The recorded storage backend is not active on this worker"
+        )
+    return None
