@@ -3,8 +3,23 @@
 """
 
 import pytest
+from types import SimpleNamespace
 from app.config import settings as app_settings
+from app.models.file_attachment import extracted_text_fingerprint
 from app.routers import files as files_router
+
+
+def _prepared_index(text):
+    return SimpleNamespace(text_fingerprint=extracted_text_fingerprint(text))
+
+
+def _patch_noop_upload_index(monkeypatch):
+    monkeypatch.setattr(
+        files_router,
+        "_prepare_upload_index",
+        lambda attachment: _prepared_index(attachment.extracted_text),
+    )
+    monkeypatch.setattr(files_router, "persist_file_index", lambda *_args: 0)
 
 
 def _register_and_login(client, email="files@example.com", password="StrongPass123"):
@@ -100,8 +115,8 @@ def test_upload_releases_db_before_storage_and_embedding_io(client, tmp_path, mo
     )
     monkeypatch.setattr(
         files_router,
-        "index_file_chunks",
-        lambda _db, _file: (events.append("embedding") or 1),
+        "_prepare_upload_index",
+        lambda attachment: (events.append("embedding") or _prepared_index(attachment.extracted_text)),
     )
 
     token = _register_and_login(client, "upload-release@example.com")
@@ -702,7 +717,7 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
     monkeypatch.setattr(files_router, "open_file", fake_open_file)
     monkeypatch.setattr(files_router, "delete_stored_file", fake_delete_file)
     monkeypatch.setattr(files_router, "dispatch_storage_cleanup", lambda: None)
-    monkeypatch.setattr(files_router, "index_file_chunks", lambda db, file: 0)
+    _patch_noop_upload_index(monkeypatch)
 
     token = _register_and_login(client, "remote-storage-roundtrip@example.com")
     headers = {"Authorization": f"Bearer {token}"}
@@ -1231,7 +1246,7 @@ def test_personal_upload_indexing_cannot_outlive_account_deletion(
     upload_errors = []
     deletion_errors = []
     indexed_file_ids = []
-    original_index = files_router.index_file_chunks
+    original_prepare = files_router._prepare_upload_index
 
     def fake_put_file(path, object_key, _content_type):
         objects[object_key] = path.read_bytes()
@@ -1239,12 +1254,12 @@ def test_personal_upload_indexing_cannot_outlive_account_deletion(
     def fake_delete_user_objects(_user_id):
         objects.clear()
 
-    def delayed_index(db, attachment):
+    def delayed_prepare(attachment):
         indexed_file_ids.append(attachment.id)
         indexing_started.set()
         if not allow_indexing.wait(10):
             raise AssertionError("test did not release the embedding/indexing phase")
-        return original_index(db, attachment)
+        return original_prepare(attachment)
 
     from app import tasks
     from app.services import storage as storage_service
@@ -1256,7 +1271,7 @@ def test_personal_upload_indexing_cannot_outlive_account_deletion(
         "dispatch_storage_cleanup",
         lambda: tasks._run_storage_cleanup_outbox_batch(),
     )
-    monkeypatch.setattr(files_router, "index_file_chunks", delayed_index)
+    monkeypatch.setattr(files_router, "_prepare_upload_index", delayed_prepare)
     monkeypatch.setattr(
         rag_service,
         "embed_documents_sync",
@@ -1404,7 +1419,7 @@ def test_personal_upload_embedding_failure_after_account_deletion_is_clean_404(
     def fake_delete_user_objects(_user_id):
         objects.clear()
 
-    def fail_index_after_delete(_db, attachment):
+    def fail_prepare_after_delete(attachment):
         indexed_file_ids.append(attachment.id)
         indexing_started.set()
         if not allow_indexing_failure.wait(10):
@@ -1422,7 +1437,7 @@ def test_personal_upload_embedding_failure_after_account_deletion_is_clean_404(
         "dispatch_storage_cleanup",
         lambda: tasks._run_storage_cleanup_outbox_batch(),
     )
-    monkeypatch.setattr(files_router, "index_file_chunks", fail_index_after_delete)
+    monkeypatch.setattr(files_router, "_prepare_upload_index", fail_prepare_after_delete)
     monkeypatch.setattr(
         files_router,
         "log_event",
