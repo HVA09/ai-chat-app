@@ -43,6 +43,7 @@ class PublishedPreview:
     entrypoint: str
     file_paths: tuple[str, ...]
     size_bytes: int
+    storage_profile_id: str
 
 
 def _safe_zip_path(name: str) -> str:
@@ -108,7 +109,19 @@ def _object_key(project_id: int, artifact_id: str, path: str) -> str:
 def publish_preview_artifact(
     project_id: int,
     build: PreviewBuildResponse,
+    *,
+    storage_profile_id: str,
 ) -> PublishedPreview:
+    if not storage_profile_id:
+        raise PreviewArtifactError("هوية التخزين غير محددة قبل النشر.")
+    from app.services.storage_profiles import active_storage_profile_identity
+
+    def assert_captured_binding() -> None:
+        active_id, _identity = active_storage_profile_identity()
+        if active_id != storage_profile_id:
+            raise PreviewArtifactError(
+                "تغير إعداد التخزين بعد التقاط الهوية؛ أوقفنا النشر لمنع خلط الملفات."
+            )
     try:
         artifact = base64.b64decode(build.artifact_base64, validate=True)
     except Exception as exc:
@@ -158,6 +171,8 @@ def publish_preview_artifact(
 
     try:
         for path, (content, content_type) in files.items():
+            # Re-check the captured binding immediately before each external write.
+            assert_captured_binding()
             put_bytes(
                 content,
                 _object_key(project_id, artifact_id, path),
@@ -175,6 +190,7 @@ def publish_preview_artifact(
         entrypoint=entrypoint,
         file_paths=tuple(sorted(files)),
         size_bytes=len(artifact),
+        storage_profile_id=storage_profile_id,
     )
 
 
