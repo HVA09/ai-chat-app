@@ -1186,7 +1186,7 @@ def _perform_storage_cleanup(
 
     from app.services.storage_profiles import (
         StorageBindingUnavailableError,
-        active_storage_profile_identity,
+        capture_active_storage_binding,
     )
 
     if not storage_profile_id:
@@ -1194,7 +1194,7 @@ def _perform_storage_cleanup(
             "Refusing storage cleanup without verified storage-profile provenance"
         )
     try:
-        active_profile_id, _identity = active_storage_profile_identity()
+        active_profile_id, binding = capture_active_storage_binding()
     except Exception as exc:
         raise StorageBindingUnavailableError(
             "The recorded storage profile cannot be resolved by this worker"
@@ -1216,9 +1216,9 @@ def _perform_storage_cleanup(
             raise ActiveFileReadLeaseError(
                 "User-prefix cleanup deferred while an active reader lease exists"
             )
-        delete_user_objects(int(user_id))
-        user_dir = (Path(settings.UPLOAD_DIR).resolve() / str(int(user_id))).resolve()
-        root = Path(settings.UPLOAD_DIR).resolve()
+        delete_user_objects(int(user_id), binding=binding)
+        root = Path(binding.get("root_path") or settings.UPLOAD_DIR).resolve()
+        user_dir = (root / str(int(user_id))).resolve()
         if not user_dir.is_relative_to(root):
             raise RuntimeError("User cleanup path escaped UPLOAD_DIR")
         if user_dir.exists():
@@ -1232,7 +1232,7 @@ def _perform_storage_cleanup(
                 raise ActiveFileReadLeaseError("File cleanup deferred while an active reader lease exists")
         if not object_key or not fallback_path:
             raise RuntimeError("Incomplete file cleanup outbox payload")
-        delete_file(object_key, _storage_cleanup_fallback_path(fallback_path))
+        delete_file(object_key, _storage_cleanup_fallback_path(fallback_path), binding=binding)
         return
 
     raise RuntimeError(f"Unsupported storage cleanup operation: {operation}")

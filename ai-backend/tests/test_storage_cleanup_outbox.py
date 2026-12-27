@@ -142,7 +142,7 @@ def test_user_prefix_cleanup_defers_when_reader_lease_is_active(tmp_path, monkey
     (user_dir / "active.bin").write_bytes(b"keep while reading")
     monkeypatch.setattr(file_read_leases, "has_active_user_read_leases", lambda _user_id: True)
     storage_calls = []
-    monkeypatch.setattr(storage, "delete_user_objects", lambda user_id: storage_calls.append(user_id))
+    monkeypatch.setattr(storage, "delete_user_objects", lambda user_id, **_kwargs: storage_calls.append(user_id))
     from app.services.storage_profiles import active_storage_profile_identity
     profile_id, _identity = active_storage_profile_identity()
 
@@ -587,7 +587,7 @@ def test_file_cleanup_fails_closed_when_active_profile_changed(
     monkeypatch.setattr(
         storage_service,
         "delete_file",
-        lambda *args: calls.append(args),
+        lambda *args, **_kwargs: calls.append(args),
     )
     try:
         tasks._perform_storage_cleanup(
@@ -766,7 +766,7 @@ def test_cleanup_worker_quarantines_pending_row_without_profile_before_storage_i
     storage_calls = []
     monkeypatch.setattr(
         storage_service, "delete_user_objects",
-        lambda user_id: storage_calls.append(user_id),
+        lambda user_id, **_kwargs: storage_calls.append(user_id),
     )
     monkeypatch.setattr(tasks, "SessionLocal", _worker_session_factory(db_session))
 
@@ -820,7 +820,7 @@ def test_user_prefix_cleanup_refuses_missing_or_mismatched_profile(tmp_path, mon
     monkeypatch.setattr(
         storage_service,
         "delete_user_objects",
-        lambda user_id: calls.append(user_id),
+        lambda user_id, **_kwargs: calls.append(user_id),
     )
 
     with pytest.raises(RuntimeError, match="without verified storage-profile"):

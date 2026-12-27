@@ -77,6 +77,26 @@ def active_storage_profile_identity() -> tuple[str, dict]:
     return profile_id, identity
 
 
+def capture_active_storage_binding() -> tuple[str, dict]:
+    """Capture the exact backend target for one I/O operation.
+
+    Secret credentials stay in this process-local mapping and are never stored.
+    """
+    profile_id, identity = active_storage_profile_identity()
+    binding = {
+        **identity,
+        "access_key_id": settings.S3_ACCESS_KEY_ID,
+        "secret_access_key": settings.S3_SECRET_ACCESS_KEY,
+        "root_path": str(settings.UPLOAD_DIR) if identity["provider"] == "local" else None,
+    }
+    confirmed_id, _confirmed_identity = active_storage_profile_identity()
+    if confirmed_id != profile_id:
+        raise StorageBindingUnavailableError(
+            "Storage configuration changed while capturing its binding"
+        )
+    return profile_id, binding
+
+
 def get_or_create_active_storage_profile(db: Session) -> StorageProfile:
     """Capture the active backend identity; legacy rows remain unclassified."""
     profile_id, identity = active_storage_profile_identity()

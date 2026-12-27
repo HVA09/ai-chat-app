@@ -39,29 +39,28 @@ def _local_bytes_path(object_key: str) -> Path:
         raise StorageError("تعذر تجهيز مسار التخزين المحلي") from exc
 
 
-def _s3_enabled() -> bool:
-    """Enable remote storage only when all required connection settings exist."""
-    return all(
-        (
-            settings.S3_BUCKET,
-            settings.S3_ENDPOINT_URL,
-            settings.S3_REGION,
-            settings.S3_ACCESS_KEY_ID,
-            settings.S3_SECRET_ACCESS_KEY,
-        )
-    )
+def _s3_enabled(binding: dict | None = None) -> bool:
+    """Enable remote storage only when the captured or active config is complete."""
+    config = binding or {}
+    return all((
+        config.get("bucket", settings.S3_BUCKET),
+        config.get("endpoint_url", settings.S3_ENDPOINT_URL),
+        config.get("region", settings.S3_REGION),
+        config.get("access_key_id", settings.S3_ACCESS_KEY_ID),
+        config.get("secret_access_key", settings.S3_SECRET_ACCESS_KEY),
+    ))
 
 
-def _client():
+def _client(binding: dict | None = None):
+    config = binding or {}
     return boto3.client(
         "s3",
-        endpoint_url=settings.S3_ENDPOINT_URL,
-        region_name=settings.S3_REGION,
-        aws_access_key_id=settings.S3_ACCESS_KEY_ID,
-        aws_secret_access_key=settings.S3_SECRET_ACCESS_KEY,
+        endpoint_url=config.get("endpoint_url", settings.S3_ENDPOINT_URL),
+        region_name=config.get("region", settings.S3_REGION),
+        aws_access_key_id=config.get("access_key_id", settings.S3_ACCESS_KEY_ID),
+        aws_secret_access_key=config.get("secret_access_key", settings.S3_SECRET_ACCESS_KEY),
         config=Config(signature_version="s3v4"),
     )
-
 
 def check_connection() -> None:
     """Verify the configured remote bucket is reachable."""

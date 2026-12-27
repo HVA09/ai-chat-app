@@ -46,6 +46,7 @@ from app.services.storage_cleanup_outbox import (
 )
 from app.services.storage_profiles import (
     active_storage_profile_identity,
+    capture_active_storage_binding,
     get_or_create_active_storage_profile,
     require_active_storage_profile,
 )
@@ -434,7 +435,7 @@ async def upload_file(
         temp_path = None
         try:
             try:
-                active_profile_id, _identity = active_storage_profile_identity()
+                active_profile_id, binding = capture_active_storage_binding()
             except Exception as exc:
                 raise StorageError(
                     "تعذر التحقق من هوية التخزين قبل رفع الملف"
@@ -463,7 +464,7 @@ async def upload_file(
                         db.commit()
                     else:
                         try:
-                            active_profile_id, _identity = active_storage_profile_identity()
+                            active_profile_id, binding = capture_active_storage_binding()
                         except Exception:
                             active_profile_id = None
                         if active_profile_id != storage_profile.id:
@@ -473,7 +474,7 @@ async def upload_file(
                             db.commit()
                         else:
                             try:
-                                delete_stored_file(object_key, destination)
+                                delete_stored_file(object_key, destination, binding=binding)
                             except StorageError:
                                 record_upload_cleanup_attempt(
                                     db,
@@ -535,7 +536,7 @@ async def upload_file(
 
         try:
             try:
-                active_profile_id, _identity = active_storage_profile_identity()
+                active_profile_id, binding = capture_active_storage_binding()
             except Exception:
                 destination.unlink(missing_ok=True)
                 intent.status = "blocked"
@@ -548,7 +549,7 @@ async def upload_file(
                 intent.last_error_code = "storage_binding_mismatch"
                 db.commit()
                 return
-            delete_stored_file(object_key, destination)
+            delete_stored_file(object_key, destination, binding=binding)
         except StorageError as exc:
             record_upload_cleanup_attempt(
                 db,

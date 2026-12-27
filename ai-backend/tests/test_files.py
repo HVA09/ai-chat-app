@@ -574,7 +574,7 @@ def test_project_upload_revalidates_project_after_storage_io(
         ).delete(synchronize_session=False)
         db_session.commit()
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
@@ -715,7 +715,7 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
         except KeyError as exc:
             raise FileNotFoundError(object_key) from exc
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         operations.append(("delete", object_key))
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
@@ -834,7 +834,7 @@ def test_upload_failure_cleans_partial_file_and_allows_retry(
         except KeyError as exc:
             raise FileNotFoundError(object_key) from exc
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
@@ -984,7 +984,7 @@ def test_personal_upload_cannot_orphan_object_during_account_deletion(
             raise AssertionError("account deletion did not finish before object write")
         objects[object_key] = payload
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
@@ -1432,7 +1432,7 @@ def test_personal_upload_embedding_failure_after_account_deletion_is_clean_404(
     def fake_put_file(path, object_key, _content_type):
         objects[object_key] = path.read_bytes()
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
@@ -1624,7 +1624,7 @@ def test_project_upload_finalization_waits_for_project_deletion_on_postgres(
         if not delete_finished.wait(10):
             raise AssertionError("project deletion did not finish during storage I/O")
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
@@ -1696,7 +1696,7 @@ def test_upload_rechecks_file_count_quota_after_account_lock(
     def fake_put_file(path, object_key, _content_type):
         objects[object_key] = path.read_bytes()
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
@@ -1780,7 +1780,7 @@ def test_concurrent_uploads_cannot_exceed_account_quota_on_postgres(
         storage_barrier.wait(timeout=10)
         objects[object_key] = local_path.read_bytes()
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
