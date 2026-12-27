@@ -573,7 +573,7 @@ def test_file_cleanup_fails_closed_when_active_profile_changed(
             "0" * 64,
         )
     except RuntimeError as exc:
-        assert "does not match" in str(exc)
+        assert "not active on this worker" in str(exc)
     else:
         raise AssertionError("cleanup must fail closed for a mismatched profile")
     assert calls == []
@@ -760,7 +760,7 @@ def test_user_prefix_cleanup_refuses_missing_or_mismatched_profile(tmp_path, mon
 
     with pytest.raises(RuntimeError, match="without verified storage-profile"):
         tasks._perform_storage_cleanup("delete_user_prefix", 42, None, None)
-    with pytest.raises(RuntimeError, match="does not match"):
+    with pytest.raises(RuntimeError, match="not active on this worker"):
         tasks._perform_storage_cleanup(
             "delete_user_prefix", 42, None, None, "0" * 64
         )
