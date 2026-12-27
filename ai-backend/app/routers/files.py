@@ -588,12 +588,30 @@ async def upload_file(
         # fails, propagate it and leave the object untouched for diagnosis.
         db.rollback()
         if upload_lease_id and upload_lease_token:
-            mark_upload_lease_cleanup_pending(
+            transitioned = mark_upload_lease_cleanup_pending(
                 db,
                 lease_id=upload_lease_id,
                 generation=upload_lease_generation,
                 owner_token=upload_lease_token,
             )
+            if not transitioned:
+                from app.models.upload_lease import UploadLease
+
+                db.expire_all()
+                current_lease = (
+                    db.query(UploadLease)
+                    .populate_existing()
+                    .filter(UploadLease.id == upload_lease_id)
+                    .first()
+                )
+                if (
+                    current_lease is None
+                    or current_lease.generation != upload_lease_generation
+                    or current_lease.status != "cleanup_pending"
+                ):
+                    # A stale or already-finalized lease is not delete authority.
+                    db.rollback()
+                    return
         intent = enqueue_upload_cleanup_intent(
             db,
             user_id=upload_user_id,
