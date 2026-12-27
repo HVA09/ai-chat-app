@@ -162,5 +162,9 @@ def test_publish_preview_rejects_duplicate_normalized_paths(monkeypatch):
     )
     monkeypatch.setattr(artifacts, "put_bytes", lambda *args, **kwargs: None)
 
+    from app.services.storage_profiles import active_storage_profile_identity
+    profile_id, _identity = active_storage_profile_identity()
     with pytest.raises(artifacts.PreviewArtifactError):
-        artifacts.publish_preview_artifact(1, build)
+        artifacts.publish_preview_artifact(
+            1, build, storage_profile_id=profile_id
+        )
