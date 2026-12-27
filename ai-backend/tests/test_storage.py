@@ -319,3 +319,48 @@ def test_local_generated_object_paths_do_not_use_object_key_as_a_path(
 
     with pytest.raises(storage.StorageError):
         storage.get_bytes("../../outside.txt")
+
+
+
+def test_storage_deletes_use_captured_binding_after_global_rotation(monkeypatch, tmp_path):
+    _enable_s3(monkeypatch)
+    binding = {
+        "provider": "s3",
+        "bucket": "captured-bucket",
+        "endpoint_url": "https://captured.example.test",
+        "region": "us-west-004",
+        "access_key_id": "captured-key",
+        "secret_access_key": "captured-secret",
+    }
+    seen = []
+
+    class FakePaginator:
+        def paginate(self, **kwargs):
+            seen.append(("list", kwargs))
+            return [{"Contents": [{"Key": "users/7/old.txt"}]}]
+
+    class FakeClient:
+        def get_paginator(self, name):
+            assert name == "list_objects_v2"
+            return FakePaginator()
+
+        def delete_objects(self, **kwargs):
+            seen.append(("prefix-delete", kwargs))
+            return {"Errors": []}
+
+        def delete_object(self, **kwargs):
+            seen.append(("file-delete", kwargs))
+
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
+    monkeypatch.setattr(storage.settings, "S3_BUCKET", "rotated-bucket")
+    monkeypatch.setattr(storage.settings, "S3_ENDPOINT_URL", "https://rotated.example.test")
+
+    storage.delete_user_objects(7, binding=binding)
+    fallback = tmp_path / "old.txt"
+    fallback.write_text("old", encoding="utf-8")
+    storage.delete_file("users/7/old.txt", fallback, binding=binding)
+
+    assert seen[0] == ("list", {"Bucket": "captured-bucket", "Prefix": "users/7/"})
+    assert seen[1][1]["Bucket"] == "captured-bucket"
+    assert seen[2] == ("file-delete", {"Bucket": "captured-bucket", "Key": "users/7/old.txt"})
+    assert not fallback.exists()
