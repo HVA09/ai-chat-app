@@ -72,14 +72,15 @@ def check_connection() -> None:
         raise StorageError("تعذر الاتصال بـ Object Storage") from exc
 
 
-def put_file(path: Path, object_key: str, content_type: str) -> None:
-    if not _s3_enabled():
+def put_file(path: Path, object_key: str, content_type: str, *, binding: dict | None = None) -> None:
+    if not _s3_enabled(binding):
         return
     try:
         with path.open("rb") as source:
-            _client().upload_fileobj(
+            bucket = (binding or {}).get("bucket", settings.S3_BUCKET)
+            _client(binding).upload_fileobj(
                 source,
-                settings.S3_BUCKET,
+                bucket,
                 object_key,
                 ExtraArgs={"ContentType": content_type},
             )

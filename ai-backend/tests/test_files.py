@@ -64,7 +64,7 @@ def test_upload_lock_failure_attempts_cleanup_without_masking_original_error(
     def fail_user_lock(_db, _user_id):
         raise RuntimeError("user lock query failed")
 
-    def fake_put_file(_path, object_key, _content_type):
+    def fake_put_file(_path, object_key, _content_type, **_kwargs):
         events.append(("stored", object_key))
 
     from types import SimpleNamespace
@@ -511,7 +511,7 @@ def test_project_upload_rechecks_edit_permission_after_storage_io(
 
     events = []
 
-    def downgrade_during_storage(_path, _object_key, _content_type):
+    def downgrade_during_storage(_path, _object_key, _content_type, **_kwargs):
         # The route has released its DB connection before object storage I/O.
         # Simulate a committed ACL downgrade before finalization reacquires locks.
         db_session.query(ProjectMember).filter(
@@ -565,7 +565,7 @@ def test_project_upload_revalidates_project_after_storage_io(
 
     objects = {}
 
-    def fake_put_file(path, object_key, content_type):
+    def fake_put_file(path, object_key, content_type, **_kwargs):
         objects[object_key] = path.read_bytes()
         # Simulate the project disappearing while the upload is doing external
         # storage I/O, after its initial authorization check.
@@ -704,7 +704,7 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
     objects = {}
     operations = []
 
-    def fake_put_file(path, object_key, content_type):
+    def fake_put_file(path, object_key, content_type, **_kwargs):
         objects[object_key] = path.read_bytes()
         operations.append(("put", object_key, content_type))
 
@@ -815,7 +815,7 @@ def test_upload_failure_cleans_partial_file_and_allows_retry(
     objects = {}
     operations = []
 
-    def fake_put_file(path, object_key, content_type):
+    def fake_put_file(path, object_key, content_type, **_kwargs):
         nonlocal attempts
         attempts += 1
         assert path.read_bytes() == payload
@@ -977,7 +977,7 @@ def test_personal_upload_cannot_orphan_object_during_account_deletion(
     upload_errors = []
     delete_errors = []
 
-    def fake_put_file(path, object_key, _content_type):
+    def fake_put_file(path, object_key, _content_type, **_kwargs):
         payload = path.read_bytes()
         put_started.set()
         if delete_before_object_write and not allow_object_write.wait(10):
@@ -1268,7 +1268,7 @@ def test_personal_upload_indexing_cannot_outlive_account_deletion(
     indexed_file_ids = []
     original_prepare = files_router._prepare_upload_index
 
-    def fake_put_file(path, object_key, _content_type):
+    def fake_put_file(path, object_key, _content_type, **_kwargs):
         objects[object_key] = path.read_bytes()
 
     def fake_delete_user_objects(_user_id):
@@ -1429,7 +1429,7 @@ def test_personal_upload_embedding_failure_after_account_deletion_is_clean_404(
     indexed_file_ids = []
     upload_audit_attempts = []
 
-    def fake_put_file(path, object_key, _content_type):
+    def fake_put_file(path, object_key, _content_type, **_kwargs):
         objects[object_key] = path.read_bytes()
 
     def fake_delete_file(object_key, fallback_path, **_kwargs):
@@ -1616,7 +1616,7 @@ def test_project_upload_finalization_waits_for_project_deletion_on_postgres(
 
     deletion_thread = Thread(target=delete_project_during_upload, daemon=True)
 
-    def fake_put_file(path, object_key, content_type):
+    def fake_put_file(path, object_key, content_type, **_kwargs):
         objects[object_key] = path.read_bytes()
         # Start deletion only after upload has passed initial authorization and
         # reached external storage I/O, with its database connection released.
@@ -1693,7 +1693,7 @@ def test_upload_rechecks_file_count_quota_after_account_lock(
     monkeypatch.setattr(app_settings, "MAX_FILES_PER_USER", 1)
     objects = {}
 
-    def fake_put_file(path, object_key, _content_type):
+    def fake_put_file(path, object_key, _content_type, **_kwargs):
         objects[object_key] = path.read_bytes()
 
     def fake_delete_file(object_key, fallback_path, **_kwargs):
@@ -1776,7 +1776,7 @@ def test_concurrent_uploads_cannot_exceed_account_quota_on_postgres(
     upload_results = []
     upload_errors = []
 
-    def fake_put_file(local_path, object_key, _content_type):
+    def fake_put_file(local_path, object_key, _content_type, **_kwargs):
         storage_barrier.wait(timeout=10)
         objects[object_key] = local_path.read_bytes()
 

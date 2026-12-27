@@ -1169,8 +1169,8 @@ def _run_webhook_delivery_outbox_batch(batch_size: int = 50) -> int:
     return len(delivery_ids)
 
 
-def _storage_cleanup_fallback_path(relative_path: str) -> Path:
-    root = Path(settings.UPLOAD_DIR).resolve()
+def _storage_cleanup_fallback_path(relative_path: str, *, binding: dict | None = None) -> Path:
+    root = Path((binding or {}).get("root_path") or settings.UPLOAD_DIR).resolve()
     target = (root / relative_path).resolve()
     if not target.is_relative_to(root):
         raise RuntimeError("Storage cleanup fallback path escaped UPLOAD_DIR")
@@ -1232,7 +1232,7 @@ def _perform_storage_cleanup(
                 raise ActiveFileReadLeaseError("File cleanup deferred while an active reader lease exists")
         if not object_key or not fallback_path:
             raise RuntimeError("Incomplete file cleanup outbox payload")
-        delete_file(object_key, _storage_cleanup_fallback_path(fallback_path), binding=binding)
+        delete_file(object_key, _storage_cleanup_fallback_path(fallback_path, binding=binding), binding=binding)
         return
 
     raise RuntimeError(f"Unsupported storage cleanup operation: {operation}")

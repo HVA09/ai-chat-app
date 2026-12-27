@@ -444,7 +444,7 @@ async def upload_file(
                 raise StorageError(
                     "تغير إعداد التخزين قبل رفع الملف؛ أوقفنا العملية"
                 )
-            put_file(destination, object_key, sniffed)
+            put_file(destination, object_key, sniffed, binding=binding)
         except StorageError as exc:
             # The provider may have accepted an object before returning an
             # error. Persist compensation against the captured binding first.
