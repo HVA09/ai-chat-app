@@ -456,31 +456,36 @@ async def upload_file(
                 )
                 if intent is not None and intent.status == "pending":
                     db.commit()
-                    try:
-                        active_profile_id, _identity = active_storage_profile_identity()
-                    except Exception:
-                        active_profile_id = None
-                    if active_profile_id != storage_profile.id:
+                    if intent.storage_profile_id != storage_profile.id:
                         intent.status = "blocked"
                         intent.last_error_code = "storage_binding_mismatch"
                         db.commit()
                     else:
                         try:
-                            delete_stored_file(object_key, destination)
-                        except StorageError:
-                            record_upload_cleanup_attempt(
-                                db,
-                                intent_id=intent.id,
-                                succeeded=False,
-                                error_code="storage_delete_failed",
-                            )
+                            active_profile_id, _identity = active_storage_profile_identity()
+                        except Exception:
+                            active_profile_id = None
+                        if active_profile_id != storage_profile.id:
+                            intent.status = "blocked"
+                            intent.last_error_code = "storage_binding_mismatch"
+                            db.commit()
                         else:
-                            record_upload_cleanup_attempt(
-                                db,
-                                intent_id=intent.id,
-                                succeeded=True,
-                            )
-                        db.commit()
+                            try:
+                                delete_stored_file(object_key, destination)
+                            except StorageError:
+                                record_upload_cleanup_attempt(
+                                    db,
+                                    intent_id=intent.id,
+                                    succeeded=False,
+                                    error_code="storage_delete_failed",
+                                )
+                            else:
+                                record_upload_cleanup_attempt(
+                                    db,
+                                    intent_id=intent.id,
+                                    succeeded=True,
+                                )
+                            db.commit()
                 else:
                     db.commit()
             except Exception:
@@ -517,6 +522,11 @@ async def upload_file(
             return
         if intent.status in {"completed", "blocked"}:
             db.rollback()
+            return
+        if intent.storage_profile_id != storage_profile.id:
+            intent.status = "blocked"
+            intent.last_error_code = "storage_binding_mismatch"
+            db.commit()
             return
         db.commit()
 
