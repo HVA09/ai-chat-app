@@ -45,7 +45,6 @@ from app.services.storage_cleanup_outbox import (
     record_file_cleanup_failure,
 )
 from app.services.storage_profiles import (
-    active_storage_profile_identity,
     capture_active_storage_binding,
     get_or_create_active_storage_profile,
     require_active_storage_profile,
