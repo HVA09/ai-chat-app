@@ -75,7 +75,7 @@ def test_check_connection_lists_bucket_with_file_listing_permission(monkeypatch)
         def list_objects_v2(self, **kwargs):
             assert kwargs == {"Bucket": "bucket", "MaxKeys": 1}
 
-    monkeypatch.setattr(storage, "_client", lambda: FakeClient())
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
     storage.check_connection()
 
 def _enable_s3(monkeypatch):
@@ -150,7 +150,7 @@ def test_delete_user_objects_batches_large_prefix(monkeypatch):
             deleted_batches.append([item["Key"] for item in batch])
             return {"Errors": []}
 
-    monkeypatch.setattr(storage, "_client", lambda: FakeClient())
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
 
     storage.delete_user_objects(42)
 
@@ -174,7 +174,7 @@ def test_delete_user_objects_raises_when_remote_delete_reports_errors(monkeypatc
         def delete_objects(self, **kwargs):
             return {"Errors": [{"Key": "users/42/orphan.txt", "Code": "AccessDenied"}]}
 
-    monkeypatch.setattr(storage, "_client", lambda: FakeClient())
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
 
     with pytest.raises(storage.StorageError):
         storage.delete_user_objects(42)
@@ -190,7 +190,7 @@ def test_delete_user_objects_is_noop_without_s3(monkeypatch):
     ):
         monkeypatch.setattr(storage.settings, name, "")
 
-    def unexpected_client():
+    def unexpected_client(_binding=None):
         raise AssertionError("S3 client should not be constructed")
 
     monkeypatch.setattr(storage, "_client", unexpected_client)
@@ -220,7 +220,7 @@ def test_open_file_uses_local_fallback_only_when_remote_object_is_missing(
         def get_object(self, **kwargs):
             raise missing
 
-    monkeypatch.setattr(storage, "_client", lambda: FakeClient())
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
     with storage.open_file("users/1/example.txt", fallback) as body:
         assert body.read() == b"legacy local copy"
 
@@ -246,7 +246,7 @@ def test_open_file_does_not_fall_back_on_remote_access_denied(
         def get_object(self, **kwargs):
             raise denied
 
-    monkeypatch.setattr(storage, "_client", lambda: FakeClient())
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
     with pytest.raises(storage.StorageError):
         storage.open_file("users/1/example.txt", fallback)
 
@@ -265,7 +265,7 @@ def test_open_file_does_not_fall_back_on_remote_connection_error(
         def get_object(self, **kwargs):
             raise EndpointConnectionError(endpoint_url="https://s3.example.test")
 
-    monkeypatch.setattr(storage, "_client", lambda: FakeClient())
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
     with pytest.raises(storage.StorageError):
         storage.open_file("users/1/example.txt", fallback)
 
