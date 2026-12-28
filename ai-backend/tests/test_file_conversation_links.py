@@ -149,9 +149,12 @@ def test_uploaded_text_file_flows_through_download_and_chat_context(
         files_router,
         "_prepare_upload_index",
         lambda attachment: SimpleNamespace(
-            text_fingerprint=extracted_text_fingerprint(attachment.extracted_text)
+            text_fingerprint=extracted_text_fingerprint(attachment.extracted_text),
+            chunks=(),
+            embeddings=(),
         ),
     )
+    monkeypatch.setattr(files_router, "persist_file_index", lambda *_args: 0)
 
     async def no_semantic_results(*_args, **_kwargs):
         return []
