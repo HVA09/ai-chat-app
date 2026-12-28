@@ -836,7 +836,10 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
         .all()
     )
     assert released_leases
-    assert all(lease.status == "released" for lease in released_leases), [\n        (lease.id, lease.status, lease.unresolved_reason, lease.close_evidence)\n        for lease in released_leases\n    ]
+    assert all(lease.status == "released" for lease in released_leases), [
+        (lease.id, lease.status, lease.unresolved_reason, lease.close_evidence)
+        for lease in released_leases
+    ]
     assert all(lease.fencing_token == 1 for lease in released_leases)
 
     from app.models.storage_cleanup_outbox import StorageCleanupOutbox
