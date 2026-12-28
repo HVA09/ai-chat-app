@@ -335,7 +335,7 @@ def test_delete_project_commits_preview_cleanup_intents_before_dispatch(
     ]
     assert all(row.status == "pending" for row in preview_rows)
     assert all(row.storage_profile_id for row in preview_rows)
-    assert all(row.fallback_path.startswith("previews/") for row in preview_rows)
+    assert all(row.fallback_path.startswith(".generated-objects/") for row in preview_rows)
     assert db_session.query(ProjectPreviewArtifact).filter(
         ProjectPreviewArtifact.project_id == project["id"]
     ).count() == 0
