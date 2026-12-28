@@ -143,7 +143,7 @@ def test_uploaded_text_file_flows_through_download_and_chat_context(
 
     mock_reply = AsyncMock(return_value=AIReply(text="تم تحليل الملف"))
     monkeypatch.setattr(chat_router_module, "get_ai_reply", mock_reply)
-    monkeypatch.setattr(files_router, "index_file_chunks", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr(files_router, "_prepare_upload_index", lambda *_args, **_kwargs: None)
 
     async def no_semantic_results(*_args, **_kwargs):
         return []
