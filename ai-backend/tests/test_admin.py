@@ -133,7 +133,7 @@ def test_admin_delete_locks_user_and_finishes_db_retention_before_storage(client
     )
     monkeypatch.setattr(
         admin_router_module,
-        "enqueue_user_storage_cleanup",
+        "enqueue_account_storage_cleanup",
         lambda _db, user_id: events.append(("outbox", user_id)),
     )
     monkeypatch.setattr(
