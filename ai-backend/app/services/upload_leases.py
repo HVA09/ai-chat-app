@@ -24,6 +24,7 @@ def create_upload_lease(
     user_id: int,
     object_key: str,
     staging_key: str | None = None,
+    storage_profile_id: str | None = None,
 ) -> tuple[UploadLease, str]:
     """Create ingress ownership before any managed object is written.
 
@@ -34,6 +35,8 @@ def create_upload_lease(
     lease = UploadLease(
         id=str(uuid.uuid4()),
         user_id=user_id,
+        account_user_id=user_id,
+        storage_profile_id=storage_profile_id,
         object_key=object_key,
         staging_key=staging_key,
         status="receiving",
@@ -188,6 +191,49 @@ def finalize_upload_lease(
             UploadLease.status == "processing",
             UploadLease.generation == generation,
             UploadLease.owner_token_hash == _token_hash(owner_token),
+        )
+        .values(
+            status="committed",
+            attachment_id=attachment_id,
+            owner_token_hash=None,
+            expires_at=None,
+            updated_at=datetime.now(timezone.utc),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return result.rowcount == 1
+
+
+
+def mark_upload_lease_cleaned(
+    db: Session, *, lease_id: str, generation: int
+) -> bool:
+    """Release the account-prefix barrier only after the exact object delete succeeds."""
+    result = db.execute(
+        update(UploadLease)
+        .where(
+            UploadLease.id == lease_id,
+            UploadLease.generation == generation,
+            UploadLease.status == "cleanup_pending",
+        )
+        .values(status="cleaned", updated_at=datetime.now(timezone.utc))
+        .execution_options(synchronize_session=False)
+    )
+    return result.rowcount == 1
+
+
+def complete_ingress_upload_lease(
+    db: Session, *, lease_id: str, generation: int, owner_token: str,
+    attachment_id: int,
+) -> bool:
+    """Finalize direct request uploads atomically with FileAttachment persistence."""
+    result = db.execute(
+        update(UploadLease)
+        .where(
+            UploadLease.id == lease_id,
+            UploadLease.generation == generation,
+            UploadLease.owner_token_hash == _token_hash(owner_token),
+            UploadLease.status == "receiving",
         )
         .values(
             status="committed",

@@ -22,16 +22,24 @@ def _make_user(db_session):
 def test_upload_cleanup_intent_is_durable_and_idempotent(db_session):
     user = _make_user(db_session)
     object_key = f"users/{user.id}/{uuid4().hex}.txt"
+    from app.services.storage_profiles import get_or_create_active_storage_profile
+    profile = get_or_create_active_storage_profile(db_session)
 
     first = enqueue_upload_cleanup_intent(
-        db_session, user_id=user.id, object_key=object_key
+        db_session,
+        user_id=user.id,
+        object_key=object_key,
+        storage_profile_id=profile.id,
     )
     assert first is not None
     first_id = first.id
     db_session.commit()
 
     second = enqueue_upload_cleanup_intent(
-        db_session, user_id=user.id, object_key=object_key
+        db_session,
+        user_id=user.id,
+        object_key=object_key,
+        storage_profile_id=profile.id,
     )
     assert second is not None
     assert second.id == first_id
@@ -76,8 +84,13 @@ def test_committed_attachment_blocks_upload_cleanup_intent(db_session):
 def test_upload_cleanup_attempts_are_monotonic_and_completion_is_terminal(db_session):
     user = _make_user(db_session)
     object_key = f"users/{user.id}/{uuid4().hex}.txt"
+    from app.services.storage_profiles import get_or_create_active_storage_profile
+    profile = get_or_create_active_storage_profile(db_session)
     intent = enqueue_upload_cleanup_intent(
-        db_session, user_id=user.id, object_key=object_key
+        db_session,
+        user_id=user.id,
+        object_key=object_key,
+        storage_profile_id=profile.id,
     )
     db_session.commit()
 
@@ -142,3 +155,18 @@ def test_cleanup_intent_insert_failure_preserves_callers_transaction(db_session,
     another_user = _make_user(db_session)
     assert another_user.id is not None
     db_session.commit()
+
+
+def test_upload_cleanup_without_binding_is_blocked(db_session):
+    user = _make_user(db_session)
+    intent = enqueue_upload_cleanup_intent(
+        db_session,
+        user_id=user.id,
+        object_key=f"users/{user.id}/{uuid4().hex}.txt",
+    )
+    db_session.commit()
+    db_session.refresh(intent)
+
+    assert intent.status == "blocked"
+    assert intent.storage_profile_id is None
+    assert intent.last_error_code == "missing_storage_provenance"

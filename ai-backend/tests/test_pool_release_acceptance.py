@@ -20,7 +20,7 @@ from app.models.file_attachment import FileAttachment
 from app.models.file_chunk import FileChunk
 from app.models.usage_log import UsageLog
 from app.models.user import User
-from app.models.workspace import Workspace
+from app.models.workspace import Workspace, WorkspaceMember, WorkspaceRole
 from app.routers import chat as chat_router_module
 from app.services.ai_providers.base import AIReply
 from app.services import image_rag, rag, storage
@@ -62,6 +62,13 @@ def _create_scenario(session_factory):
         workspace = Workspace(owner_id=user.id, name=f"Pool acceptance {suffix}")
         db.add(workspace)
         db.flush()
+        db.add(
+            WorkspaceMember(
+                workspace_id=workspace.id,
+                user_id=user.id,
+                role=WorkspaceRole.owner,
+            )
+        )
 
         conversation = Conversation(
             user_id=user.id,
@@ -289,8 +296,8 @@ def test_second_session_can_use_only_pool_slot_while_external_io_is_blocked(
                     image_path = tmp_path / f"{scenario['file_id']}.png"
                     image_path.write_bytes(b"\x89PNG\r\n")
                     monkeypatch.setattr(
-                        storage,
-                        "materialize_file",
+                        chat_router_module,
+                        "leased_materialize_file",
                         lambda *_args, **_kwargs: nullcontext(image_path),
                     )
 
@@ -413,8 +420,8 @@ def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
         image_path.write_bytes(b"\x89PNG\r\n")
 
         monkeypatch.setattr(
-            storage,
-            "materialize_file",
+            image_rag,
+            "leased_materialize_file",
             lambda *_args, **_kwargs: nullcontext(image_path),
         )
 
@@ -429,17 +436,17 @@ def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
 
         monkeypatch.setattr(image_rag, "get_ai_vision_reply", fake_vision)
 
-        def blocked_index_file_chunks(db, file):
-            assert file.extracted_text == (
-                "[IMAGE DESCRIPTION] A test-only image description."
-            )
-            assert db.expire_on_commit is True
+        def blocked_prepare_file_index(text):
+            assert text == "[IMAGE DESCRIPTION] A test-only image description."
             embedding_started.set()
             if not resume_embedding.wait(timeout=5):
                 raise TimeoutError("test did not resume the mocked embeddings operation")
-            return 1
+            return "prepared-image-index"
 
-        monkeypatch.setattr(image_rag, "index_file_chunks", blocked_index_file_chunks)
+        monkeypatch.setattr(image_rag, "prepare_file_index", blocked_prepare_file_index)
+        monkeypatch.setattr(
+            image_rag, "persist_file_index", lambda _db, _file, _prepared: 1
+        )
 
         def run_image_indexing():
             db = PoolSession()
@@ -452,6 +459,7 @@ def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
                         attachment,
                         db,
                         "pool-acceptance-model",
+                        reader_user_id=scenario["user_id"],
                     )
                 )
             finally:

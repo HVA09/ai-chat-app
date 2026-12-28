@@ -55,8 +55,9 @@ def test_project_preview_build_delegates_to_isolated_builder(client, monkeypatch
     monkeypatch.setattr(
         projects_router,
         "publish_preview_artifact",
-        lambda project_id, build: SimpleNamespace(
+        lambda project_id, build, **kwargs: SimpleNamespace(
             artifact_id="artifact123",
+            storage_profile_id=kwargs.get("storage_profile_id"),
             token="v1.token",
             expires_at=9999999999,
             entrypoint=build.entrypoint,

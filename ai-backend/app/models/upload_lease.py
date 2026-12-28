@@ -21,6 +21,11 @@ class UploadLease(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    # Non-FK owner identity survives account deletion for cleanup barriers.
+    account_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    storage_profile_id: Mapped[str | None] = mapped_column(
+        ForeignKey("storage_profiles.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
     # Keep the lease after account deletion so recovery metadata is not lost.
     user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True

@@ -19,9 +19,9 @@ class StorageError(RuntimeError):
     pass
 
 
-def _local_bytes_path(object_key: str) -> Path:
+def _local_bytes_path(object_key: str, binding: dict | None = None) -> Path:
     """Map an object key to an opaque, filesystem-safe local filename."""
-    upload_root = Path(settings.UPLOAD_DIR).resolve()
+    upload_root = Path((binding or {}).get("root_path") or settings.UPLOAD_DIR).resolve()
     generated_root = upload_root / ".generated-objects"
     try:
         generated_root.mkdir(parents=True, exist_ok=True)
@@ -39,29 +39,28 @@ def _local_bytes_path(object_key: str) -> Path:
         raise StorageError("تعذر تجهيز مسار التخزين المحلي") from exc
 
 
-def _s3_enabled() -> bool:
-    """Enable remote storage only when all required connection settings exist."""
-    return all(
-        (
-            settings.S3_BUCKET,
-            settings.S3_ENDPOINT_URL,
-            settings.S3_REGION,
-            settings.S3_ACCESS_KEY_ID,
-            settings.S3_SECRET_ACCESS_KEY,
-        )
-    )
+def _s3_enabled(binding: dict | None = None) -> bool:
+    """Enable remote storage only when the captured or active config is complete."""
+    config = binding or {}
+    return all((
+        config.get("bucket", settings.S3_BUCKET),
+        config.get("endpoint_url", settings.S3_ENDPOINT_URL),
+        config.get("region", settings.S3_REGION),
+        config.get("access_key_id", settings.S3_ACCESS_KEY_ID),
+        config.get("secret_access_key", settings.S3_SECRET_ACCESS_KEY),
+    ))
 
 
-def _client():
+def _client(binding: dict | None = None):
+    config = binding or {}
     return boto3.client(
         "s3",
-        endpoint_url=settings.S3_ENDPOINT_URL,
-        region_name=settings.S3_REGION,
-        aws_access_key_id=settings.S3_ACCESS_KEY_ID,
-        aws_secret_access_key=settings.S3_SECRET_ACCESS_KEY,
+        endpoint_url=config.get("endpoint_url", settings.S3_ENDPOINT_URL),
+        region_name=config.get("region", settings.S3_REGION),
+        aws_access_key_id=config.get("access_key_id", settings.S3_ACCESS_KEY_ID),
+        aws_secret_access_key=config.get("secret_access_key", settings.S3_SECRET_ACCESS_KEY),
         config=Config(signature_version="s3v4"),
     )
-
 
 def check_connection() -> None:
     """Verify the configured remote bucket is reachable."""
@@ -73,14 +72,15 @@ def check_connection() -> None:
         raise StorageError("تعذر الاتصال بـ Object Storage") from exc
 
 
-def put_file(path: Path, object_key: str, content_type: str) -> None:
-    if not _s3_enabled():
+def put_file(path: Path, object_key: str, content_type: str, *, binding: dict | None = None) -> None:
+    if not _s3_enabled(binding):
         return
     try:
         with path.open("rb") as source:
-            _client().upload_fileobj(
+            bucket = (binding or {}).get("bucket", settings.S3_BUCKET)
+            _client(binding).upload_fileobj(
                 source,
-                settings.S3_BUCKET,
+                bucket,
                 object_key,
                 ExtraArgs={"ContentType": content_type},
             )
@@ -88,20 +88,27 @@ def put_file(path: Path, object_key: str, content_type: str) -> None:
         raise StorageError("فشل رفع الملف إلى Object Storage") from exc
 
 
-def put_bytes(content: bytes, object_key: str, content_type: str) -> None:
-    """Store small generated artifacts in object storage, with local fallback."""
+def put_bytes(
+    content: bytes,
+    object_key: str,
+    content_type: str,
+    *,
+    binding: dict | None = None,
+) -> None:
+    """Store generated artifacts using one immutable operation-scoped binding."""
     if not object_key or object_key.startswith("/") or ".." in Path(object_key).parts:
         raise StorageError("مسار التخزين غير صالح")
-    if not _s3_enabled():
-        target = _local_bytes_path(object_key)
+    if not _s3_enabled(binding):
+        target = _local_bytes_path(object_key, binding)
         try:
             target.write_bytes(content)
         except OSError as exc:
             raise StorageError("فشل حفظ الملف المولد") from exc
         return
     try:
-        _client().put_object(
-            Bucket=settings.S3_BUCKET,
+        bucket = (binding or {}).get("bucket", settings.S3_BUCKET)
+        _client(binding).put_object(
+            Bucket=bucket,
             Key=object_key,
             Body=content,
             ContentType=content_type,
@@ -110,15 +117,20 @@ def put_bytes(content: bytes, object_key: str, content_type: str) -> None:
         raise StorageError("فشل رفع الملف المولد إلى Object Storage") from exc
 
 
-def get_bytes(object_key: str, max_bytes: int | None = None) -> bytes:
+def get_bytes(
+    object_key: str,
+    max_bytes: int | None = None,
+    *,
+    binding: dict | None = None,
+) -> bytes:
     """Read bytes, optionally enforcing a hard size bound for generated artifacts."""
     if not object_key or object_key.startswith("/") or ".." in Path(object_key).parts:
         raise StorageError("مسار التخزين غير صالح")
     if max_bytes is not None and max_bytes < 0:
         raise StorageError("حد القراءة غير صالح")
-    if not _s3_enabled():
+    if not _s3_enabled(binding):
         try:
-            target = _local_bytes_path(object_key)
+            target = _local_bytes_path(object_key, binding)
             if max_bytes is not None and target.stat().st_size > max_bytes:
                 raise StorageError("الملف يتجاوز حد القراءة")
             return target.read_bytes()
@@ -128,7 +140,8 @@ def get_bytes(object_key: str, max_bytes: int | None = None) -> bytes:
             raise StorageError("تعذر قراءة الملف المولد") from exc
     body = None
     try:
-        response = _client().get_object(Bucket=settings.S3_BUCKET, Key=object_key)
+        bucket = (binding or {}).get("bucket", settings.S3_BUCKET)
+        response = _client(binding).get_object(Bucket=bucket, Key=object_key)
         body = response["Body"]
         if max_bytes is not None and response.get("ContentLength", max_bytes + 1) > max_bytes:
             raise StorageError("الملف يتجاوز حد القراءة")
@@ -154,11 +167,17 @@ def get_bytes(object_key: str, max_bytes: int | None = None) -> bytes:
             body.close()
 
 
-def open_file(object_key: str, fallback_path: Path) -> BinaryIO:
-    if not _s3_enabled():
+def open_file(
+    object_key: str,
+    fallback_path: Path,
+    *,
+    binding: dict | None = None,
+) -> BinaryIO:
+    if not _s3_enabled(binding):
         return fallback_path.open("rb")
     try:
-        response = _client().get_object(Bucket=settings.S3_BUCKET, Key=object_key)
+        bucket = (binding or {}).get("bucket", settings.S3_BUCKET)
+        response = _client(binding).get_object(Bucket=bucket, Key=object_key)
         return response["Body"]
     except ClientError as exc:
         # A local copy is a migration fallback only when the remote object is
@@ -179,16 +198,21 @@ def open_file(object_key: str, fallback_path: Path) -> BinaryIO:
 
 
 @contextmanager
-def materialize_file(object_key: str | None, fallback_path: Path) -> Iterator[Path]:
-    """Provide a temporary local path for APIs that cannot consume a stream."""
-    if not _s3_enabled():
+def materialize_file(
+    object_key: str | None,
+    fallback_path: Path,
+    *,
+    binding: dict | None = None,
+) -> Iterator[Path]:
+    """Materialize a read using one captured storage backend binding."""
+    if not _s3_enabled(binding):
         if not fallback_path.exists():
             raise FileNotFoundError(str(fallback_path))
         yield fallback_path
         return
 
     if object_key:
-        source = open_file(object_key, fallback_path)
+        source = open_file(object_key, fallback_path, binding=binding)
     elif fallback_path.exists():
         source = fallback_path.open("rb")
     else:
@@ -205,21 +229,27 @@ def materialize_file(object_key: str | None, fallback_path: Path) -> Iterator[Pa
             copyfileobj(source, temporary)
         yield temp_path
     finally:
-        source.close()
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+        # Always attempt temporary-file cleanup even if closing the source
+        # raises. The caller retains its Reader Lease when this context exits
+        # exceptionally, so cleanup cannot mistake this for a completed read.
+        try:
+            source.close()
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
 
-def delete_user_objects(user_id: int) -> None:
+def delete_user_objects(user_id: int, *, binding: dict | None = None) -> None:
     """Delete every remote object owned by a user, including orphaned uploads."""
-    if not _s3_enabled():
+    if not _s3_enabled(binding):
         return
 
     prefix = f"users/{user_id}/"
     try:
-        client = _client()
+        client = _client(binding)
+        bucket = (binding or {}).get("bucket", settings.S3_BUCKET)
         paginator = client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=settings.S3_BUCKET, Prefix=prefix):
+        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
             contents = page.get("Contents") or []
             for start in range(0, len(contents), 1000):
                 objects = [
@@ -227,7 +257,7 @@ def delete_user_objects(user_id: int) -> None:
                     for item in contents[start : start + 1000]
                 ]
                 response = client.delete_objects(
-                    Bucket=settings.S3_BUCKET,
+                    Bucket=bucket,
                     Delete={"Objects": objects, "Quiet": True},
                 )
                 if response.get("Errors"):
@@ -240,10 +270,11 @@ def delete_user_objects(user_id: int) -> None:
         ) from exc
 
 
-def delete_file(object_key: str, fallback_path: Path) -> None:
-    if _s3_enabled():
+def delete_file(object_key: str, fallback_path: Path, *, binding: dict | None = None) -> None:
+    if _s3_enabled(binding):
         try:
-            _client().delete_object(Bucket=settings.S3_BUCKET, Key=object_key)
+            bucket = (binding or {}).get("bucket", settings.S3_BUCKET)
+            _client(binding).delete_object(Bucket=bucket, Key=object_key)
         except (BotoCoreError, ClientError) as exc:
             raise StorageError("فشل حذف الملف من Object Storage") from exc
     fallback_path.unlink(missing_ok=True)

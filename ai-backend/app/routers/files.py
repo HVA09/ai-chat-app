@@ -34,7 +34,6 @@ from app.schemas.file import FileOut
 from app.services.embeddings import EmbeddingServiceError
 from app.services.file_text_extractor import FileTextExtractionError, extract_text
 from app.services.rag import (
-    index_file_chunks,
     persist_file_index,
     prepare_file_index,
 )
@@ -45,13 +44,29 @@ from app.services.storage_cleanup_outbox import (
     enqueue_file_storage_cleanup,
     record_file_cleanup_failure,
 )
-from app.services.storage_profiles import get_or_create_active_storage_profile
-from app.services.file_read_leases import acquire_file_read_lease, release_file_read_lease, stream_file_with_lease, FileUnavailableError
-from app.services.project_access import can_edit_project
+from app.services.storage_profiles import (
+    capture_active_storage_binding,
+    get_or_create_active_storage_profile,
+    require_active_storage_profile,
+)
+from app.services.file_read_leases import (
+    FileUnavailableError,
+    acquire_file_read_lease,
+    advance_file_read_fence,
+    release_file_read_lease,
+    stream_file_with_lease,
+)
+from app.services.project_access import can_edit_project, can_read_project
 from app.services.project_file_retention import lock_user_for_update, lock_workspaces_for_update
 from app.services.upload_cleanup_intents import (
     enqueue_upload_cleanup_intent,
     record_upload_cleanup_attempt,
+)
+from app.services.upload_leases import (
+    create_upload_lease,
+    complete_ingress_upload_lease,
+    mark_upload_lease_cleanup_pending,
+    mark_upload_lease_cleaned,
 )
 from app.services.workspace_rbac import has_workspace_permission
 
@@ -74,6 +89,11 @@ class LeaseAwareStreamingResponse(StreamingResponse):
 router = APIRouter(prefix="/files", tags=["Files"])
 
 logger = logging.getLogger(__name__)
+
+
+def _prepare_upload_index(file: FileAttachment):
+    """Prepare provider embeddings for an already committed upload without persisting."""
+    return prepare_file_index(file.extracted_text)
 
 ALLOWED_CONTENT_TYPES = {
     "image/jpeg",
@@ -179,7 +199,15 @@ def _get_owned_conversation(conversation_id: int, current_user: User, db: Sessio
 def _get_accessible_project(
     project_id: int, current_user: User, db: Session
 ) -> WorkspaceProject:
-    project = db.get(WorkspaceProject, project_id)
+    # This helper is also called after external I/O boundaries. Do not trust
+    # a WorkspaceProject instance cached before a concurrent ownership/scope
+    # change; re-read the row from the current database snapshot.
+    project = (
+        db.query(WorkspaceProject)
+        .populate_existing()
+        .filter(WorkspaceProject.id == project_id)
+        .first()
+    )
     if not project:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="المشروع غير موجود")
     _get_workspace_membership(project.workspace_id, current_user, db)
@@ -191,6 +219,10 @@ def _get_workspace_membership(
 ) -> WorkspaceMember:
     membership = (
         db.query(WorkspaceMember)
+        # Authorization is rechecked after storage/provider waits. Refresh an
+        # identity already present in this Session so a concurrent removal or
+        # role change cannot survive through the ORM identity map.
+        .populate_existing()
         .filter(
             WorkspaceMember.workspace_id == workspace_id,
             WorkspaceMember.user_id == current_user.id,
@@ -217,6 +249,22 @@ def _get_accessible_file(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود")
     if file.deletion_status == "deletion_pending" and not include_deletion_pending:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود")
+
+    if file.project_id is not None:
+        if file.workspace_id is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود")
+        project = (
+            db.query(WorkspaceProject)
+            .filter(
+                WorkspaceProject.id == file.project_id,
+                WorkspaceProject.workspace_id == file.workspace_id,
+            )
+            .populate_existing()
+            .first()
+        )
+        if project is None or not can_read_project(project, current_user, db):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود")
+        return file
 
     if file.workspace_id is None:
         if file.user_id != current_user.id:
@@ -324,6 +372,11 @@ async def upload_file(
     project = None
     if project_id is not None:
         project = _get_accessible_project(project_id, current_user, db)
+        if not can_edit_project(project, current_user, db):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="لا تملك صلاحية تعديل ملفات هذا المشروع.",
+            )
         if workspace_id is not None and workspace_id != project.workspace_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -353,15 +406,40 @@ async def upload_file(
         raise HTTPException(status_code=413, detail="وصلت للحد الأقصى لعدد الملفات")
     current_storage = db.query(func.coalesce(func.sum(FileAttachment.size_bytes), 0)).filter(FileAttachment.user_id == current_user.id).scalar() or 0
 
+    # Persist and capture the operation-scoped backend before creating any
+    # staging path or accepting upload bytes. The same immutable binding owns
+    # local staging, provider I/O, and every compensation path.
+    storage_profile = get_or_create_active_storage_profile(db)
+    try:
+        active_profile_id, upload_binding = capture_active_storage_binding()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="تعذر التحقق من هوية التخزين قبل استقبال الملف",
+        ) from exc
+    if active_profile_id != storage_profile.id:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="تغير إعداد التخزين قبل استقبال الملف؛ أوقفنا العملية",
+        )
+
     extension = Path(file.filename or "").suffix.lower()
     stored_filename = f"{uuid.uuid4().hex}{extension}"
     object_key = f"users/{current_user.id}/{stored_filename}"
-    destination = _user_upload_dir(current_user.id) / stored_filename
+    upload_root = Path(upload_binding.get("root_path") or settings.UPLOAD_DIR)
+    destination_dir = upload_root / str(current_user.id)
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    destination = destination_dir / stored_filename
+
+    upload_lease_id = None
+    upload_lease_generation = 1
+    upload_lease_token = None
 
     # Quotas, ownership and workspace access have been checked. Do not hold a
     # DB checkout while awaiting upload bytes or writing the object to storage.
     commit_and_release_connection(db)
     temp_path = None
+    # Retain the exact operation-scoped binding for every compensation path.
     total = 0
     header = bytearray()
     sniffed = None
@@ -393,10 +471,121 @@ async def upload_file(
 
         temp_path.replace(destination)
         temp_path = None
+
+        # Admission and account deletion serialize on the same User row.
+        # Persist the lease before provider I/O, then release the DB connection.
         try:
-            put_file(destination, object_key, sniffed)
-        except StorageError as exc:
+            if not lock_user_for_update(db, upload_user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="الحساب غير موجود",
+                )
+            locked_user = db.get(User, upload_user_id)
+            if locked_user is None or not locked_user.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="الحساب غير متاح",
+                )
+            upload_lease, upload_lease_token = create_upload_lease(
+                db,
+                user_id=upload_user_id,
+                object_key=object_key,
+                storage_profile_id=storage_profile.id,
+            )
+            upload_lease_id = upload_lease.id
+            upload_lease_generation = upload_lease.generation
+            commit_and_release_connection(db)
+        except Exception:
+            db.rollback()
             destination.unlink(missing_ok=True)
+            raise
+
+        try:
+            put_file(destination, object_key, sniffed, binding=upload_binding)
+        except StorageError as exc:
+            # The provider may have accepted an object before returning an
+            # error. Keep the account-prefix barrier until exact compensation ends.
+            try:
+                if upload_lease_id and upload_lease_token:
+                    if not mark_upload_lease_cleanup_pending(
+                        db,
+                        lease_id=upload_lease_id,
+                        generation=upload_lease_generation,
+                        owner_token=upload_lease_token,
+                    ):
+                        raise RuntimeError("Upload lease lost before provider compensation")
+                intent = enqueue_upload_cleanup_intent(
+                    db,
+                    user_id=upload_user_id,
+                    object_key=object_key,
+                    lease_id=upload_lease_id,
+                    generation=upload_lease_generation,
+                    storage_profile_id=storage_profile.id,
+                )
+                if intent is None:
+                    db.commit()
+                elif intent.status == "completed":
+                    if upload_lease_id:
+                        mark_upload_lease_cleaned(
+                            db,
+                            lease_id=upload_lease_id,
+                            generation=upload_lease_generation,
+                        )
+                    db.commit()
+                elif (
+                    intent.status == "blocked"
+                    or intent.storage_profile_id != storage_profile.id
+                    or upload_binding is None
+                ):
+                    if intent.status != "blocked":
+                        intent.status = "blocked"
+                        intent.last_error_code = (
+                            "storage_binding_unavailable"
+                            if upload_binding is None
+                            else "storage_binding_mismatch"
+                        )
+                    db.commit()
+                else:
+                    db.commit()
+                    try:
+                        delete_stored_file(
+                            object_key, destination, binding=upload_binding
+                        )
+                    except StorageError:
+                        record_upload_cleanup_attempt(
+                            db,
+                            intent_id=intent.id,
+                            succeeded=False,
+                            error_code="storage_delete_failed",
+                        )
+                        enqueue_file_storage_cleanup(
+                            db,
+                            object_key,
+                            destination,
+                            storage_profile_id=storage_profile.id,
+                        )
+                        db.commit()
+                        dispatch_storage_cleanup()
+                    else:
+                        record_upload_cleanup_attempt(
+                            db,
+                            intent_id=intent.id,
+                            succeeded=True,
+                        )
+                        if upload_lease_id:
+                            mark_upload_lease_cleaned(
+                                db,
+                                lease_id=upload_lease_id,
+                                generation=upload_lease_generation,
+                            )
+                        db.commit()
+                        try:
+                            dispatch_storage_cleanup()
+                        except Exception:
+                            logger.exception("Could not dispatch follow-up account cleanup")
+            except Exception:
+                db.rollback()
+                logger.exception("Could not persist upload compensation")
             raise HTTPException(status_code=503, detail="تعذر تخزين الملف بشكل دائم") from exc
     finally:
         if temp_path:
@@ -413,22 +602,70 @@ async def upload_file(
         # Persist the delete intent before touching storage. If this DB write
         # fails, propagate it and leave the object untouched for diagnosis.
         db.rollback()
+        if upload_lease_id and upload_lease_token:
+            transitioned = mark_upload_lease_cleanup_pending(
+                db,
+                lease_id=upload_lease_id,
+                generation=upload_lease_generation,
+                owner_token=upload_lease_token,
+            )
+            if not transitioned:
+                from app.models.upload_lease import UploadLease
+
+                db.expire_all()
+                current_lease = (
+                    db.query(UploadLease)
+                    .populate_existing()
+                    .filter(UploadLease.id == upload_lease_id)
+                    .first()
+                )
+                if (
+                    current_lease is None
+                    or current_lease.generation != upload_lease_generation
+                    or current_lease.status != "cleanup_pending"
+                ):
+                    # A stale or already-finalized lease is not delete authority.
+                    db.rollback()
+                    return
         intent = enqueue_upload_cleanup_intent(
             db,
             user_id=upload_user_id,
             object_key=object_key,
+            lease_id=upload_lease_id,
+            generation=upload_lease_generation,
+            storage_profile_id=storage_profile.id,
         )
         if intent is None:
-            # A committed attachment still owns this key; fail closed.
-            db.rollback()
+            # A committed attachment may already own this key. Retain the
+            # cleanup barrier rather than deleting an object by inference.
+            db.commit()
             return
         if intent.status == "completed":
-            db.rollback()
+            if upload_lease_id:
+                mark_upload_lease_cleaned(
+                    db,
+                    lease_id=upload_lease_id,
+                    generation=upload_lease_generation,
+                )
+            db.commit()
+            return
+        if (
+            intent.status == "blocked"
+            or intent.storage_profile_id != storage_profile.id
+            or upload_binding is None
+        ):
+            intent.status = "blocked"
+            intent.last_error_code = (
+                "storage_binding_unavailable"
+                if upload_binding is None
+                else "storage_binding_mismatch"
+            )
+            db.commit()
             return
         db.commit()
 
         try:
-            delete_stored_file(object_key, destination)
+            delete_stored_file(object_key, destination, binding=upload_binding)
         except StorageError as exc:
             record_upload_cleanup_attempt(
                 db,
@@ -436,7 +673,14 @@ async def upload_file(
                 succeeded=False,
                 error_code="storage_delete_failed",
             )
+            enqueue_file_storage_cleanup(
+                db,
+                object_key,
+                destination,
+                storage_profile_id=storage_profile.id,
+            )
             db.commit()
+            dispatch_storage_cleanup()
             if not preserve_original_error:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -449,7 +693,17 @@ async def upload_file(
             intent_id=intent.id,
             succeeded=True,
         )
+        if upload_lease_id:
+            mark_upload_lease_cleaned(
+                db,
+                lease_id=upload_lease_id,
+                generation=upload_lease_generation,
+            )
         db.commit()
+        try:
+            dispatch_storage_cleanup()
+        except Exception:
+            logger.exception("Could not dispatch follow-up account cleanup")
 
     # Match account deletion's user -> workspace lock order immediately after
     # external storage I/O. Hold the user lock through extraction and finalization
@@ -574,8 +828,17 @@ async def upload_file(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="المشروع غير موجود",
                 )
+            # Project ACL may have changed while the request was writing to
+            # external storage. The workspace lock serializes this final check
+            # with ProjectMember and workspace-RBAC mutations.
+            if not can_edit_project(current_project, current_user, db):
+                db.rollback()
+                cleanup_unfinalized_upload()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="لم تعد تملك صلاحية تعديل ملفات هذا المشروع.",
+                )
 
-    storage_profile = get_or_create_active_storage_profile(db)
     attachment = FileAttachment(
         user_id=upload_user_id,
         workspace_id=workspace_id,
@@ -600,6 +863,14 @@ async def upload_file(
         # The file row needs an ID before chunk persistence, but the embedding
         # request is external I/O. Commit the attachment before that wait.
         try:
+            if upload_lease_id and not complete_ingress_upload_lease(
+                db,
+                lease_id=upload_lease_id,
+                generation=upload_lease_generation,
+                owner_token=upload_lease_token,
+                attachment_id=attachment.id,
+            ):
+                raise RuntimeError("Upload admission lease lost before attachment commit")
             commit_and_release_connection(db)
         except Exception:
             db.rollback()
@@ -607,7 +878,9 @@ async def upload_file(
             raise
         attachment_committed = True
         try:
-            indexed_chunks = index_file_chunks(db, attachment)
+            # Embeddings are provider I/O: prepare them without a DB checkout,
+            # then serialize the final authorization check with ACL mutations.
+            prepared = _prepare_upload_index(attachment)
             if not lock_user_for_update(db, upload_user_id):
                 db.rollback()
                 cleanup_unfinalized_upload()
@@ -615,6 +888,82 @@ async def upload_file(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="الحساب غير موجود",
                 )
+
+            # Match the global lifecycle order: User -> Workspace -> FileAttachment.
+            # Never retain the pre-provider ORM snapshot across this boundary.
+            expected_scope = (workspace_id, project_id, upload_user_id)
+            if workspace_id is not None:
+                lock_workspaces_for_update(db, [workspace_id])
+            db.expire_all()
+            latest_attachment = (
+                db.query(FileAttachment)
+                .populate_existing()
+                .with_for_update()
+                .filter(FileAttachment.id == attachment.id)
+                .first()
+            )
+            if (
+                latest_attachment is None
+                or (
+                    latest_attachment.workspace_id,
+                    latest_attachment.project_id,
+                    latest_attachment.user_id,
+                ) != expected_scope
+                or latest_attachment.deletion_status != "available"
+            ):
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="تغير نطاق الملف أو لم يعد متاحًا أثناء الفهرسة",
+                )
+
+            # Project ACL is checked again after provider I/O and while the
+            # workspace lock is held, so role downgrade/removal cannot race
+            # with chunk persistence.
+            user_now = db.get(User, upload_user_id)
+            if user_now is None:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="الحساب غير موجود",
+                )
+            if project_id is not None:
+                project_now = (
+                    db.query(WorkspaceProject)
+                    .populate_existing()
+                    .filter(
+                        WorkspaceProject.id == project_id,
+                        WorkspaceProject.workspace_id == workspace_id,
+                    )
+                    .first()
+                )
+                if project_now is None or not can_edit_project(project_now, user_now, db):
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="تم سحب صلاحية تعديل المشروع أثناء فهرسة الملف",
+                    )
+            elif workspace_id is not None:
+                # Workspace-only attachments retain their membership policy:
+                # a removed member must not persist provider output.
+                try:
+                    _get_workspace_membership(workspace_id, user_now, db)
+                except HTTPException:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="تم سحب عضويتك في مساحة العمل أثناء فهرسة الملف",
+                    )
+
+            if extracted_text_fingerprint(latest_attachment.extracted_text) != prepared.text_fingerprint:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="تغير نص الملف أثناء تجهيز الفهرس؛ أعد المحاولة",
+                )
+
+            indexed_chunks = persist_file_index(db, latest_attachment, prepared)
+            attachment = latest_attachment
             if indexed_chunks:
                 log_event(
                     db,
@@ -678,6 +1027,14 @@ async def upload_file(
         is_attached=conversation_id is not None,
     )
     try:
+        if not attachment_committed and upload_lease_id and not complete_ingress_upload_lease(
+            db,
+            lease_id=upload_lease_id,
+            generation=upload_lease_generation,
+            owner_token=upload_lease_token,
+            attachment_id=attachment.id,
+        ):
+            raise RuntimeError("Upload admission lease lost before attachment commit")
         db.commit()
     except Exception:
         db.rollback()
@@ -866,10 +1223,19 @@ def download_file(
 ):
     attachment = _get_accessible_file(file_id, current_user, db)
     path = _user_upload_dir(attachment.user_id) / attachment.stored_filename
+    try:
+        require_active_storage_profile(attachment.storage_profile_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="الملف غير متاح؛ مصدر التخزين يحتاج إلى تسوية.",
+        ) from exc
     # The lease is acquired under the attachment row lock. Deletion marks the
     # row pending under the same lock, so exactly one operation wins this race.
     try:
-        read_lease_id = acquire_file_read_lease(file_id, db)
+        read_lease_id = acquire_file_read_lease(
+            file_id, db, reader_user_id=current_user.id
+        )
     except FileUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود") from exc
 
@@ -877,10 +1243,15 @@ def download_file(
     try:
         body = open_file(attachment.object_key or f"users/{attachment.user_id}/{attachment.stored_filename}", path)
     except (FileNotFoundError, StorageError) as exc:
-        release_file_read_lease(read_lease_id)
+        release_file_read_lease(
+            read_lease_id,
+            close_evidence="storage_open_failed_before_stream",
+        )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف غير موجود") from exc
 
-    leased_body = stream_file_with_lease(body, read_lease_id)
+    leased_body = stream_file_with_lease(
+        body, read_lease_id, reader_user_id=current_user.id
+    )
 
     return LeaseAwareStreamingResponse(
         leased_body,
@@ -931,12 +1302,28 @@ def reindex_file_for_rag(
             detail="تعذر إنشاء embeddings للملف؛ احتفظنا بالفهرس السابق دون تغيير.",
         ) from exc
 
-    # Discard pre-provider identity-map snapshots. ACL rows and RBAC
-    # relationships may have changed while the external embeddings call ran.
-    db.expire_all()
+    # Read the lock target without locking the attachment first. Project and
+    # workspace membership mutations serialize on Workspace, so acquire that
+    # lock before FileAttachment to keep one global lock order.
+    workspace_id = (
+        db.query(FileAttachment.workspace_id)
+        .filter(FileAttachment.id == file_id)
+        .scalar()
+    )
+    if workspace_id is None and db.query(FileAttachment.id).filter(
+        FileAttachment.id == file_id
+    ).first() is None:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="الملف غير موجود",
+        )
+    if workspace_id is not None:
+        lock_workspaces_for_update(db, [workspace_id])
 
-    # Lock and refresh the row after provider I/O. Recheck both access and
-    # source text so a revoked editor or changed file cannot commit stale chunks.
+    # Discard pre-provider and pre-lock identity-map snapshots. Re-read and
+    # lock the attachment only after Workspace, then recheck ACL and source.
+    db.expire_all()
     latest = (
         db.query(FileAttachment)
         .populate_existing()
@@ -944,11 +1331,11 @@ def reindex_file_for_rag(
         .filter(FileAttachment.id == file_id)
         .first()
     )
-    if latest is None:
+    if latest is None or latest.workspace_id != workspace_id:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="الملف غير موجود",
+            detail="الملف غير موجود أو تغير نطاقه أثناء إعادة الفهرسة",
         )
 
     try:
@@ -1028,7 +1415,15 @@ async def index_image_for_rag(
     # connection before remote object storage and the vision provider.
     commit_and_release_connection(db)
     try:
-        reply, indexed_chunks = await index_image_file(attachment, db, model)
+        reply, indexed_chunks = await index_image_file(
+            attachment, db, model, reader_user_id=current_user.id
+        )
+    except FileUnavailableError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="الملف غير موجود أو لم تعد لديك صلاحية الوصول إليه",
+        ) from exc
     except (FileNotFoundError, ValueError) as exc:
         db.rollback()
         raise HTTPException(
@@ -1143,6 +1538,9 @@ def delete_file(
             file_attachment_id=attachment.id,
         )
         attachment.deletion_status = "deletion_pending"
+        # Advance the resource epoch in the same transaction as the durable
+        # delete intent. Existing reader heartbeats are fenced after commit.
+        advance_file_read_fence(db, attachment.id)
         db.add(
             AuditLog(
                 user_id=current_user.id,

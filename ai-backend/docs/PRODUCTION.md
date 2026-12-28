@@ -124,6 +124,9 @@ docker compose -f docker-compose.prod.yml exec -e CONFIRM_RESTORE=YES -T db \\
 - `S3_REGION`
 - `S3_ACCESS_KEY_ID`
 - `S3_SECRET_ACCESS_KEY`
+- `S3_CREDENTIAL_VERSION_REF` — تسمية إصدار غير سرية تديرها أنت (مثل `b2-app-key-2026-12`). غيّرها عند تدوير المفاتيح؛ لا تضع المفتاح أو السر نفسه في هذا المتغير.
+
+غياب `S3_CREDENTIAL_VERSION_REF` يمنع عمليات S3 الجديدة من الكتابة. كل تدوير ينتج Storage Profile جديداً؛ لا تُنسب الملفات القديمة تلقائياً إلى الإصدار الجديد، وتظل عمليات القراءة/التنظيف ذات المصدر غير المعروف موقوفة حتى التسوية. لا تُجرِ Migration أو تدويراً إنتاجياً قبل خطة ترحيل موثقة.
 
 يستخدم العميل AWS Signature Version 4 ويتحقق من الوصول إلى الـ bucket عبر `head_bucket`.
 

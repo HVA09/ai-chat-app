@@ -15,7 +15,7 @@ import mimetypes
 import re
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
@@ -34,6 +34,21 @@ _EXTERNAL_URL_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.IGNORECASE)
 class PreviewArtifactError(RuntimeError):
     """Raised when a built artifact cannot be published or served safely."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        storage_profile_id: str | None = None,
+        cleanup_object_keys: tuple[str, ...] = (),
+        storage_binding: dict | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.storage_profile_id = storage_profile_id
+        self.cleanup_object_keys = cleanup_object_keys
+        # Process-local credentials are carried only for immediate compensation;
+        # never persist or expose this mapping in logs or representations.
+        self.storage_binding = storage_binding
+
 
 @dataclass(frozen=True)
 class PublishedPreview:
@@ -43,6 +58,8 @@ class PublishedPreview:
     entrypoint: str
     file_paths: tuple[str, ...]
     size_bytes: int
+    storage_profile_id: str
+    storage_binding: dict | None = field(default=None, repr=False, compare=False)
 
 
 def _safe_zip_path(name: str) -> str:
@@ -108,7 +125,25 @@ def _object_key(project_id: int, artifact_id: str, path: str) -> str:
 def publish_preview_artifact(
     project_id: int,
     build: PreviewBuildResponse,
+    *,
+    storage_profile_id: str,
 ) -> PublishedPreview:
+    if not storage_profile_id:
+        raise PreviewArtifactError("هوية التخزين غير محددة قبل النشر.")
+    from app.services.storage_profiles import capture_active_storage_binding
+
+    def capture_verified_binding() -> dict:
+        try:
+            active_id, binding = capture_active_storage_binding()
+        except Exception as exc:
+            raise PreviewArtifactError(
+                "تعذر التقاط إعداد التخزين للنشر بأمان."
+            ) from exc
+        if active_id != storage_profile_id:
+            raise PreviewArtifactError(
+                "تغير إعداد التخزين بعد التقاط الهوية؛ أوقفنا النشر لمنع خلط الملفات."
+            )
+        return binding
     try:
         artifact = base64.b64decode(build.artifact_base64, validate=True)
     except Exception as exc:
@@ -156,15 +191,26 @@ def publish_preview_artifact(
     ):
         raise PreviewArtifactError("نقطة الدخول ليست ضمن المسارات المسموح بها.")
 
+    attempted_object_keys: list[str] = []
+    binding: dict | None = None
     try:
+        # Capture once and reuse this exact target for every object in this artifact.
+        binding = capture_verified_binding()
         for path, (content, content_type) in files.items():
-            put_bytes(
-                content,
-                _object_key(project_id, artifact_id, path),
-                content_type,
-            )
-    except StorageError as exc:
-        raise PreviewArtifactError("تعذر نشر artifact المعاينة.") from exc
+            object_key = _object_key(project_id, artifact_id, path)
+            # Include the current key too: a provider error may be returned after
+            # the remote side has accepted some or all of the object.
+            attempted_object_keys.append(object_key)
+            put_bytes(content, object_key, content_type, binding=binding)
+    except PreviewArtifactError:
+        raise
+    except Exception as exc:
+        raise PreviewArtifactError(
+            "تعذر نشر artifact المعاينة.",
+            storage_profile_id=storage_profile_id,
+            cleanup_object_keys=tuple(attempted_object_keys),
+            storage_binding=binding,
+        ) from exc
 
     artifact_root = entrypoint.rsplit("/", 1)[0] if "/" in entrypoint else ""
     token, expires_at = issue_preview_token(project_id, artifact_id, artifact_root)
@@ -175,13 +221,35 @@ def publish_preview_artifact(
         entrypoint=entrypoint,
         file_paths=tuple(sorted(files)),
         size_bytes=len(artifact),
+        storage_profile_id=storage_profile_id,
+        storage_binding=binding,
     )
 
 
-def read_preview_file(project_id: int, artifact_id: str, path: str) -> tuple[bytes, str]:
+def read_preview_file(
+    project_id: int,
+    artifact_id: str,
+    path: str,
+    *,
+    storage_profile_id: str | None,
+) -> tuple[bytes, str]:
     safe_path = _safe_zip_path(path)
+    if not storage_profile_id:
+        raise PreviewArtifactError("Preview artifact storage provenance is unresolved")
+    from app.services.storage_profiles import capture_active_storage_binding
+
     try:
-        content = get_bytes(_object_key(project_id, artifact_id, safe_path), max_bytes=settings.PREVIEW_MAX_ARTIFACT_BYTES)
+        active_profile_id, binding = capture_active_storage_binding()
+    except Exception as exc:
+        raise PreviewArtifactError("Preview storage binding is unavailable") from exc
+    if active_profile_id != storage_profile_id:
+        raise PreviewArtifactError("Preview storage binding is not active on this worker")
+    try:
+        content = get_bytes(
+            _object_key(project_id, artifact_id, safe_path),
+            max_bytes=settings.PREVIEW_MAX_ARTIFACT_BYTES,
+            binding=binding,
+        )
     except StorageError as exc:
         raise PreviewArtifactError("تعذر قراءة artifact المعاينة.") from exc
     content_type = mimetypes.guess_type(safe_path)[0] or "application/octet-stream"

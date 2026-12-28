@@ -1,4 +1,5 @@
 """اختبارات ربط الملفات بالمحادثات."""
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from app.config import settings as app_settings
@@ -140,10 +141,20 @@ def test_uploaded_text_file_flows_through_download_and_chat_context(
 ):
     """Exercise one real API flow from upload through retrieval as chat context."""
     from app.routers import files as files_router
+    from app.models.file_attachment import extracted_text_fingerprint
 
     mock_reply = AsyncMock(return_value=AIReply(text="تم تحليل الملف"))
     monkeypatch.setattr(chat_router_module, "get_ai_reply", mock_reply)
-    monkeypatch.setattr(files_router, "index_file_chunks", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr(
+        files_router,
+        "_prepare_upload_index",
+        lambda attachment: SimpleNamespace(
+            text_fingerprint=extracted_text_fingerprint(attachment.extracted_text),
+            chunks=(),
+            embeddings=(),
+        ),
+    )
+    monkeypatch.setattr(files_router, "persist_file_index", lambda *_args: 0)
 
     async def no_semantic_results(*_args, **_kwargs):
         return []

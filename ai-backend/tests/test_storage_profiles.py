@@ -56,6 +56,7 @@ def test_get_or_create_active_profile_uses_s3_identity_without_secret_values(mon
     monkeypatch.setattr(settings, "S3_REGION", "us-east-1")
     monkeypatch.setattr(settings, "S3_ACCESS_KEY_ID", "do-not-persist-access")
     monkeypatch.setattr(settings, "S3_SECRET_ACCESS_KEY", "do-not-persist-secret")
+    monkeypatch.setenv("S3_CREDENTIAL_VERSION_REF", "credential-version-2026-12")
     monkeypatch.setattr(storage_profiles, "_s3_enabled", lambda: True)
     db = MagicMock()
     profile = MagicMock()
@@ -64,6 +65,7 @@ def test_get_or_create_active_profile_uses_s3_identity_without_secret_values(mon
     assert storage_profiles.get_or_create_active_storage_profile(db) is profile
     params = db.execute.call_args.args[0].compile().params
     assert params["provider"] == "s3"
+    assert params["credential_version_ref"] == "credential-version-2026-12"
     assert params["bucket"] == "private-bucket"
     assert params["endpoint_url"] == "https://objects.example.test/s3"
     assert "do-not-persist-access" not in repr(params)
@@ -124,3 +126,58 @@ def test_concurrent_profile_creation_converges_to_one_postgres_row(
                 StorageProfile.root_path == str(tmp_path / "concurrent-profile")
             ).delete(synchronize_session=False)
             session.commit()
+
+
+def test_s3_profile_requires_non_secret_credential_version_ref(monkeypatch):
+    monkeypatch.setattr(settings, "S3_BUCKET", "private-bucket")
+    monkeypatch.setattr(settings, "S3_ENDPOINT_URL", "https://objects.example.test/s3")
+    monkeypatch.setattr(settings, "S3_REGION", "us-east-1")
+    monkeypatch.delenv("S3_CREDENTIAL_VERSION_REF", raising=False)
+    monkeypatch.setattr(storage_profiles, "_s3_enabled", lambda: True)
+
+    with pytest.raises(RuntimeError, match="S3_CREDENTIAL_VERSION_REF is required"):
+        storage_profiles.active_storage_profile_identity()
+
+
+def test_s3_credential_version_rotation_changes_binding_id(monkeypatch):
+    monkeypatch.setattr(settings, "S3_BUCKET", "private-bucket")
+    monkeypatch.setattr(settings, "S3_ENDPOINT_URL", "https://objects.example.test/s3")
+    monkeypatch.setattr(settings, "S3_REGION", "us-east-1")
+    monkeypatch.setattr(storage_profiles, "_s3_enabled", lambda: True)
+
+    monkeypatch.setenv("S3_CREDENTIAL_VERSION_REF", "rotation-a")
+    first_id, first_identity = storage_profiles.active_storage_profile_identity()
+    monkeypatch.setenv("S3_CREDENTIAL_VERSION_REF", "rotation-b")
+    second_id, second_identity = storage_profiles.active_storage_profile_identity()
+
+    assert first_id != second_id
+    assert first_identity["credential_version_ref"] == "rotation-a"
+    assert second_identity["credential_version_ref"] == "rotation-b"
+
+
+def test_local_profile_identity_remains_stable_for_legacy_rows(monkeypatch, tmp_path):
+    import hashlib
+    import json
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", tmp_path)
+    monkeypatch.setattr(storage_profiles, "_s3_enabled", lambda: False)
+
+    profile_id, identity = storage_profiles.active_storage_profile_identity()
+    legacy_identity = {
+        "provider": "local",
+        "bucket": None,
+        "endpoint_url": None,
+        "region": None,
+        "root_path": str(tmp_path),
+        "credential_ref": None,
+    }
+    expected = hashlib.sha256(
+        json.dumps(
+            legacy_identity,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+    assert profile_id == expected
+    assert "credential_version_ref" not in identity

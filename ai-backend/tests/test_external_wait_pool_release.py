@@ -15,6 +15,7 @@ from app.database import Base
 from app.models.oauth_connection import OAuthConnection
 from app.models.plan import Plan
 from app.models.project_file import ProjectFile
+from app.models.storage_profile import StorageProfile
 from app.models.subscription import Subscription, SubscriptionStatus
 from app.models.user import User
 from app.routers import billing as billing_router
@@ -321,7 +322,7 @@ def test_project_preview_releases_pool_before_external_builder_wait(
     engine, sessions = _pool_database(
         tmp_path,
         "project-preview",
-        [ProjectFile.__table__],
+        [ProjectFile.__table__, StorageProfile.__table__],
     )
     with sessions() as seed:
         seed.add(

@@ -2,9 +2,25 @@
 اختبارات المرحلة السادسة: رفع الملفات وإدارتها
 """
 
+from types import SimpleNamespace
+
 import pytest
 from app.config import settings as app_settings
+from app.models.file_attachment import extracted_text_fingerprint
 from app.routers import files as files_router
+
+
+def _prepared_index(text):
+    return SimpleNamespace(text_fingerprint=extracted_text_fingerprint(text))
+
+
+def _patch_noop_upload_index(monkeypatch):
+    monkeypatch.setattr(
+        files_router,
+        "_prepare_upload_index",
+        lambda attachment: _prepared_index(attachment.extracted_text),
+    )
+    monkeypatch.setattr(files_router, "persist_file_index", lambda *_args: 0)
 
 
 def _register_and_login(client, email="files@example.com", password="StrongPass123"):
@@ -26,7 +42,7 @@ def _disable_object_storage(monkeypatch):
         monkeypatch.setattr(app_settings, name, "")
 
 
-def test_upload_file_success(client, tmp_path, monkeypatch):
+def test_upload_file_success(client, tmp_path, monkeypatch, db_session):
     monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
     token = _register_and_login(client)
     headers = {"Authorization": f"Bearer {token}"}
@@ -36,6 +52,58 @@ def test_upload_file_success(client, tmp_path, monkeypatch):
     assert body["original_filename"] == "test.png"
     assert body["content_type"] == "image/png"
     assert body["size_bytes"] == len(b"\x89PNG\r\n\x1a\n" + b"fake")
+    from app.models.upload_lease import UploadLease
+
+    lease = db_session.query(UploadLease).filter(
+        UploadLease.attachment_id == body["id"]
+    ).one()
+    assert lease.status == "committed"
+    assert lease.account_user_id == lease.user_id
+    assert lease.storage_profile_id is not None
+
+
+def test_upload_uses_captured_storage_root_when_global_setting_changes(
+    client, tmp_path, monkeypatch
+):
+    captured_root = tmp_path / "captured-root"
+    changed_root = tmp_path / "changed-root"
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(captured_root))
+    original_capture = files_router.capture_active_storage_binding
+    captured = []
+    writes = []
+
+    def capture_then_change_global_root():
+        profile_id, binding = original_capture()
+        captured.append((profile_id, dict(binding)))
+        monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(changed_root))
+        return profile_id, binding
+
+    def record_put(path, object_key, content_type, *, binding=None):
+        writes.append((path, object_key, content_type, dict(binding or {})))
+
+    monkeypatch.setattr(
+        files_router, "capture_active_storage_binding", capture_then_change_global_root
+    )
+    monkeypatch.setattr(files_router, "put_file", record_put)
+
+    token = _register_and_login(client, "captured-storage-root@example.com")
+    response = client.post(
+        "/files/upload",
+        files={"file": ("bound.png", b"\x89PNG\r\n\x1a\n" + b"bound", "image/png")},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 201, response.text
+    assert len(captured) == 1
+    assert len(writes) == 1
+    path, object_key, content_type, binding = writes[0]
+    assert str(path).startswith(str(captured_root))
+    assert path.exists()
+    assert binding["root_path"] == str(captured_root)
+    assert object_key.startswith("users/")
+    assert content_type == "image/png"
+    assert not changed_root.exists()
+
 
 
 
@@ -45,17 +113,23 @@ def test_upload_lock_failure_attempts_cleanup_without_masking_original_error(
     monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
     events = []
 
+    lock_calls = 0
+
     def fail_user_lock(_db, _user_id):
+        nonlocal lock_calls
+        lock_calls += 1
+        if lock_calls == 1:
+            return True
         raise RuntimeError("user lock query failed")
 
-    def fake_put_file(_path, object_key, _content_type):
+    def fake_put_file(_path, object_key, _content_type, **_kwargs):
         events.append(("stored", object_key))
 
     from types import SimpleNamespace
     from app.services.storage import StorageError
 
-    def fail_cleanup(_object_key, _fallback_path):
-        events.append(("cleanup_failed", None))
+    def fail_cleanup(_object_key, _fallback_path, *, binding=None):
+        events.append(("cleanup_failed", binding is not None))
         raise StorageError("storage cleanup unavailable")
 
     monkeypatch.setattr(files_router, "lock_user_for_update", fail_user_lock)
@@ -64,13 +138,23 @@ def test_upload_lock_failure_attempts_cleanup_without_masking_original_error(
     monkeypatch.setattr(
         files_router,
         "enqueue_upload_cleanup_intent",
-        lambda *_args, **_kwargs: SimpleNamespace(id="intent-1", status="pending"),
+        lambda *_args, **_kwargs: SimpleNamespace(
+            id="intent-1",
+            status="pending",
+            storage_profile_id=_kwargs.get("storage_profile_id"),
+        ),
     )
     monkeypatch.setattr(
         files_router,
         "record_upload_cleanup_attempt",
         lambda *_args, **_kwargs: events.append(("outbox", None)),
     )
+    monkeypatch.setattr(
+        files_router,
+        "enqueue_file_storage_cleanup",
+        lambda *_args, **_kwargs: events.append(("outbox_enqueued", None)),
+    )
+    monkeypatch.setattr(files_router, "dispatch_storage_cleanup", lambda: None)
 
     token = _register_and_login(client, "upload-lock-failure@example.com")
     headers = {"Authorization": f"Bearer {token}"}
@@ -82,7 +166,7 @@ def test_upload_lock_failure_attempts_cleanup_without_masking_original_error(
             headers=headers,
         )
 
-    assert [event[0] for event in events] == ["stored", "cleanup_failed", "outbox"]
+    assert [event[0] for event in events] == ["stored", "cleanup_failed", "outbox", "outbox_enqueued"]
 
 
 def test_upload_releases_db_before_storage_and_embedding_io(client, tmp_path, monkeypatch):
@@ -100,9 +184,10 @@ def test_upload_releases_db_before_storage_and_embedding_io(client, tmp_path, mo
     )
     monkeypatch.setattr(
         files_router,
-        "index_file_chunks",
-        lambda _db, _file: (events.append("embedding") or 1),
+        "_prepare_upload_index",
+        lambda attachment: (events.append("embedding") or _prepared_index(attachment.extracted_text)),
     )
+    monkeypatch.setattr(files_router, "persist_file_index", lambda *_args: 1)
 
     token = _register_and_login(client, "upload-release@example.com")
     response = client.post(
@@ -112,7 +197,7 @@ def test_upload_releases_db_before_storage_and_embedding_io(client, tmp_path, mo
     )
 
     assert response.status_code == 201
-    assert events == ["release", "storage", "release", "embedding"]
+    assert events == ["release", "release", "storage", "release", "embedding"]
 
 
 def test_upload_rejects_unsupported_type(client, tmp_path, monkeypatch):
@@ -391,6 +476,135 @@ def test_upload_file_to_project_and_list(client, db_session, tmp_path, monkeypat
 
 
 
+def test_project_upload_requires_project_edit_permission(
+    client, db_session, tmp_path, monkeypatch
+):
+    from app.models.project import WorkspaceProject
+    from app.models.project_member import ProjectMember, ProjectMemberRole
+    from app.models.user import User
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+    owner_token = _register_and_login(client, "project-upload-acl-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    owner = db_session.query(User).filter_by(
+        email="project-upload-acl-owner@example.com"
+    ).one()
+    workspace = owner.owned_workspaces[0]
+    project_id = client.post(
+        "/projects",
+        json={"workspace_id": workspace.id, "name": "Upload ACL"},
+        headers=owner_headers,
+    ).json()["id"]
+
+    member_token = _register_and_login(client, "project-upload-acl-viewer@example.com")
+    member = db_session.query(User).filter_by(
+        email="project-upload-acl-viewer@example.com"
+    ).one()
+    db_session.add(
+        WorkspaceMember(
+            workspace_id=workspace.id,
+            user_id=member.id,
+            role=WorkspaceRole.member,
+        )
+    )
+    db_session.add(
+        ProjectMember(
+            project_id=project_id,
+            user_id=member.id,
+            role=ProjectMemberRole.viewer,
+        )
+    )
+    db_session.commit()
+
+    storage_calls = []
+    monkeypatch.setattr(
+        files_router,
+        "put_file",
+        lambda *_args, **_kwargs: storage_calls.append("put"),
+    )
+    response = client.post(
+        "/files/upload",
+        params={"project_id": project_id},
+        files={"file": ("viewer.txt", b"viewer must not upload", "text/plain")},
+        headers={"Authorization": f"Bearer {member_token}"},
+    )
+
+    assert response.status_code == 403
+    assert storage_calls == []
+
+
+def test_project_upload_rechecks_edit_permission_after_storage_io(
+    client, db_session, tmp_path, monkeypatch
+):
+    from app.models.project_member import ProjectMember, ProjectMemberRole
+    from app.models.user import User
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+    owner_token = _register_and_login(client, "project-upload-revoke-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    owner = db_session.query(User).filter_by(
+        email="project-upload-revoke-owner@example.com"
+    ).one()
+    workspace = owner.owned_workspaces[0]
+    project_id = client.post(
+        "/projects",
+        json={"workspace_id": workspace.id, "name": "Upload revoke"},
+        headers=owner_headers,
+    ).json()["id"]
+
+    member_token = _register_and_login(client, "project-upload-revoke-editor@example.com")
+    member = db_session.query(User).filter_by(
+        email="project-upload-revoke-editor@example.com"
+    ).one()
+    db_session.add(
+        WorkspaceMember(
+            workspace_id=workspace.id,
+            user_id=member.id,
+            role=WorkspaceRole.member,
+        )
+    )
+    project_member = ProjectMember(
+        project_id=project_id,
+        user_id=member.id,
+        role=ProjectMemberRole.editor,
+    )
+    db_session.add(project_member)
+    db_session.commit()
+
+    events = []
+
+    def downgrade_during_storage(_path, _object_key, _content_type, **_kwargs):
+        # The route has released its DB connection before object storage I/O.
+        # Simulate a committed ACL downgrade before finalization reacquires locks.
+        db_session.query(ProjectMember).filter(
+            ProjectMember.project_id == project_id,
+            ProjectMember.user_id == member.id,
+        ).update(
+            {ProjectMember.role: ProjectMemberRole.viewer},
+            synchronize_session=False,
+        )
+        db_session.commit()
+        events.append("stored")
+
+    monkeypatch.setattr(files_router, "put_file", downgrade_during_storage)
+    monkeypatch.setattr(
+        files_router,
+        "delete_stored_file",
+        lambda *_args, **_kwargs: events.append("cleanup"),
+    )
+    response = client.post(
+        "/files/upload",
+        params={"project_id": project_id},
+        files={"file": ("revoked.txt", b"permission revoked during upload", "text/plain")},
+        headers={"Authorization": f"Bearer {member_token}"},
+    )
+
+    assert response.status_code == 403
+    assert events == ["stored", "cleanup"]
+
+
 def test_project_upload_revalidates_project_after_storage_io(
     client, db_session, tmp_path, monkeypatch
 ):
@@ -415,7 +629,7 @@ def test_project_upload_revalidates_project_after_storage_io(
 
     objects = {}
 
-    def fake_put_file(path, object_key, content_type):
+    def fake_put_file(path, object_key, content_type, **_kwargs):
         objects[object_key] = path.read_bytes()
         # Simulate the project disappearing while the upload is doing external
         # storage I/O, after its initial authorization check.
@@ -424,7 +638,7 @@ def test_project_upload_revalidates_project_after_storage_io(
         ).delete(synchronize_session=False)
         db_session.commit()
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
@@ -549,11 +763,12 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
         ("S3_SECRET_ACCESS_KEY", "test-secret-key"),
     ):
         monkeypatch.setattr(app_settings, name, value)
+    monkeypatch.setenv("S3_CREDENTIAL_VERSION_REF", "test-credential-version")
 
     objects = {}
     operations = []
 
-    def fake_put_file(path, object_key, content_type):
+    def fake_put_file(path, object_key, content_type, **_kwargs):
         objects[object_key] = path.read_bytes()
         operations.append(("put", object_key, content_type))
 
@@ -564,7 +779,7 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
         except KeyError as exc:
             raise FileNotFoundError(object_key) from exc
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         operations.append(("delete", object_key))
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
@@ -573,7 +788,7 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
     monkeypatch.setattr(files_router, "open_file", fake_open_file)
     monkeypatch.setattr(files_router, "delete_stored_file", fake_delete_file)
     monkeypatch.setattr(files_router, "dispatch_storage_cleanup", lambda: None)
-    monkeypatch.setattr(files_router, "index_file_chunks", lambda db, file: 0)
+    _patch_noop_upload_index(monkeypatch)
 
     token = _register_and_login(client, "remote-storage-roundtrip@example.com")
     headers = {"Authorization": f"Bearer {token}"}
@@ -588,6 +803,7 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
     file_id = uploaded.json()["id"]
     attachment = db_session.get(FileAttachment, file_id)
     assert attachment is not None
+    assert attachment.storage_profile_id is not None
     object_key = attachment.object_key
     assert object_key in objects
     assert objects[object_key] == original_bytes
@@ -597,9 +813,36 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
     local_path = tmp_path / str(attachment.user_id) / attachment.stored_filename
     local_path.unlink()
 
+    from sqlalchemy.orm import Session
+
+    from app.services import file_read_leases
+
+    # The db_session fixture deliberately keeps an outer transaction open.
+    # A normal SessionLocal connection cannot see the lease inserted inside
+    # that uncommitted transaction; bind the release session to the same test
+    # connection while preserving a separate SQLAlchemy Session/savepoint.
+    monkeypatch.setattr(
+        file_read_leases,
+        "SessionLocal",
+        lambda: Session(
+            bind=db_session.connection(),
+            join_transaction_mode="create_savepoint",
+        ),
+    )
+
+    release_calls = []
+    original_release = file_read_leases.release_file_read_lease
+
+    def track_release(lease_id, **kwargs):
+        release_calls.append((str(lease_id), dict(kwargs)))
+        return original_release(lease_id, **kwargs)
+
+    monkeypatch.setattr(file_read_leases, "release_file_read_lease", track_release)
+
     downloaded = client.get(f"/files/{file_id}", headers=headers)
     assert downloaded.status_code == 200
     assert downloaded.content == original_bytes
+    assert release_calls, "stream finalization did not invoke release_file_read_lease"
 
     deleted = client.delete(f"/files/{file_id}", headers=headers)
     assert deleted.status_code == 204
@@ -607,6 +850,25 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
     attachment = db_session.get(FileAttachment, file_id)
     assert attachment is not None
     assert attachment.deletion_status == "deletion_pending"
+    from app.models.file_attachment_read_lease import (
+        FileAttachmentReadLease,
+        FileReadLeaseFenceCounter,
+    )
+    fence = db_session.get(FileReadLeaseFenceCounter, file_id)
+    assert fence is not None
+    assert fence.generation == 2
+    released_leases = (
+        db_session.query(FileAttachmentReadLease)
+        .filter(FileAttachmentReadLease.file_attachment_id == file_id)
+        .all()
+    )
+    assert released_leases
+    assert all(lease.status == "released" for lease in released_leases), [
+        (lease.id, lease.status, lease.unresolved_reason, lease.close_evidence)
+        for lease in released_leases
+    ]
+    assert all(lease.fencing_token == 1 for lease in released_leases)
+
     from app.models.storage_cleanup_outbox import StorageCleanupOutbox
     intent = (
         db_session.query(StorageCleanupOutbox)
@@ -640,13 +902,14 @@ def test_upload_failure_cleans_partial_file_and_allows_retry(
         ("S3_SECRET_ACCESS_KEY", "test-secret-key"),
     ):
         monkeypatch.setattr(app_settings, name, value)
+    monkeypatch.setenv("S3_CREDENTIAL_VERSION_REF", "test-credential-version")
 
     payload = b"file content that should survive a successful retry"
     attempts = 0
     objects = {}
     operations = []
 
-    def fake_put_file(path, object_key, content_type):
+    def fake_put_file(path, object_key, content_type, **_kwargs):
         nonlocal attempts
         attempts += 1
         assert path.read_bytes() == payload
@@ -665,9 +928,14 @@ def test_upload_failure_cleans_partial_file_and_allows_retry(
         except KeyError as exc:
             raise FileNotFoundError(object_key) from exc
 
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
+        objects.pop(object_key, None)
+        fallback_path.unlink(missing_ok=True)
+
     monkeypatch.setattr(files_router, "put_file", fake_put_file)
     monkeypatch.setattr(files_router, "open_file", fake_open_file)
-    monkeypatch.setattr(files_router, "index_file_chunks", lambda db, file: 0)
+    monkeypatch.setattr(files_router, "delete_stored_file", fake_delete_file)
+    _patch_noop_upload_index(monkeypatch)
     token = _register_and_login(client, "files-storage-failure@example.com")
     headers = {"Authorization": f"Bearer {token}"}
     upload = {"file": ("retry-me.txt", payload, "text/plain")}
@@ -686,6 +954,12 @@ def test_upload_failure_cleans_partial_file_and_allows_retry(
         == 0
     )
     assert not any(path.is_file() for path in tmp_path.rglob("*"))
+    from app.models.upload_cleanup_intent import UploadCleanupIntent
+    failed_intent = db_session.query(UploadCleanupIntent).filter(
+        UploadCleanupIntent.user_id == user.id
+    ).one()
+    assert failed_intent.status == "completed"
+    assert failed_intent.storage_profile_id is not None
 
     retried = client.post("/files/upload", files=upload, headers=headers)
     assert retried.status_code == 201
@@ -797,18 +1071,18 @@ def test_personal_upload_cannot_orphan_object_during_account_deletion(
     upload_errors = []
     delete_errors = []
 
-    def fake_put_file(path, object_key, _content_type):
+    def fake_put_file(path, object_key, _content_type, **_kwargs):
         payload = path.read_bytes()
         put_started.set()
         if delete_before_object_write and not allow_object_write.wait(10):
             raise AssertionError("account deletion did not finish before object write")
         objects[object_key] = payload
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
-    def fake_delete_user_objects(_user_id):
+    def fake_delete_user_objects(_user_id, **_kwargs):
         objects.clear()
 
     # Account deletion now commits a durable outbox row; run the real worker
@@ -822,6 +1096,11 @@ def test_personal_upload_cannot_orphan_object_during_account_deletion(
     monkeypatch.setattr(storage_service, "delete_user_objects", fake_delete_user_objects)
     monkeypatch.setattr(
         users_router,
+        "dispatch_storage_cleanup",
+        lambda: tasks._run_storage_cleanup_outbox_batch(),
+    )
+    monkeypatch.setattr(
+        files_router,
         "dispatch_storage_cleanup",
         lambda: tasks._run_storage_cleanup_outbox_batch(),
     )
@@ -1086,20 +1365,20 @@ def test_personal_upload_indexing_cannot_outlive_account_deletion(
     upload_errors = []
     deletion_errors = []
     indexed_file_ids = []
-    original_index = files_router.index_file_chunks
+    original_prepare = files_router._prepare_upload_index
 
-    def fake_put_file(path, object_key, _content_type):
+    def fake_put_file(path, object_key, _content_type, **_kwargs):
         objects[object_key] = path.read_bytes()
 
-    def fake_delete_user_objects(_user_id):
+    def fake_delete_user_objects(_user_id, **_kwargs):
         objects.clear()
 
-    def delayed_index(db, attachment):
+    def delayed_prepare(attachment):
         indexed_file_ids.append(attachment.id)
         indexing_started.set()
         if not allow_indexing.wait(10):
             raise AssertionError("test did not release the embedding/indexing phase")
-        return original_index(db, attachment)
+        return original_prepare(attachment)
 
     from app import tasks
     from app.services import storage as storage_service
@@ -1111,7 +1390,7 @@ def test_personal_upload_indexing_cannot_outlive_account_deletion(
         "dispatch_storage_cleanup",
         lambda: tasks._run_storage_cleanup_outbox_batch(),
     )
-    monkeypatch.setattr(files_router, "index_file_chunks", delayed_index)
+    monkeypatch.setattr(files_router, "_prepare_upload_index", delayed_prepare)
     monkeypatch.setattr(
         rag_service,
         "embed_documents_sync",
@@ -1249,17 +1528,17 @@ def test_personal_upload_embedding_failure_after_account_deletion_is_clean_404(
     indexed_file_ids = []
     upload_audit_attempts = []
 
-    def fake_put_file(path, object_key, _content_type):
+    def fake_put_file(path, object_key, _content_type, **_kwargs):
         objects[object_key] = path.read_bytes()
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
-    def fake_delete_user_objects(_user_id):
+    def fake_delete_user_objects(_user_id, **_kwargs):
         objects.clear()
 
-    def fail_index_after_delete(_db, attachment):
+    def fail_prepare_after_delete(attachment):
         indexed_file_ids.append(attachment.id)
         indexing_started.set()
         if not allow_indexing_failure.wait(10):
@@ -1277,7 +1556,7 @@ def test_personal_upload_embedding_failure_after_account_deletion_is_clean_404(
         "dispatch_storage_cleanup",
         lambda: tasks._run_storage_cleanup_outbox_batch(),
     )
-    monkeypatch.setattr(files_router, "index_file_chunks", fail_index_after_delete)
+    monkeypatch.setattr(files_router, "_prepare_upload_index", fail_prepare_after_delete)
     monkeypatch.setattr(
         files_router,
         "log_event",
@@ -1436,7 +1715,7 @@ def test_project_upload_finalization_waits_for_project_deletion_on_postgres(
 
     deletion_thread = Thread(target=delete_project_during_upload, daemon=True)
 
-    def fake_put_file(path, object_key, content_type):
+    def fake_put_file(path, object_key, content_type, **_kwargs):
         objects[object_key] = path.read_bytes()
         # Start deletion only after upload has passed initial authorization and
         # reached external storage I/O, with its database connection released.
@@ -1444,7 +1723,7 @@ def test_project_upload_finalization_waits_for_project_deletion_on_postgres(
         if not delete_finished.wait(10):
             raise AssertionError("project deletion did not finish during storage I/O")
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
@@ -1513,10 +1792,10 @@ def test_upload_rechecks_file_count_quota_after_account_lock(
     monkeypatch.setattr(app_settings, "MAX_FILES_PER_USER", 1)
     objects = {}
 
-    def fake_put_file(path, object_key, _content_type):
+    def fake_put_file(path, object_key, _content_type, **_kwargs):
         objects[object_key] = path.read_bytes()
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
@@ -1596,11 +1875,11 @@ def test_concurrent_uploads_cannot_exceed_account_quota_on_postgres(
     upload_results = []
     upload_errors = []
 
-    def fake_put_file(local_path, object_key, _content_type):
+    def fake_put_file(local_path, object_key, _content_type, **_kwargs):
         storage_barrier.wait(timeout=10)
         objects[object_key] = local_path.read_bytes()
 
-    def fake_delete_file(object_key, fallback_path):
+    def fake_delete_file(object_key, fallback_path, **_kwargs):
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
@@ -1863,3 +2142,311 @@ def test_concurrent_delete_requests_create_one_outbox_intent_on_postgres(
         with session_factory() as cleanup:
             cleanup.query(User).filter(User.id == user_id).delete()
             cleanup.commit()
+
+
+def test_project_upload_does_not_persist_embeddings_after_acl_revocation(
+    client, db_session, tmp_path, monkeypatch
+):
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.project_member import ProjectMember, ProjectMemberRole
+    from app.models.user import User
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    if engine.dialect.name != "postgresql":
+        pytest.skip("Independent PostgreSQL sessions are required for ACL race proof")
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    from app.database import get_db
+    from app.main import app
+
+    def committed_session_override():
+        session = session_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    # The independent ACL writer must see committed setup rows. The default
+    # db_session fixture uses an outer SAVEPOINT invisible to other connections.
+    app.dependency_overrides[get_db] = committed_session_override
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+    owner_token = _register_and_login(client, "project-index-race-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    with session_factory() as setup_session:
+        owner = setup_session.query(User).filter_by(
+            email="project-index-race-owner@example.com"
+        ).one()
+        workspace_id = owner.owned_workspaces[0].id
+    project_id = client.post(
+        "/projects",
+        json={"workspace_id": workspace_id, "name": "Index ACL Race"},
+        headers=owner_headers,
+    ).json()["id"]
+
+    editor_token = _register_and_login(client, "project-index-race-editor@example.com")
+    with session_factory() as setup_session:
+        editor = setup_session.query(User).filter_by(
+            email="project-index-race-editor@example.com"
+        ).one()
+        editor_id = editor.id
+    with session_factory() as setup_session:
+        setup_session.add(
+            WorkspaceMember(
+                workspace_id=workspace_id,
+                user_id=editor_id,
+                role=WorkspaceRole.member,
+            )
+        )
+        setup_session.add(
+            ProjectMember(
+                project_id=project_id,
+                user_id=editor_id,
+                role=ProjectMemberRole.editor,
+            )
+        )
+        setup_session.commit()
+
+    def revoke_during_embedding(attachment):
+        with session_factory() as acl_session:
+            changed = acl_session.query(ProjectMember).filter(
+                ProjectMember.project_id == project_id,
+                ProjectMember.user_id == editor_id,
+            ).update(
+                {ProjectMember.role: ProjectMemberRole.viewer},
+                synchronize_session=False,
+            )
+            assert changed == 1, "project revocation must affect one committed row"
+            acl_session.commit()
+        return _prepared_index(attachment.extracted_text)
+
+    persisted = []
+    monkeypatch.setattr(files_router, "put_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        files_router, "_prepare_upload_index", revoke_during_embedding
+    )
+    monkeypatch.setattr(
+        files_router,
+        "persist_file_index",
+        lambda *_args: persisted.append("persisted") or 1,
+    )
+
+    response = client.post(
+        "/files/upload",
+        params={"project_id": project_id},
+        files={"file": ("race.txt", b"content requiring embeddings", "text/plain")},
+        headers={"Authorization": f"Bearer {editor_token}"},
+    )
+
+    assert response.status_code == 403
+    assert persisted == []
+
+
+def test_workspace_upload_does_not_persist_embeddings_after_membership_removal(
+    client, db_session, tmp_path, monkeypatch
+):
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.user import User
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    if engine.dialect.name != "postgresql":
+        pytest.skip("Independent PostgreSQL sessions are required for ACL race proof")
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    from app.database import get_db
+    from app.main import app
+
+    def committed_session_override():
+        session = session_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    # The independent ACL writer must see committed setup rows. The default
+    # db_session fixture uses an outer SAVEPOINT invisible to other connections.
+    app.dependency_overrides[get_db] = committed_session_override
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+
+    owner_token = _register_and_login(client, "workspace-index-race-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    with session_factory() as setup_session:
+        owner = setup_session.query(User).filter_by(
+            email="workspace-index-race-owner@example.com"
+        ).one()
+        workspace_id = owner.owned_workspaces[0].id
+
+    member_token = _register_and_login(client, "workspace-index-race-member@example.com")
+    with session_factory() as setup_session:
+        member = setup_session.query(User).filter_by(
+            email="workspace-index-race-member@example.com"
+        ).one()
+        member_id = member.id
+    with session_factory() as setup_session:
+        setup_session.add(
+            WorkspaceMember(
+                workspace_id=workspace_id,
+                user_id=member_id,
+                role=WorkspaceRole.member,
+            )
+        )
+        setup_session.commit()
+
+    def remove_membership_during_embedding(attachment):
+        with session_factory() as acl_session:
+            changed = acl_session.query(WorkspaceMember).filter(
+                WorkspaceMember.workspace_id == workspace_id,
+                WorkspaceMember.user_id == member_id,
+            ).delete(synchronize_session=False)
+            assert changed == 1, "membership removal must delete one committed row"
+            acl_session.commit()
+        return _prepared_index(attachment.extracted_text)
+
+    persisted = []
+    monkeypatch.setattr(files_router, "put_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        files_router,
+        "_prepare_upload_index",
+        remove_membership_during_embedding,
+    )
+    monkeypatch.setattr(
+        files_router,
+        "persist_file_index",
+        lambda *_args: persisted.append("persisted") or 1,
+    )
+
+    response = client.post(
+        "/files/upload",
+        params={"workspace_id": workspace_id},
+        files={"file": ("workspace-race.txt", b"workspace content", "text/plain")},
+        headers={"Authorization": f"Bearer {member_token}"},
+    )
+
+    assert response.status_code == 403
+    assert persisted == []
+
+
+def test_project_upload_does_not_persist_embeddings_after_workspace_role_downgrade(
+    client, db_session, tmp_path, monkeypatch
+):
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.user import User
+    from app.models.workspace import WorkspaceMember, WorkspaceRole
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    if engine.dialect.name != "postgresql":
+        pytest.skip("Independent PostgreSQL sessions are required for ACL race proof")
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    from app.database import get_db
+    from app.main import app
+
+    def committed_session_override():
+        session = session_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    # The independent ACL writer must see committed setup rows. The default
+    # db_session fixture uses an outer SAVEPOINT invisible to other connections.
+    app.dependency_overrides[get_db] = committed_session_override
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+
+    owner_token = _register_and_login(client, "workspace-role-race-owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    with session_factory() as setup_session:
+        owner = setup_session.query(User).filter_by(
+            email="workspace-role-race-owner@example.com"
+        ).one()
+        workspace_id = owner.owned_workspaces[0].id
+    project_id = client.post(
+        "/projects",
+        json={"workspace_id": workspace_id, "name": "Workspace Role Race"},
+        headers=owner_headers,
+    ).json()["id"]
+
+    admin_token = _register_and_login(client, "workspace-role-race-admin@example.com")
+    with session_factory() as setup_session:
+        admin = setup_session.query(User).filter_by(
+            email="workspace-role-race-admin@example.com"
+        ).one()
+        admin_id = admin.id
+    with session_factory() as setup_session:
+        setup_session.add(
+            WorkspaceMember(
+                workspace_id=workspace_id,
+                user_id=admin_id,
+                role=WorkspaceRole.admin,
+            )
+        )
+        setup_session.commit()
+
+    def downgrade_during_embedding(attachment):
+        with session_factory() as acl_session:
+            changed = acl_session.query(WorkspaceMember).filter(
+                WorkspaceMember.workspace_id == workspace_id,
+                WorkspaceMember.user_id == admin_id,
+            ).update(
+                {WorkspaceMember.role: WorkspaceRole.member},
+                synchronize_session=False,
+            )
+            assert changed == 1, "workspace role downgrade must update one committed row"
+            acl_session.commit()
+        return _prepared_index(attachment.extracted_text)
+
+    persisted = []
+    monkeypatch.setattr(files_router, "put_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        files_router, "_prepare_upload_index", downgrade_during_embedding
+    )
+    monkeypatch.setattr(
+        files_router,
+        "persist_file_index",
+        lambda *_args: persisted.append("persisted") or 1,
+    )
+
+    response = client.post(
+        "/files/upload",
+        params={"project_id": project_id},
+        files={"file": ("workspace-role.txt", b"workspace admin content", "text/plain")},
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+
+    assert response.status_code == 403
+    assert persisted == []
+
+
+
+def test_upload_refuses_provider_write_when_account_deleted_before_admission(
+    client, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(files_router, "lock_user_for_update", lambda *_args: False)
+    storage_calls = []
+    monkeypatch.setattr(
+        files_router,
+        "put_file",
+        lambda *_args, **_kwargs: storage_calls.append("write"),
+    )
+
+    token = _register_and_login(client, "upload-admission-denied@example.com")
+    response = client.post(
+        "/files/upload",
+        files={"file": ("denied.csv", b"name,value\nalpha,1\n", "text/csv")},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 404
+    assert storage_calls == []
+    assert not [path for path in tmp_path.rglob("*") if path.is_file()]

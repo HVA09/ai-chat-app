@@ -28,7 +28,7 @@ from app.models.workspace import Workspace, WorkspaceMember
 from app.schemas.user import AnalyticsConsentUpdate, ChangePasswordRequest, DeleteAccountRequest, ProfileUpdate, UserOut
 from app.services.storage_cleanup_outbox import (
     dispatch_storage_cleanup,
-    enqueue_user_storage_cleanup,
+    enqueue_account_storage_cleanup,
 )
 from app.logging_config import get_logger
 from app.services.project_file_retention import (
@@ -445,7 +445,8 @@ def delete_account(
     user_id = current_user.id
     description = f"حذف حساب: {current_user.email}"
     try:
-        enqueue_user_storage_cleanup(db, user_id)
+        # Include storage profiles retained by attachments and upload admissions.
+        enqueue_account_storage_cleanup(db, user_id)
         log_event(
             db,
             "account_deleted",

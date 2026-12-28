@@ -25,7 +25,7 @@ def test_delete_file_uses_configured_bucket_and_object_key(tmp_path, monkeypatch
     fallback = tmp_path / "upload.bin"
     fallback.write_bytes(b"local copy")
     client = MagicMock()
-    monkeypatch.setattr(storage, "_client", lambda: client)
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: client)
 
     storage.delete_file("users/42/upload.bin", fallback)
 
@@ -44,7 +44,7 @@ def test_delete_user_objects_uses_user_prefix_and_batches_at_1000(monkeypatch):
     client = MagicMock()
     client.get_paginator.return_value = paginator
     client.delete_objects.return_value = {}
-    monkeypatch.setattr(storage, "_client", lambda: client)
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: client)
 
     storage.delete_user_objects(42)
 
@@ -83,7 +83,7 @@ def test_delete_user_objects_raises_storage_error_for_partial_s3_failures(monkey
             }
         ]
     }
-    monkeypatch.setattr(storage, "_client", lambda: client)
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: client)
 
     with pytest.raises(StorageError, match="فشل حذف بعض ملفات المستخدم"):
         storage.delete_user_objects(42)
@@ -95,7 +95,7 @@ def test_delete_user_objects_never_requests_another_users_prefix(monkeypatch):
     paginator.paginate.return_value = [{"Contents": []}]
     client = MagicMock()
     client.get_paginator.return_value = paginator
-    monkeypatch.setattr(storage, "_client", lambda: client)
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: client)
 
     storage.delete_user_objects(42)
 

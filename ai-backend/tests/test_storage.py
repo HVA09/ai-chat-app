@@ -75,7 +75,7 @@ def test_check_connection_lists_bucket_with_file_listing_permission(monkeypatch)
         def list_objects_v2(self, **kwargs):
             assert kwargs == {"Bucket": "bucket", "MaxKeys": 1}
 
-    monkeypatch.setattr(storage, "_client", lambda: FakeClient())
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
     storage.check_connection()
 
 def _enable_s3(monkeypatch):
@@ -116,7 +116,7 @@ def test_materialize_file_uses_and_cleans_temporary_remote_file(monkeypatch, tmp
     fallback = tmp_path / "example.csv"
     fallback.write_bytes(b"stale local data")
     body = io.BytesIO(b"remote data")
-    monkeypatch.setattr(storage, "open_file", lambda key, path: body)
+    monkeypatch.setattr(storage, "open_file", lambda key, path, *, binding=None: body)
 
     with storage.materialize_file("users/1/example.csv", fallback) as materialized:
         assert materialized != fallback
@@ -150,7 +150,7 @@ def test_delete_user_objects_batches_large_prefix(monkeypatch):
             deleted_batches.append([item["Key"] for item in batch])
             return {"Errors": []}
 
-    monkeypatch.setattr(storage, "_client", lambda: FakeClient())
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
 
     storage.delete_user_objects(42)
 
@@ -174,7 +174,7 @@ def test_delete_user_objects_raises_when_remote_delete_reports_errors(monkeypatc
         def delete_objects(self, **kwargs):
             return {"Errors": [{"Key": "users/42/orphan.txt", "Code": "AccessDenied"}]}
 
-    monkeypatch.setattr(storage, "_client", lambda: FakeClient())
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
 
     with pytest.raises(storage.StorageError):
         storage.delete_user_objects(42)
@@ -190,7 +190,7 @@ def test_delete_user_objects_is_noop_without_s3(monkeypatch):
     ):
         monkeypatch.setattr(storage.settings, name, "")
 
-    def unexpected_client():
+    def unexpected_client(_binding=None):
         raise AssertionError("S3 client should not be constructed")
 
     monkeypatch.setattr(storage, "_client", unexpected_client)
@@ -220,7 +220,7 @@ def test_open_file_uses_local_fallback_only_when_remote_object_is_missing(
         def get_object(self, **kwargs):
             raise missing
 
-    monkeypatch.setattr(storage, "_client", lambda: FakeClient())
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
     with storage.open_file("users/1/example.txt", fallback) as body:
         assert body.read() == b"legacy local copy"
 
@@ -246,7 +246,7 @@ def test_open_file_does_not_fall_back_on_remote_access_denied(
         def get_object(self, **kwargs):
             raise denied
 
-    monkeypatch.setattr(storage, "_client", lambda: FakeClient())
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
     with pytest.raises(storage.StorageError):
         storage.open_file("users/1/example.txt", fallback)
 
@@ -265,7 +265,7 @@ def test_open_file_does_not_fall_back_on_remote_connection_error(
         def get_object(self, **kwargs):
             raise EndpointConnectionError(endpoint_url="https://s3.example.test")
 
-    monkeypatch.setattr(storage, "_client", lambda: FakeClient())
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
     with pytest.raises(storage.StorageError):
         storage.open_file("users/1/example.txt", fallback)
 
@@ -319,3 +319,126 @@ def test_local_generated_object_paths_do_not_use_object_key_as_a_path(
 
     with pytest.raises(storage.StorageError):
         storage.get_bytes("../../outside.txt")
+
+
+
+def test_storage_deletes_use_captured_binding_after_global_rotation(monkeypatch, tmp_path):
+    _enable_s3(monkeypatch)
+    binding = {
+        "provider": "s3",
+        "bucket": "captured-bucket",
+        "endpoint_url": "https://captured.example.test",
+        "region": "us-west-004",
+        "access_key_id": "captured-key",
+        "secret_access_key": "captured-secret",
+    }
+    seen = []
+
+    class FakePaginator:
+        def paginate(self, **kwargs):
+            seen.append(("list", kwargs))
+            return [{"Contents": [{"Key": "users/7/old.txt"}]}]
+
+    class FakeClient:
+        def get_paginator(self, name):
+            assert name == "list_objects_v2"
+            return FakePaginator()
+
+        def delete_objects(self, **kwargs):
+            seen.append(("prefix-delete", kwargs))
+            return {"Errors": []}
+
+        def delete_object(self, **kwargs):
+            seen.append(("file-delete", kwargs))
+
+    monkeypatch.setattr(storage, "_client", lambda _binding=None: FakeClient())
+    monkeypatch.setattr(storage.settings, "S3_BUCKET", "rotated-bucket")
+    monkeypatch.setattr(storage.settings, "S3_ENDPOINT_URL", "https://rotated.example.test")
+
+    storage.delete_user_objects(7, binding=binding)
+    fallback = tmp_path / "old.txt"
+    fallback.write_text("old", encoding="utf-8")
+    storage.delete_file("users/7/old.txt", fallback, binding=binding)
+
+    assert seen[0] == ("list", {"Bucket": "captured-bucket", "Prefix": "users/7/"})
+    assert seen[1][1]["Bucket"] == "captured-bucket"
+    assert seen[2] == ("file-delete", {"Bucket": "captured-bucket", "Key": "users/7/old.txt"})
+    assert not fallback.exists()
+
+
+
+def test_open_file_uses_captured_storage_binding_after_global_rotation(
+    monkeypatch, tmp_path
+):
+    import io
+
+    captured = {
+        "provider": "s3",
+        "bucket": "original-bucket",
+        "endpoint_url": "https://original-storage.example.test",
+        "region": "original-region",
+        "access_key_id": "original-key",
+        "secret_access_key": "original-secret",
+        "root_path": str(tmp_path / "original-root"),
+    }
+    seen = {}
+
+    class Client:
+        def get_object(self, *, Bucket, Key):
+            seen["bucket"] = Bucket
+            seen["key"] = Key
+            return {"Body": io.BytesIO(b"pinned")}
+
+    monkeypatch.setattr(storage, "_s3_enabled", lambda binding=None: True)
+    monkeypatch.setattr(
+        storage.settings, "S3_BUCKET", "rotated-bucket"
+    )
+    monkeypatch.setattr(
+        storage.settings, "S3_ENDPOINT_URL", "https://rotated-storage.example.test"
+    )
+    monkeypatch.setattr(storage.settings, "S3_REGION", "rotated-region")
+    monkeypatch.setattr(storage.settings, "S3_ACCESS_KEY_ID", "rotated-key")
+    monkeypatch.setattr(storage.settings, "S3_SECRET_ACCESS_KEY", "rotated-secret")
+    monkeypatch.setattr(
+        storage,
+        "_client",
+        lambda binding=None: (seen.update(binding=binding) or Client()),
+    )
+
+    body = storage.open_file(
+        "users/1/pinned.bin",
+        tmp_path / "fallback.bin",
+        binding=captured,
+    )
+
+    assert body.read() == b"pinned"
+    assert seen["binding"] is captured
+    assert seen["bucket"] == "original-bucket"
+    assert seen["key"] == "users/1/pinned.bin"
+    body.close()
+
+
+def test_materialize_file_propagates_captured_binding_to_open_file(
+    monkeypatch, tmp_path
+):
+    import io
+
+    captured = {"provider": "s3", "bucket": "original-bucket"}
+    seen = {}
+
+    monkeypatch.setattr(storage, "_s3_enabled", lambda binding=None: True)
+
+    def open_captured(object_key, fallback_path, *, binding=None):
+        seen["binding"] = binding
+        seen["object_key"] = object_key
+        return io.BytesIO(b"bound-content")
+
+    monkeypatch.setattr(storage, "open_file", open_captured)
+    with storage.materialize_file(
+        "users/1/bound.bin",
+        tmp_path / "bound.bin",
+        binding=captured,
+    ) as materialized:
+        assert materialized.read_bytes() == b"bound-content"
+
+    assert seen == {"binding": captured, "object_key": "users/1/bound.bin"}

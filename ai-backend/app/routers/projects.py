@@ -1,6 +1,7 @@
 """مسارات المشاريع داخل مساحات العمل."""
 
 import json
+import logging
 import re
 import tomllib
 from datetime import UTC, datetime
@@ -62,12 +63,11 @@ from app.services.project_file_retention import (
     privatize_project_attachments,
 )
 from app.services.project_preview_artifact_registry import (
-    cleanup_preview_artifact_objects,
-    expire_preview_artifacts,
-    register_preview_artifact,
+    delete_preview_artifact as delete_registered_preview_artifact,
 )
 from app.services.project_preview_artifact_registry import (
-    delete_preview_artifact as delete_registered_preview_artifact,
+    expire_preview_artifacts,
+    register_preview_artifact,
 )
 from app.services.project_preview_artifacts import (
     PreviewArtifactError,
@@ -82,8 +82,15 @@ from app.services.project_preview_builder import (
     PreviewBuilderError,
     build_javascript_preview,
 )
+from app.services.storage_cleanup_outbox import (
+    dispatch_storage_cleanup,
+    enqueue_file_storage_cleanup,
+    enqueue_preview_artifact_cleanup,
+)
+from app.services.storage_profiles import get_or_create_active_storage_profile
 
 router = APIRouter(prefix="/projects", tags=["Workspace Projects"])
+logger = logging.getLogger(__name__)
 
 
 def _get_membership(
@@ -983,6 +990,7 @@ async def build_project_preview(
     # The isolated builder may run for up to two minutes. All required source
     # content is now in memory, so return the PostgreSQL checkout before HTTP I/O.
     commit_and_release_connection(db)
+    published = None
     try:
         build = await build_javascript_preview(project.id, payload_files)
 
@@ -990,10 +998,17 @@ async def build_project_preview(
         # Recheck live access before publishing a bearer-token preview artifact.
         db.expire_all()
         project = _get_project(project_id, current_user, db)
+        # Persist the immutable storage binding before the first artifact write.
+        # Registration must use this exact ID, never whichever config is active later.
+        storage_profile = get_or_create_active_storage_profile(db)
         commit_and_release_connection(db)
 
         # Publishing uploads artifact objects; keep the DB pool free during storage I/O too.
-        published = publish_preview_artifact(project.id, build)
+        published = publish_preview_artifact(
+            project.id,
+            build,
+            storage_profile_id=storage_profile.id,
+        )
         register_preview_artifact(
             db,
             project.id,
@@ -1001,11 +1016,77 @@ async def build_project_preview(
             published.size_bytes,
             list(published.file_paths),
         )
-    except (PreviewBuilderError, PreviewArtifactError) as exc:
+    except PreviewArtifactError as exc:
+        # If a provider or registry failed after publication, durably queue an
+        # idempotent delete against the exact profile captured before publishing.
+        cleanup_profile_id = exc.storage_profile_id or (
+            published.storage_profile_id if published is not None else None
+        )
+        cleanup_keys = exc.cleanup_object_keys
+        cleanup_binding = exc.storage_binding or (
+            published.storage_binding if published is not None else None
+        )
+        if not cleanup_keys and published is not None:
+            from app.services.project_preview_artifacts import _object_key
+
+            cleanup_keys = tuple(
+                _object_key(project.id, published.artifact_id, file_path)
+                for file_path in published.file_paths
+            )
+        if cleanup_keys and cleanup_profile_id and cleanup_binding:
+            try:
+                from app.services.storage import _local_bytes_path
+
+                for object_key in cleanup_keys:
+                    enqueue_file_storage_cleanup(
+                        db,
+                        object_key,
+                        _local_bytes_path(object_key, cleanup_binding),
+                        storage_profile_id=cleanup_profile_id,
+                    )
+                db.commit()
+                dispatch_storage_cleanup()
+            except Exception:
+                db.rollback()
+                logger.exception(
+                    "Could not persist compensation for partially published preview"
+                )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="خدمة بناء أو نشر المعاينة غير متاحة أو رفضت الطلب.",
         ) from exc
+    except PreviewBuilderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="خدمة بناء أو نشر المعاينة غير متاحة أو رفضت الطلب.",
+        ) from exc
+    except Exception:
+        # Registration can fail after all objects were published. Queue exact-key
+        # compensation against the binding returned by the publisher.
+        if published is not None:
+            try:
+                db.rollback()
+                from app.services.project_preview_artifacts import _object_key
+                from app.services.storage import _local_bytes_path
+
+                for file_path in published.file_paths:
+                    object_key = _object_key(
+                        project.id, published.artifact_id, file_path
+                    )
+                    enqueue_file_storage_cleanup(
+                        db,
+                        object_key,
+                        _local_bytes_path(object_key, published.storage_binding),
+                        storage_profile_id=published.storage_profile_id,
+                    )
+                db.commit()
+                dispatch_storage_cleanup()
+            except Exception:
+                db.rollback()
+                logger.exception(
+                    "Could not persist compensation after preview registration failed"
+                )
+        raise
 
     preview_path = preview_url_path(
         project.id,
@@ -1056,12 +1137,19 @@ def delete_preview_artifact(
     project = _get_project(project_id, current_user, db)
     membership = _get_membership(project.workspace_id, current_user, db)
     _can_manage(project, membership, db)
+
+    # Serialize artifact deletion with workspace membership/role changes.
+    lock_workspaces_for_update(db, [project.workspace_id])
+    project = _get_project(project_id, current_user, db)
+    membership = _get_membership(project.workspace_id, current_user, db)
+    _can_manage(project, membership, db)
     artifact = (
         db.query(ProjectPreviewArtifact)
         .filter(
             ProjectPreviewArtifact.project_id == project.id,
             ProjectPreviewArtifact.artifact_id == artifact_id,
         )
+        .with_for_update()
         .first()
     )
     if not artifact:
@@ -1103,7 +1191,12 @@ def serve_preview_artifact(
         )
         if not artifact or path not in (artifact.files_manifest or []):
             raise PreviewArtifactError("artifact المعاينة غير متاح أو انتهت صلاحيته.")
-        content, content_type = read_preview_file(project_id, artifact_id, path)
+        content, content_type = read_preview_file(
+            project_id,
+            artifact_id,
+            path,
+            storage_profile_id=artifact.storage_profile_id,
+        )
     except PreviewArtifactError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1137,26 +1230,32 @@ def delete_project(
     membership = _get_membership(project.workspace_id, current_user, db)
     _can_manage(project, membership, db)
 
-    preview_artifacts = (
-        db.query(ProjectPreviewArtifact)
-        .filter(ProjectPreviewArtifact.project_id == project.id)
-        .all()
-    )
-    cleanup_errors = []
-    for artifact in preview_artifacts:
-        cleanup_errors.extend(cleanup_preview_artifact_objects(project.id, artifact))
-    if cleanup_errors:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="تعذر تنظيف artifacts الخاصة بالمشروع.",
-        )
-
-    # Use the same workspace-first order as account deletion before touching
-    # conversation rows; this prevents conversation/workspace lock inversion.
+    # Serialize authorization and the durable cleanup intent with the same
+    # Workspace lock used by membership changes. Never perform object-store I/O
+    # while holding this transaction's database locks.
     lock_workspaces_for_update(db, [project.workspace_id])
     project = _get_project(project_id, current_user, db)
     membership = _get_membership(project.workspace_id, current_user, db)
     _can_manage(project, membership, db)
+
+    preview_artifacts = (
+        db.query(ProjectPreviewArtifact)
+        .filter(ProjectPreviewArtifact.project_id == project.id)
+        .with_for_update()
+        .all()
+    )
+    try:
+        for artifact in preview_artifacts:
+            enqueue_preview_artifact_cleanup(db, project.id, artifact)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "تعذر تسجيل تنظيف آمن لمعاينات المشروع؛ "
+                "لم يتم حذف المشروع. يلزم التحقق من مصدر التخزين."
+            ),
+        ) from exc
 
     db.query(Conversation).filter(Conversation.project_id == project.id).update(
         {"project_id": None}, synchronize_session=False
@@ -1166,7 +1265,8 @@ def delete_project(
     # both live assistant links and historical version snapshots.
     privatize_project_attachments(db, project.id)
 
-    # ProjectFile, ProjectMemory, members, and preview-artifact metadata remain
-    # project-owned and follow the project's existing cascade/cleanup behavior.
+    # Preview object cleanup intents and project deletion commit atomically;
+    # the outbox worker performs idempotent storage deletion after commit.
     db.delete(project)
     db.commit()
+    dispatch_storage_cleanup()

@@ -2,20 +2,31 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from app.config import settings
 from app.models.project_preview_artifact import ProjectPreviewArtifact
-from app.services.project_preview_artifacts import PreviewArtifactError
-from app.services.project_preview_artifacts import _object_key, PublishedPreview
-from app.services.storage import StorageError, delete_file
+from app.models.storage_profile import StorageProfile
+from app.services.project_preview_artifacts import PreviewArtifactError, PublishedPreview
 
 
 ACTIVE = "active"
 SUPERSEDED = "superseded"
 EXPIRED = "expired"
+
+
+def _enqueue_preview_cleanup(db: Session, artifacts: list[ProjectPreviewArtifact]) -> int:
+    """Record cleanup for artifacts with known storage provenance in the caller transaction."""
+    from app.services.storage_cleanup_outbox import enqueue_preview_artifact_cleanup
+
+    queued = 0
+    for artifact in artifacts:
+        # Legacy rows remain available for explicit reconciliation; never guess
+        # which storage backend owns their object keys.
+        if not artifact.storage_profile_id:
+            continue
+        queued += enqueue_preview_artifact_cleanup(db, artifact.project_id, artifact)
+    return queued
 
 
 def register_preview_artifact(
@@ -25,7 +36,15 @@ def register_preview_artifact(
     size_bytes: int,
     file_paths: list[str],
 ) -> None:
-    now = datetime.now(timezone.utc)
+    if not published.storage_profile_id:
+        raise PreviewArtifactError(
+            "Published preview has no captured storage binding"
+        )
+    storage_profile = db.get(StorageProfile, published.storage_profile_id)
+    if storage_profile is None:
+        raise PreviewArtifactError(
+            "Captured preview storage binding is not registered"
+        )
     existing = (
         db.query(ProjectPreviewArtifact)
         .filter(
@@ -34,6 +53,14 @@ def register_preview_artifact(
         )
         .first()
     )
+    if (
+        existing is not None
+        and existing.storage_profile_id != published.storage_profile_id
+    ):
+        raise PreviewArtifactError(
+            "Artifact ID is already bound to a different storage profile; "
+            "refusing to relabel existing objects"
+        )
 
     superseded = (
         db.query(ProjectPreviewArtifact)
@@ -42,6 +69,7 @@ def register_preview_artifact(
             ProjectPreviewArtifact.status == ACTIVE,
             ProjectPreviewArtifact.artifact_id != published.artifact_id,
         )
+        .with_for_update()
         .all()
     )
     for artifact in superseded:
@@ -56,6 +84,7 @@ def register_preview_artifact(
         existing = ProjectPreviewArtifact(
             project_id=project_id,
             artifact_id=published.artifact_id,
+            storage_profile_id=published.storage_profile_id,
             entrypoint=published.entrypoint,
             artifact_root=artifact_root,
             size_bytes=size_bytes,
@@ -66,6 +95,7 @@ def register_preview_artifact(
         )
         db.add(existing)
     else:
+        existing.storage_profile_id = published.storage_profile_id
         existing.entrypoint = published.entrypoint
         existing.artifact_root = artifact_root
         existing.size_bytes = size_bytes
@@ -77,10 +107,12 @@ def register_preview_artifact(
             tz=timezone.utc,
         )
 
+    queued = _enqueue_preview_cleanup(db, superseded)
     db.commit()
+    if queued:
+        from app.services.storage_cleanup_outbox import dispatch_storage_cleanup
 
-    for artifact in superseded:
-        cleanup_preview_artifact_objects(artifact.project_id, artifact)
+        dispatch_storage_cleanup()
 
 
 def expire_preview_artifacts(
@@ -88,7 +120,7 @@ def expire_preview_artifacts(
     project_id: int,
     now: datetime | None = None,
 ) -> None:
-    """Mark expired active artifacts and remove their stored objects opportunistically."""
+    """Mark expired artifacts and atomically enqueue their object cleanup."""
     now = now or datetime.now(timezone.utc)
     expired = (
         db.query(ProjectPreviewArtifact)
@@ -97,6 +129,7 @@ def expire_preview_artifacts(
             ProjectPreviewArtifact.status == ACTIVE,
             ProjectPreviewArtifact.expires_at <= now,
         )
+        .with_for_update()
         .all()
     )
     if not expired:
@@ -104,39 +137,28 @@ def expire_preview_artifacts(
 
     for artifact in expired:
         artifact.status = EXPIRED
+    queued = _enqueue_preview_cleanup(db, expired)
     db.commit()
+    if queued:
+        from app.services.storage_cleanup_outbox import dispatch_storage_cleanup
 
-    # Storage cleanup is best-effort after the DB state has become authoritative.
-    for artifact in expired:
-        cleanup_preview_artifact_objects(artifact.project_id, artifact)
-
-
-def cleanup_preview_artifact_objects(
-    project_id: int,
-    artifact: ProjectPreviewArtifact,
-) -> list[str]:
-    errors: list[str] = []
-    for path in artifact.files_manifest or []:
-        try:
-            delete_file(
-                _object_key(project_id, artifact.artifact_id, path),
-                Path(settings.UPLOAD_DIR) / _object_key(
-                    project_id,
-                    artifact.artifact_id,
-                    path,
-                ),
-            )
-        except StorageError as exc:
-            errors.append(str(exc))
-    return errors
+        dispatch_storage_cleanup()
 
 
 def delete_preview_artifact(
     db: Session,
     artifact: ProjectPreviewArtifact,
 ) -> None:
-    errors = cleanup_preview_artifact_objects(artifact.project_id, artifact)
-    if errors:
-        raise PreviewArtifactError("تعذر تنظيف ملفات artifact المعاينة.")
+    if not artifact.storage_profile_id:
+        raise PreviewArtifactError(
+            "Preview artifact storage provenance is missing; reconcile before deletion"
+        )
+    from app.services.storage_cleanup_outbox import (
+        dispatch_storage_cleanup,
+        enqueue_preview_artifact_cleanup,
+    )
+
+    enqueue_preview_artifact_cleanup(db, artifact.project_id, artifact)
     db.delete(artifact)
     db.commit()
+    dispatch_storage_cleanup()

@@ -1169,8 +1169,8 @@ def _run_webhook_delivery_outbox_batch(batch_size: int = 50) -> int:
     return len(delivery_ids)
 
 
-def _storage_cleanup_fallback_path(relative_path: str) -> Path:
-    root = Path(settings.UPLOAD_DIR).resolve()
+def _storage_cleanup_fallback_path(relative_path: str, *, binding: dict | None = None) -> Path:
+    root = Path((binding or {}).get("root_path") or settings.UPLOAD_DIR).resolve()
     target = (root / relative_path).resolve()
     if not target.is_relative_to(root):
         raise RuntimeError("Storage cleanup fallback path escaped UPLOAD_DIR")
@@ -1184,6 +1184,27 @@ def _perform_storage_cleanup(
 ) -> None:
     from app.services.storage import delete_file, delete_user_objects
 
+    from app.services.storage_profiles import (
+        StorageBindingUnavailableError,
+        capture_active_storage_binding,
+    )
+
+    if not storage_profile_id:
+        raise StorageBindingUnavailableError(
+            "Refusing storage cleanup without verified storage-profile provenance"
+        )
+    try:
+        active_profile_id, binding = capture_active_storage_binding()
+    except Exception as exc:
+        raise StorageBindingUnavailableError(
+            "The recorded storage profile cannot be resolved by this worker"
+        ) from exc
+    if active_profile_id != storage_profile_id:
+        raise StorageBindingUnavailableError(
+            "The recorded storage profile is not active on this worker; "
+            "cleanup remains unresolved until that backend is available"
+        )
+
     if operation == "delete_user_prefix":
         if user_id is None or int(user_id) < 1:
             raise RuntimeError("Invalid user id in storage cleanup outbox")
@@ -1195,9 +1216,41 @@ def _perform_storage_cleanup(
             raise ActiveFileReadLeaseError(
                 "User-prefix cleanup deferred while an active reader lease exists"
             )
-        delete_user_objects(int(user_id))
-        user_dir = (Path(settings.UPLOAD_DIR).resolve() / str(int(user_id))).resolve()
-        root = Path(settings.UPLOAD_DIR).resolve()
+        from app.models.upload_cleanup_intent import UploadCleanupIntent
+        from app.models.upload_lease import UploadLease
+
+        barrier_db = SessionLocal()
+        try:
+            admitted_upload = (
+                barrier_db.query(UploadLease.id)
+                .filter(
+                    or_(
+                        UploadLease.account_user_id == int(user_id),
+                        UploadLease.user_id == int(user_id),
+                    ),
+                    UploadLease.status.in_(
+                        ("receiving", "queued", "processing", "cleanup_pending")
+                    ),
+                )
+                .first()
+            )
+            pending_compensation = (
+                barrier_db.query(UploadCleanupIntent.id)
+                .filter(
+                    UploadCleanupIntent.object_key.like(f"users/{int(user_id)}/%"),
+                    UploadCleanupIntent.status == "pending",
+                )
+                .first()
+            )
+        finally:
+            barrier_db.close()
+        if admitted_upload is not None or pending_compensation is not None:
+            raise ActiveFileReadLeaseError(
+                "User-prefix cleanup deferred while an admitted upload or compensation remains unresolved"
+            )
+        delete_user_objects(int(user_id), binding=binding)
+        root = Path(binding.get("root_path") or settings.UPLOAD_DIR).resolve()
+        user_dir = (root / str(int(user_id))).resolve()
         if not user_dir.is_relative_to(root):
             raise RuntimeError("User cleanup path escaped UPLOAD_DIR")
         if user_dir.exists():
@@ -1211,16 +1264,7 @@ def _perform_storage_cleanup(
                 raise ActiveFileReadLeaseError("File cleanup deferred while an active reader lease exists")
         if not object_key or not fallback_path:
             raise RuntimeError("Incomplete file cleanup outbox payload")
-        if storage_profile_id is not None:
-            from app.services.storage_profiles import active_storage_profile_identity
-
-            active_profile_id, _identity = active_storage_profile_identity()
-            if active_profile_id != storage_profile_id:
-                raise RuntimeError(
-                    "Refusing cleanup because the active storage configuration "
-                    "does not match the attachment's persisted storage profile"
-                )
-        delete_file(object_key, _storage_cleanup_fallback_path(fallback_path))
+        delete_file(object_key, _storage_cleanup_fallback_path(fallback_path, binding=binding), binding=binding)
         return
 
     raise RuntimeError(f"Unsupported storage cleanup operation: {operation}")
@@ -1300,7 +1344,12 @@ def _run_storage_cleanup_outbox_batch(batch_size: int = 50) -> int:
                     "last_error": str(exc)[:1000],
                 }
                 from app.services.file_read_leases import ActiveFileReadLeaseError
-                if isinstance(exc, ActiveFileReadLeaseError):
+                from app.services.storage_profiles import StorageBindingUnavailableError
+                if isinstance(exc, StorageBindingUnavailableError):
+                    # Historical bindings are quarantined until their exact
+                    # backend can be resolved; never retry against today's config.
+                    values["status"] = "unresolved"
+                elif isinstance(exc, ActiveFileReadLeaseError):
                     # A live reader is a deferral, not a failed cleanup attempt.
                     values["status"] = "pending"
                     values["attempt_count"] = max(0, attempt_count - 1)
@@ -1360,6 +1409,39 @@ def _run_storage_cleanup_outbox_batch(batch_size: int = 50) -> int:
                         )
                         if attachment is not None:
                             complete_db.delete(attachment)
+                    if owned_row.operation == "delete_file" and owned_row.object_key:
+                        from app.models.upload_cleanup_intent import UploadCleanupIntent
+                        from app.models.upload_lease import UploadLease
+
+                        completed_at = datetime.now(timezone.utc)
+                        intents = (
+                            complete_db.query(UploadCleanupIntent)
+                            .filter(
+                                UploadCleanupIntent.object_key == owned_row.object_key,
+                                UploadCleanupIntent.status == "pending",
+                                UploadCleanupIntent.storage_profile_id
+                                == owned_row.storage_profile_id,
+                            )
+                            .all()
+                        )
+                        for intent in intents:
+                            if intent.lease_id and intent.generation is not None:
+                                complete_db.query(UploadLease).filter(
+                                    UploadLease.id == intent.lease_id,
+                                    UploadLease.generation == intent.generation,
+                                    UploadLease.status == "cleanup_pending",
+                                ).update(
+                                    {
+                                        UploadLease.status: "cleaned",
+                                        UploadLease.updated_at: completed_at,
+                                    },
+                                    synchronize_session=False,
+                                )
+                            intent.status = "completed"
+                            intent.attempt_count += 1
+                            intent.last_error_code = None
+                            intent.completed_at = completed_at
+                            intent.updated_at = completed_at
                     owned_row.status = "completed"
                     owned_row.locked_at = None
                     owned_row.lease_token = None

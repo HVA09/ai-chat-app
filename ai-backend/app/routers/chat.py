@@ -45,7 +45,6 @@ from app.schemas.chat import (
 )
 from app.services.ai_agent import AgentModeError, extract_agent_request, run_agent
 from app.services.ai_providers.base import AIStreamUsage
-from app.services.ai_providers.base import AIStreamUsage
 from app.services.ai_service import get_ai_reply, get_ai_vision_reply, stream_ai_reply
 from app.services.embeddings import EmbeddingServiceError
 from app.services.rag import (
@@ -1276,7 +1275,9 @@ async def analyze_attached_image(
     # The conversation, history, file metadata and prompt are in memory.
     # Release the DB checkout before object storage and the remote vision provider.
     try:
-        with leased_materialize_file(attachment, db, image_path) as materialized_path:
+        with leased_materialize_file(
+            attachment, db, image_path, reader_user_id=current_user.id
+        ) as materialized_path:
             raw = materialized_path.read_bytes()
         image_data_url = (
             f"data:{attachment.content_type};base64,"
@@ -1577,7 +1578,9 @@ async def chat(
             )
             # File materialization may use remote object storage; do not hold
             # a PostgreSQL checkout while it waits.
-            with leased_materialize_file(attachment, db, fallback_path) as path:
+            with leased_materialize_file(
+                attachment, db, fallback_path, reader_user_id=current_user.id
+            ) as path:
                 data_file = DataFile(
                     path=path,
                     original_filename=attachment.original_filename,
@@ -1950,7 +1953,9 @@ async def chat_stream(
             )
             # Streaming data analysis also materializes remote files before
             # creating its SSE response; return the DB connection first.
-            with leased_materialize_file(attachment, db, fallback_path) as path:
+            with leased_materialize_file(
+                attachment, db, fallback_path, reader_user_id=current_user.id
+            ) as path:
                 data_file = DataFile(
                     path=path,
                     original_filename=attachment.original_filename,
