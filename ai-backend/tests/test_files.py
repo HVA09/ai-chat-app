@@ -386,7 +386,7 @@ def test_workspace_file_is_shared_with_members_but_personal_files_are_not(client
     db_session.add(
         WorkspaceMember(
             workspace_id=workspace.id,
-            user_id=member.id,
+            user_id=member_id,
             role=WorkspaceRole.member,
         )
     )
@@ -504,14 +504,14 @@ def test_project_upload_requires_project_edit_permission(
     db_session.add(
         WorkspaceMember(
             workspace_id=workspace.id,
-            user_id=member.id,
+            user_id=member_id,
             role=WorkspaceRole.member,
         )
     )
     db_session.add(
         ProjectMember(
             project_id=project_id,
-            user_id=member.id,
+            user_id=member_id,
             role=ProjectMemberRole.viewer,
         )
     )
@@ -561,13 +561,13 @@ def test_project_upload_rechecks_edit_permission_after_storage_io(
     db_session.add(
         WorkspaceMember(
             workspace_id=workspace.id,
-            user_id=member.id,
+            user_id=member_id,
             role=WorkspaceRole.member,
         )
     )
     project_member = ProjectMember(
         project_id=project_id,
-        user_id=member.id,
+        user_id=member_id,
         role=ProjectMemberRole.editor,
     )
     db_session.add(project_member)
@@ -2157,21 +2157,23 @@ def test_project_upload_does_not_persist_embeddings_after_acl_revocation(
     ).json()["id"]
 
     editor_token = _register_and_login(client, "project-index-race-editor@example.com")
-    editor = db_session.query(User).filter_by(
-        email="project-index-race-editor@example.com"
-    ).one()
+    with session_factory() as setup_session:
+        editor = setup_session.query(User).filter_by(
+            email="project-index-race-editor@example.com"
+        ).one()
+        editor_id = editor.id
     with session_factory() as setup_session:
         setup_session.add(
             WorkspaceMember(
                 workspace_id=workspace_id,
-                user_id=editor.id,
+                user_id=editor_id,
                 role=WorkspaceRole.member,
             )
         )
         setup_session.add(
             ProjectMember(
                 project_id=project_id,
-                user_id=editor.id,
+                user_id=editor_id,
                 role=ProjectMemberRole.editor,
             )
         )
@@ -2181,7 +2183,7 @@ def test_project_upload_does_not_persist_embeddings_after_acl_revocation(
         with session_factory() as acl_session:
             changed = acl_session.query(ProjectMember).filter(
                 ProjectMember.project_id == project_id,
-                ProjectMember.user_id == editor.id,
+                ProjectMember.user_id == editor_id,
             ).update(
                 {ProjectMember.role: ProjectMemberRole.viewer},
                 synchronize_session=False,
@@ -2250,14 +2252,16 @@ def test_workspace_upload_does_not_persist_embeddings_after_membership_removal(
         workspace_id = owner.owned_workspaces[0].id
 
     member_token = _register_and_login(client, "workspace-index-race-member@example.com")
-    member = db_session.query(User).filter_by(
-        email="workspace-index-race-member@example.com"
-    ).one()
+    with session_factory() as setup_session:
+        member = setup_session.query(User).filter_by(
+            email="workspace-index-race-member@example.com"
+        ).one()
+        member_id = member.id
     with session_factory() as setup_session:
         setup_session.add(
             WorkspaceMember(
                 workspace_id=workspace_id,
-                user_id=member.id,
+                user_id=member_id,
                 role=WorkspaceRole.member,
             )
         )
@@ -2267,7 +2271,7 @@ def test_workspace_upload_does_not_persist_embeddings_after_membership_removal(
         with session_factory() as acl_session:
             changed = acl_session.query(WorkspaceMember).filter(
                 WorkspaceMember.workspace_id == workspace_id,
-                WorkspaceMember.user_id == member.id,
+                WorkspaceMember.user_id == member_id,
             ).delete(synchronize_session=False)
             assert changed == 1, "membership removal must delete one committed row"
             acl_session.commit()
@@ -2340,14 +2344,16 @@ def test_project_upload_does_not_persist_embeddings_after_workspace_role_downgra
     ).json()["id"]
 
     admin_token = _register_and_login(client, "workspace-role-race-admin@example.com")
-    admin = db_session.query(User).filter_by(
-        email="workspace-role-race-admin@example.com"
-    ).one()
+    with session_factory() as setup_session:
+        admin = setup_session.query(User).filter_by(
+            email="workspace-role-race-admin@example.com"
+        ).one()
+        admin_id = admin.id
     with session_factory() as setup_session:
         setup_session.add(
             WorkspaceMember(
                 workspace_id=workspace_id,
-                user_id=admin.id,
+                user_id=admin_id,
                 role=WorkspaceRole.admin,
             )
         )
@@ -2357,7 +2363,7 @@ def test_project_upload_does_not_persist_embeddings_after_workspace_role_downgra
         with session_factory() as acl_session:
             changed = acl_session.query(WorkspaceMember).filter(
                 WorkspaceMember.workspace_id == workspace_id,
-                WorkspaceMember.user_id == admin.id,
+                WorkspaceMember.user_id == admin_id,
             ).update(
                 {WorkspaceMember.role: WorkspaceRole.member},
                 synchronize_session=False,
