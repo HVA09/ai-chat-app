@@ -2131,6 +2131,7 @@ def test_project_upload_does_not_persist_embeddings_after_acl_revocation(
         bind=engine, autoflush=False, expire_on_commit=False
     )
     from app.database import get_db
+    from app.main import app
 
     def committed_session_override():
         session = session_factory()
@@ -2230,6 +2231,7 @@ def test_workspace_upload_does_not_persist_embeddings_after_membership_removal(
         bind=engine, autoflush=False, expire_on_commit=False
     )
     from app.database import get_db
+    from app.main import app
 
     def committed_session_override():
         session = session_factory()
@@ -2317,6 +2319,7 @@ def test_project_upload_does_not_persist_embeddings_after_workspace_role_downgra
         bind=engine, autoflush=False, expire_on_commit=False
     )
     from app.database import get_db
+    from app.main import app
 
     def committed_session_override():
         session = session_factory()
