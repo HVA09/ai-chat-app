@@ -2130,16 +2130,29 @@ def test_project_upload_does_not_persist_embeddings_after_acl_revocation(
     session_factory = sessionmaker(
         bind=engine, autoflush=False, expire_on_commit=False
     )
+    from app.database import get_db
+
+    def committed_session_override():
+        session = session_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    # The independent ACL writer must see committed setup rows. The default
+    # db_session fixture uses an outer SAVEPOINT invisible to other connections.
+    app.dependency_overrides[get_db] = committed_session_override
     monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
     owner_token = _register_and_login(client, "project-index-race-owner@example.com")
     owner_headers = {"Authorization": f"Bearer {owner_token}"}
-    owner = db_session.query(User).filter_by(
-        email="project-index-race-owner@example.com"
-    ).one()
-    workspace = owner.owned_workspaces[0]
+    with session_factory() as setup_session:
+        owner = setup_session.query(User).filter_by(
+            email="project-index-race-owner@example.com"
+        ).one()
+        workspace_id = owner.owned_workspaces[0].id
     project_id = client.post(
         "/projects",
-        json={"workspace_id": workspace.id, "name": "Index ACL Race"},
+        json={"workspace_id": workspace_id, "name": "Index ACL Race"},
         headers=owner_headers,
     ).json()["id"]
 
@@ -2147,31 +2160,33 @@ def test_project_upload_does_not_persist_embeddings_after_acl_revocation(
     editor = db_session.query(User).filter_by(
         email="project-index-race-editor@example.com"
     ).one()
-    db_session.add(
-        WorkspaceMember(
-            workspace_id=workspace.id,
-            user_id=editor.id,
-            role=WorkspaceRole.member,
+    with session_factory() as setup_session:
+        setup_session.add(
+            WorkspaceMember(
+                workspace_id=workspace_id,
+                user_id=editor.id,
+                role=WorkspaceRole.member,
+            )
         )
-    )
-    db_session.add(
-        ProjectMember(
-            project_id=project_id,
-            user_id=editor.id,
-            role=ProjectMemberRole.editor,
+        setup_session.add(
+            ProjectMember(
+                project_id=project_id,
+                user_id=editor.id,
+                role=ProjectMemberRole.editor,
+            )
         )
-    )
-    db_session.commit()
+        setup_session.commit()
 
     def revoke_during_embedding(attachment):
         with session_factory() as acl_session:
-            acl_session.query(ProjectMember).filter(
+            changed = acl_session.query(ProjectMember).filter(
                 ProjectMember.project_id == project_id,
                 ProjectMember.user_id == editor.id,
             ).update(
                 {ProjectMember.role: ProjectMemberRole.viewer},
                 synchronize_session=False,
             )
+            assert changed == 1, "project revocation must affect one committed row"
             acl_session.commit()
         return _prepared_index(attachment.extracted_text)
 
@@ -2212,34 +2227,49 @@ def test_workspace_upload_does_not_persist_embeddings_after_membership_removal(
     session_factory = sessionmaker(
         bind=engine, autoflush=False, expire_on_commit=False
     )
+    from app.database import get_db
+
+    def committed_session_override():
+        session = session_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    # The independent ACL writer must see committed setup rows. The default
+    # db_session fixture uses an outer SAVEPOINT invisible to other connections.
+    app.dependency_overrides[get_db] = committed_session_override
     monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
 
     owner_token = _register_and_login(client, "workspace-index-race-owner@example.com")
     owner_headers = {"Authorization": f"Bearer {owner_token}"}
-    owner = db_session.query(User).filter_by(
-        email="workspace-index-race-owner@example.com"
-    ).one()
-    workspace = owner.owned_workspaces[0]
+    with session_factory() as setup_session:
+        owner = setup_session.query(User).filter_by(
+            email="workspace-index-race-owner@example.com"
+        ).one()
+        workspace_id = owner.owned_workspaces[0].id
 
     member_token = _register_and_login(client, "workspace-index-race-member@example.com")
     member = db_session.query(User).filter_by(
         email="workspace-index-race-member@example.com"
     ).one()
-    db_session.add(
-        WorkspaceMember(
-            workspace_id=workspace.id,
-            user_id=member.id,
-            role=WorkspaceRole.member,
+    with session_factory() as setup_session:
+        setup_session.add(
+            WorkspaceMember(
+                workspace_id=workspace_id,
+                user_id=member.id,
+                role=WorkspaceRole.member,
+            )
         )
-    )
-    db_session.commit()
+        setup_session.commit()
 
     def remove_membership_during_embedding(attachment):
         with session_factory() as acl_session:
-            acl_session.query(WorkspaceMember).filter(
-                WorkspaceMember.workspace_id == workspace.id,
+            changed = acl_session.query(WorkspaceMember).filter(
+                WorkspaceMember.workspace_id == workspace_id,
                 WorkspaceMember.user_id == member.id,
             ).delete(synchronize_session=False)
+            assert changed == 1, "membership removal must delete one committed row"
             acl_session.commit()
         return _prepared_index(attachment.extracted_text)
 
@@ -2258,7 +2288,7 @@ def test_workspace_upload_does_not_persist_embeddings_after_membership_removal(
 
     response = client.post(
         "/files/upload",
-        params={"workspace_id": workspace.id},
+        params={"workspace_id": workspace_id},
         files={"file": ("workspace-race.txt", b"workspace content", "text/plain")},
         headers={"Authorization": f"Bearer {member_token}"},
     )
@@ -2282,17 +2312,30 @@ def test_project_upload_does_not_persist_embeddings_after_workspace_role_downgra
     session_factory = sessionmaker(
         bind=engine, autoflush=False, expire_on_commit=False
     )
+    from app.database import get_db
+
+    def committed_session_override():
+        session = session_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    # The independent ACL writer must see committed setup rows. The default
+    # db_session fixture uses an outer SAVEPOINT invisible to other connections.
+    app.dependency_overrides[get_db] = committed_session_override
     monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
 
     owner_token = _register_and_login(client, "workspace-role-race-owner@example.com")
     owner_headers = {"Authorization": f"Bearer {owner_token}"}
-    owner = db_session.query(User).filter_by(
-        email="workspace-role-race-owner@example.com"
-    ).one()
-    workspace = owner.owned_workspaces[0]
+    with session_factory() as setup_session:
+        owner = setup_session.query(User).filter_by(
+            email="workspace-role-race-owner@example.com"
+        ).one()
+        workspace_id = owner.owned_workspaces[0].id
     project_id = client.post(
         "/projects",
-        json={"workspace_id": workspace.id, "name": "Workspace Role Race"},
+        json={"workspace_id": workspace_id, "name": "Workspace Role Race"},
         headers=owner_headers,
     ).json()["id"]
 
@@ -2300,24 +2343,26 @@ def test_project_upload_does_not_persist_embeddings_after_workspace_role_downgra
     admin = db_session.query(User).filter_by(
         email="workspace-role-race-admin@example.com"
     ).one()
-    db_session.add(
-        WorkspaceMember(
-            workspace_id=workspace.id,
-            user_id=admin.id,
-            role=WorkspaceRole.admin,
+    with session_factory() as setup_session:
+        setup_session.add(
+            WorkspaceMember(
+                workspace_id=workspace_id,
+                user_id=admin.id,
+                role=WorkspaceRole.admin,
+            )
         )
-    )
-    db_session.commit()
+        setup_session.commit()
 
     def downgrade_during_embedding(attachment):
         with session_factory() as acl_session:
-            acl_session.query(WorkspaceMember).filter(
-                WorkspaceMember.workspace_id == workspace.id,
+            changed = acl_session.query(WorkspaceMember).filter(
+                WorkspaceMember.workspace_id == workspace_id,
                 WorkspaceMember.user_id == admin.id,
             ).update(
                 {WorkspaceMember.role: WorkspaceRole.member},
                 synchronize_session=False,
             )
+            assert changed == 1, "workspace role downgrade must update one committed row"
             acl_session.commit()
         return _prepared_index(attachment.extracted_text)
 
