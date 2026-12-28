@@ -1144,6 +1144,16 @@ def test_storage_cleanup_cannot_race_a_new_project_reader_lease(
             raise TimeoutError("test did not resume physical cleanup")
 
     monkeypatch.setattr("app.services.storage.delete_file", pause_physical_delete)
+    from app.services import storage_profiles
+
+    monkeypatch.setattr(
+        storage_profiles,
+        "capture_active_storage_binding",
+        lambda: (
+            "test-storage-profile",
+            {"provider": "local", "root_path": str(tmp_path)},
+        ),
+    )
     monkeypatch.setattr(
         tasks, "_storage_cleanup_fallback_path", lambda path, *, binding=None: Path(path)
     )
@@ -1155,6 +1165,7 @@ def test_storage_cleanup_cannot_race_a_new_project_reader_lease(
                 owner_id,
                 object_key,
                 str(fallback_path),
+                storage_profile_id="test-storage-profile",
                 file_attachment_id=file_id,
             )
         except BaseException as exc:
@@ -1471,7 +1482,8 @@ def test_expired_reader_lease_is_preserved_and_blocks_destructive_cleanup(
 
     suffix = uuid4().hex
     owner_id = file_id = None
-    lease_id = f"expired-{suffix}"
+    # Reader lease IDs use the canonical UUID text representation (36 chars).
+    lease_id = str(uuid4())
     object_key = f"users/expired-reader-{suffix}.txt"
     try:
         with session_factory() as setup_db:
