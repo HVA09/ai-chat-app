@@ -813,7 +813,22 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
     local_path = tmp_path / str(attachment.user_id) / attachment.stored_filename
     local_path.unlink()
 
+    from sqlalchemy.orm import Session
+
     from app.services import file_read_leases
+
+    # The db_session fixture deliberately keeps an outer transaction open.
+    # A normal SessionLocal connection cannot see the lease inserted inside
+    # that uncommitted transaction; bind the release session to the same test
+    # connection while preserving a separate SQLAlchemy Session/savepoint.
+    monkeypatch.setattr(
+        file_read_leases,
+        "SessionLocal",
+        lambda: Session(
+            bind=db_session.connection(),
+            join_transaction_mode="create_savepoint",
+        ),
+    )
 
     release_calls = []
     original_release = file_read_leases.release_file_read_lease
