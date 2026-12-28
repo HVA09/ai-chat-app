@@ -578,11 +578,13 @@ def test_project_delete_keeps_attachments_private_and_out_of_workspace_rag(
     from app.models.file_attachment import FileAttachment
     from app.models.file_chunk import FileChunk
     from app.models.project_memory import ProjectMemory
+    from app.models.storage_profile import StorageProfile
     from app.models.user import User
     from app.models.workspace import WorkspaceMember, WorkspaceRole
     from app.services import rag
 
     monkeypatch.setattr(app_settings, "UPLOAD_DIR", str(tmp_path))
+    from app.services.storage_profiles import get_or_create_active_storage_profile
     for setting_name in (
         "S3_BUCKET",
         "S3_ENDPOINT_URL",
@@ -630,8 +632,10 @@ def test_project_delete_keeps_attachments_private_and_out_of_workspace_rag(
     file_path = Path(app_settings.UPLOAD_DIR) / str(owner.id) / stored_filename
     file_path.parent.mkdir(parents=True, exist_ok=True)
     file_path.write_bytes(payload)
+    storage_profile = get_or_create_active_storage_profile(db_session)
     attachment = FileAttachment(
         user_id=owner.id,
+        storage_profile_id=storage_profile.id,
         workspace_id=workspace["id"],
         project_id=project["id"],
         original_filename="private-attachment.txt",
