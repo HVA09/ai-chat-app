@@ -296,8 +296,8 @@ def test_second_session_can_use_only_pool_slot_while_external_io_is_blocked(
                     image_path = tmp_path / f"{scenario['file_id']}.png"
                     image_path.write_bytes(b"\x89PNG\r\n")
                     monkeypatch.setattr(
-                        storage,
-                        "materialize_file",
+                        chat_router_module,
+                        "leased_materialize_file",
                         lambda *_args, **_kwargs: nullcontext(image_path),
                     )
 
@@ -436,17 +436,17 @@ def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
 
         monkeypatch.setattr(image_rag, "get_ai_vision_reply", fake_vision)
 
-        def blocked_index_file_chunks(db, file):
-            assert file.extracted_text == (
-                "[IMAGE DESCRIPTION] A test-only image description."
-            )
-            assert db.expire_on_commit is True
+        def blocked_prepare_file_index(text):
+            assert text == "[IMAGE DESCRIPTION] A test-only image description."
             embedding_started.set()
             if not resume_embedding.wait(timeout=5):
                 raise TimeoutError("test did not resume the mocked embeddings operation")
-            return 1
+            return "prepared-image-index"
 
-        monkeypatch.setattr(image_rag, "index_file_chunks", blocked_index_file_chunks)
+        monkeypatch.setattr(image_rag, "prepare_file_index", blocked_prepare_file_index)
+        monkeypatch.setattr(
+            image_rag, "persist_file_index", lambda _db, _file, _prepared: 1
+        )
 
         def run_image_indexing():
             db = PoolSession()
