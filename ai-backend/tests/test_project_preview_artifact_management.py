@@ -313,10 +313,8 @@ def test_delete_project_commits_preview_cleanup_intents_before_dispatch(
     db_session.commit()
 
     dispatches = []
-    from app.services import storage_cleanup_outbox
-
     monkeypatch.setattr(
-        storage_cleanup_outbox, "dispatch_storage_cleanup", lambda: dispatches.append("wake")
+        projects_router, "dispatch_storage_cleanup", lambda: dispatches.append("wake")
     )
 
     response = client.delete(f"/projects/{project['id']}", headers=headers)
