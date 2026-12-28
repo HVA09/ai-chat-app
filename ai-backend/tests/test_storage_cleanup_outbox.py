@@ -849,6 +849,7 @@ def test_cleanup_worker_quarantines_profile_not_available_on_this_worker(
         root_path="/legacy/storage/root",
     )
     db_session.add(profile)
+    db_session.flush()  # Persist the referenced profile before the outbox row.
     row = StorageCleanupOutbox(
         operation="delete_user_prefix",
         user_id=987654397,
@@ -947,7 +948,9 @@ def test_successful_upload_compensation_outbox_releases_lease_and_intent(
         status="pending",
         available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
     )
-    db_session.add_all([lease, intent, row])
+    db_session.add(lease)
+    db_session.flush()  # UploadCleanupIntent.lease_id is an immediate FK.
+    db_session.add_all([intent, row])
     db_session.commit()
     row_id = row.id
 
