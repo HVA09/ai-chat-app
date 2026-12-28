@@ -55,7 +55,7 @@ def sign_test_evidence(
     expires_at: int = 1_300,
     policy_version: str = TEST_POLICY_VERSION,
 ) -> TestPlacementEnvelope:
-    """Create synthetic evidence using a disposable test-only HMAC key."""
+    """Create synthetic evidence using a deterministic test-only HMAC key."""
     payload = _canonical_payload(identity, evidence_id, issued_at, expires_at, policy_version)
     signature = hmac.new(_TEST_ONLY_KEY, payload, hashlib.sha256).hexdigest()
     return TestPlacementEnvelope(identity, evidence_id, issued_at, expires_at, policy_version, signature)

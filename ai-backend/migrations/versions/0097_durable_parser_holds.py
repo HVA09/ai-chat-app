@@ -1,7 +1,7 @@
 """Create fail-closed durable parser holds.
 
 Revision ID: 0097_durable_parser_holds
-Revises: 0091_posthog_analytics_consent
+Revises: 0096_upload_admission_barrier
 """
 from typing import Sequence, Union
 
