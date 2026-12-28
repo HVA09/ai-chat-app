@@ -741,7 +741,7 @@ def test_file_cleanup_without_profile_is_quarantined(db_session, tmp_path, monke
 
     assert row.storage_profile_id is None
     assert row.status == "unresolved"
-    assert "no verified storage provenance" in row.last_error
+    assert "verified storage-profile provenance" in row.last_error
 
 
 def test_cleanup_worker_quarantines_pending_row_without_profile_before_storage_io(
@@ -778,7 +778,7 @@ def test_cleanup_worker_quarantines_pending_row_without_profile_before_storage_i
     assert saved.status == "unresolved"
     assert saved.locked_at is None
     assert saved.lease_token is None
-    assert "no verified storage provenance" in saved.last_error
+    assert "verified storage-profile provenance" in saved.last_error
     assert user_dir.exists()
     assert (user_dir / "keep.bin").read_bytes() == b"must remain"
     assert storage_calls == []
