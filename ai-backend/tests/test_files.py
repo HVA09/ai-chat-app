@@ -386,7 +386,7 @@ def test_workspace_file_is_shared_with_members_but_personal_files_are_not(client
     db_session.add(
         WorkspaceMember(
             workspace_id=workspace.id,
-            user_id=member_id,
+            user_id=member.id,
             role=WorkspaceRole.member,
         )
     )
@@ -504,14 +504,14 @@ def test_project_upload_requires_project_edit_permission(
     db_session.add(
         WorkspaceMember(
             workspace_id=workspace.id,
-            user_id=member_id,
+            user_id=member.id,
             role=WorkspaceRole.member,
         )
     )
     db_session.add(
         ProjectMember(
             project_id=project_id,
-            user_id=member_id,
+            user_id=member.id,
             role=ProjectMemberRole.viewer,
         )
     )
@@ -561,13 +561,13 @@ def test_project_upload_rechecks_edit_permission_after_storage_io(
     db_session.add(
         WorkspaceMember(
             workspace_id=workspace.id,
-            user_id=member_id,
+            user_id=member.id,
             role=WorkspaceRole.member,
         )
     )
     project_member = ProjectMember(
         project_id=project_id,
-        user_id=member_id,
+        user_id=member.id,
         role=ProjectMemberRole.editor,
     )
     db_session.add(project_member)
