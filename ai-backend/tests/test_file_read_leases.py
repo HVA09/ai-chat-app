@@ -138,12 +138,14 @@ def test_committed_account_deletion_preserves_reader_lease_until_prefix_cleanup(
 ):
     """Verify durable lease evidence across account cascades using committed sessions."""
     from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
 
     from sqlalchemy.orm import sessionmaker
 
     bind = db_session.get_bind()
     engine = bind.engine if hasattr(bind, "engine") else bind
     from app.models.file_attachment import FileAttachment
+    from app.models.storage_profile import StorageProfile
 
     # Use the same test-configured engine as the suite, but independent,
     # committed sessions rather than importing pytest's conftest module.
@@ -159,6 +161,13 @@ def test_committed_account_deletion_preserves_reader_lease_until_prefix_cleanup(
 
     monkeypatch.setattr(file_read_leases, "SessionLocal", TestingSessionLocal)
     monkeypatch.setattr(users_router, "verify_password", lambda *_args: True)
+    profile_id = f"reader-test-{uuid4().hex}"
+    from app.services import storage_profiles
+    monkeypatch.setattr(
+        storage_profiles,
+        "capture_active_storage_binding",
+        lambda: (profile_id, {"provider": "local", "root_path": "/tmp"}),
+    )
     monkeypatch.setattr(users_router, "dispatch_storage_cleanup", lambda: None)
 
     setup_db = TestingSessionLocal()
@@ -167,9 +176,11 @@ def test_committed_account_deletion_preserves_reader_lease_until_prefix_cleanup(
         hashed_password="test-hash",
     )
     setup_db.add(user)
+    setup_db.add(StorageProfile(id=profile_id, provider="local", root_path="/tmp"))
     setup_db.flush()
     attachment = FileAttachment(
         user_id=user.id,
+        storage_profile_id=profile_id,
         original_filename="active.txt",
         stored_filename="reader-lease-account-delete.txt",
         object_key=f"users/{user.id}/reader-lease-account-delete.txt",
@@ -217,7 +228,7 @@ def test_committed_account_deletion_preserves_reader_lease_until_prefix_cleanup(
         verify_db.close()
 
     with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
-        _perform_storage_cleanup("delete_user_prefix", user_id, None, None)
+        _perform_storage_cleanup("delete_user_prefix", user_id, None, None, storage_profile_id=profile_id)
 
     assert file_read_leases.has_active_user_read_leases(user_id) is True
 
@@ -235,6 +246,7 @@ def test_account_delete_waits_for_inflight_reader_lease_acquisition_on_postgres(
     bind = db_session.get_bind()
     engine = bind.engine if hasattr(bind, "engine") else bind
     from app.models.file_attachment import FileAttachment
+    from app.models.storage_profile import StorageProfile
     from app.models.file_attachment_read_lease import FileAttachmentReadLease
     from app.models.user import User
     from app.routers import users as users_router
@@ -248,6 +260,13 @@ def test_account_delete_waits_for_inflight_reader_lease_acquisition_on_postgres(
     session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
     monkeypatch.setattr(users_router, "verify_password", lambda *_args: True)
+    profile_id = f"reader-test-{uuid4().hex}"
+    from app.services import storage_profiles
+    monkeypatch.setattr(
+        storage_profiles,
+        "capture_active_storage_binding",
+        lambda: (profile_id, {"provider": "local", "root_path": "/tmp"}),
+    )
     monkeypatch.setattr(users_router, "dispatch_storage_cleanup", lambda: None)
 
     suffix = uuid4().hex
@@ -257,9 +276,11 @@ def test_account_delete_waits_for_inflight_reader_lease_acquisition_on_postgres(
         hashed_password="test-only-hash",
     )
     setup_db.add(user)
+    setup_db.add(StorageProfile(id=profile_id, provider="local", root_path="/tmp"))
     setup_db.flush()
     attachment = FileAttachment(
         user_id=user.id,
+        storage_profile_id=profile_id,
         original_filename="racing-reader.txt",
         stored_filename="racing-reader.txt",
         object_key=f"users/{user.id}/racing-reader.txt",
@@ -346,7 +367,7 @@ def test_account_delete_waits_for_inflight_reader_lease_acquisition_on_postgres(
             assert lease.expires_at > datetime.now(timezone.utc)
 
         with pytest.raises(file_read_leases.ActiveFileReadLeaseError):
-            _perform_storage_cleanup("delete_user_prefix", user_id, None, None)
+            _perform_storage_cleanup("delete_user_prefix", user_id, None, None, storage_profile_id=profile_id)
         assert file_read_leases.has_active_user_read_leases(user_id) is True
     finally:
         allow_lease_commit.set()
@@ -1222,6 +1243,7 @@ def test_storage_cleanup_defers_until_active_reader_lease_is_released(
         FileReadLeaseFenceCounter,
     )
     from app.models.project import WorkspaceProject
+    from app.models.storage_profile import StorageProfile
     from app.models.user import User
     from app.models.workspace import Workspace
 
@@ -1231,6 +1253,13 @@ def test_storage_cleanup_defers_until_active_reader_lease_is_released(
         bind=engine, autoflush=False, expire_on_commit=False
     )
     monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
+    profile_id = f"reader-test-{uuid4().hex}"
+    from app.services import storage_profiles
+    monkeypatch.setattr(
+        storage_profiles,
+        "capture_active_storage_binding",
+        lambda: (profile_id, {"provider": "local", "root_path": str(tmp_path)}),
+    )
 
     suffix = uuid4().hex
     owner_id = workspace_id = project_id = file_id = None
@@ -1245,6 +1274,7 @@ def test_storage_cleanup_defers_until_active_reader_lease_is_released(
             hashed_password="test-only-hash",
         )
         setup_db.add(owner)
+        setup_db.add(StorageProfile(id=profile_id, provider="local", root_path=str(tmp_path)))
         setup_db.flush()
         workspace = Workspace(
             owner_id=owner.id, name=f"Active lease cleanup {suffix}"
@@ -1261,6 +1291,7 @@ def test_storage_cleanup_defers_until_active_reader_lease_is_released(
         setup_db.flush()
         attachment = FileAttachment(
             user_id=owner.id,
+            storage_profile_id=profile_id,
             workspace_id=workspace.id,
             project_id=project.id,
             original_filename="active-lease-cleanup.txt",
@@ -1308,6 +1339,7 @@ def test_storage_cleanup_defers_until_active_reader_lease_is_released(
                 object_key,
                 str(fallback_path),
                 file_attachment_id=file_id,
+                storage_profile_id=profile_id,
             )
         assert delete_calls == [], "storage deletion ran while a reader lease was active"
 
@@ -1323,6 +1355,7 @@ def test_storage_cleanup_defers_until_active_reader_lease_is_released(
             object_key,
             str(fallback_path),
             file_attachment_id=file_id,
+            storage_profile_id=profile_id,
         )
         assert delete_calls == [(object_key, fallback_path)]
     finally:
@@ -1590,7 +1623,7 @@ def test_materialize_file_unlinks_temp_when_source_close_fails(monkeypatch, tmp_
         temp_paths.append(Path(temporary.name))
         return temporary
 
-    monkeypatch.setattr(storage, "_s3_enabled", lambda: True)
+    monkeypatch.setattr(storage, "_s3_enabled", lambda _binding=None: True)
     monkeypatch.setattr(storage, "open_file", lambda *_args, **_kwargs: source)
     monkeypatch.setattr(storage, "NamedTemporaryFile", capture_temp_file)
 
