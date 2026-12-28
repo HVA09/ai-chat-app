@@ -45,6 +45,7 @@ from app.models.file_attachment_read_lease import (
     FileAttachmentReadLease,
     FileReadLeaseFenceCounter,
 )
+from app.models.durable_parser_hold import DurableParserHold
 
 __all__ = [
     "User",
@@ -100,6 +101,7 @@ __all__ = [
     "StorageProfile",
     "FileAttachmentReadLease",
     "FileReadLeaseFenceCounter",
+    "DurableParserHold",
     "WorkspaceRBACRole",
     "WorkspaceRBACPermission",
 ]
