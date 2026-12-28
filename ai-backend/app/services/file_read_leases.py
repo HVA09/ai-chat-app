@@ -525,14 +525,17 @@ def stream_file_with_lease(
     stopped = Event()
     lease_lost = Event()
     close_failed = Event()
+    # Capture the generation once while the opaque ReaderLeaseHandle is intact.
+    # All heartbeat, release, and unresolved transitions must target this exact
+    # generation even if the handle crosses iterator/thread boundaries.
+    fencing_token = _lease_fencing_token(lease_id, None)
+    if fencing_token is None:
+        raise ValueError("File stream requires a fenced reader lease handle")
 
     def heartbeat() -> None:
         while not stopped.wait(heartbeat_interval):
             try:
-                token = _lease_fencing_token(lease_id, None)
-                renew_kwargs = {}
-                if token is not None:
-                    renew_kwargs["fencing_token"] = token
+                renew_kwargs = {"fencing_token": fencing_token}
                 if reader_user_id is not None:
                     renew_kwargs["reader_user_id"] = reader_user_id
                 renewed = renew_file_read_lease(lease_id, **renew_kwargs)
@@ -582,11 +585,13 @@ def stream_file_with_lease(
         if not worker.is_alive() and not close_failed.is_set():
             release_file_read_lease(
                 lease_id,
+                fencing_token=fencing_token,
                 close_evidence="stream_body_close_confirmed",
             )
         elif worker.is_alive() or close_failed.is_set():
             mark_file_read_lease_unresolved(
                 lease_id,
+                fencing_token=fencing_token,
                 reason=(
                     "stream_body_close_failed"
                     if close_failed.is_set()
