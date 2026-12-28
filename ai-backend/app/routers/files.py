@@ -199,7 +199,15 @@ def _get_owned_conversation(conversation_id: int, current_user: User, db: Sessio
 def _get_accessible_project(
     project_id: int, current_user: User, db: Session
 ) -> WorkspaceProject:
-    project = db.get(WorkspaceProject, project_id)
+    # This helper is also called after external I/O boundaries. Do not trust
+    # a WorkspaceProject instance cached before a concurrent ownership/scope
+    # change; re-read the row from the current database snapshot.
+    project = (
+        db.query(WorkspaceProject)
+        .populate_existing()
+        .filter(WorkspaceProject.id == project_id)
+        .first()
+    )
     if not project:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="المشروع غير موجود")
     _get_workspace_membership(project.workspace_id, current_user, db)
@@ -211,6 +219,10 @@ def _get_workspace_membership(
 ) -> WorkspaceMember:
     membership = (
         db.query(WorkspaceMember)
+        # Authorization is rechecked after storage/provider waits. Refresh an
+        # identity already present in this Session so a concurrent removal or
+        # role change cannot survive through the ORM identity map.
+        .populate_existing()
         .filter(
             WorkspaceMember.workspace_id == workspace_id,
             WorkspaceMember.user_id == current_user.id,
