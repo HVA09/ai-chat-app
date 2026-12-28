@@ -1340,7 +1340,7 @@ def test_personal_upload_indexing_cannot_outlive_account_deletion(
     def fake_put_file(path, object_key, _content_type, **_kwargs):
         objects[object_key] = path.read_bytes()
 
-    def fake_delete_user_objects(_user_id):
+    def fake_delete_user_objects(_user_id, **_kwargs):
         objects.clear()
 
     def delayed_prepare(attachment):
@@ -1505,7 +1505,7 @@ def test_personal_upload_embedding_failure_after_account_deletion_is_clean_404(
         objects.pop(object_key, None)
         fallback_path.unlink(missing_ok=True)
 
-    def fake_delete_user_objects(_user_id):
+    def fake_delete_user_objects(_user_id, **_kwargs):
         objects.clear()
 
     def fail_prepare_after_delete(attachment):
