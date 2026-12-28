@@ -420,8 +420,8 @@ def test_second_session_can_use_pool_slot_during_blocked_image_embeddings(
         image_path.write_bytes(b"\x89PNG\r\n")
 
         monkeypatch.setattr(
-            storage,
-            "materialize_file",
+            image_rag,
+            "leased_materialize_file",
             lambda *_args, **_kwargs: nullcontext(image_path),
         )
 
