@@ -563,7 +563,6 @@ async def upload_file(
                             object_key,
                             destination,
                             storage_profile_id=storage_profile.id,
-                            binding=upload_binding,
                         )
                         db.commit()
                         dispatch_storage_cleanup()
@@ -679,7 +678,6 @@ async def upload_file(
                 object_key,
                 destination,
                 storage_profile_id=storage_profile.id,
-                binding=upload_binding,
             )
             db.commit()
             dispatch_storage_cleanup()
