@@ -509,7 +509,7 @@ def test_preview_registry_refuses_to_relabel_same_artifact_across_profiles(
             db_session, project["id"], second, second.size_bytes, list(second.file_paths)
         )
 
-    db_session.rollback()
+    db_session.expire_all()
     saved = db_session.query(ProjectPreviewArtifact).filter_by(
         project_id=project["id"],
         artifact_id="same-artifact-id",
