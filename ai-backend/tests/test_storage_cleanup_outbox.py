@@ -741,7 +741,7 @@ def test_file_cleanup_without_profile_is_quarantined(db_session, tmp_path, monke
 
     assert row.storage_profile_id is None
     assert row.status == "unresolved"
-    assert "verified storage-profile provenance" in row.last_error
+    assert "verified storage provenance" in row.last_error
 
 
 def test_cleanup_worker_quarantines_pending_row_without_profile_before_storage_io(
