@@ -813,9 +813,21 @@ def test_object_storage_upload_download_delete_survives_local_file_loss(
     local_path = tmp_path / str(attachment.user_id) / attachment.stored_filename
     local_path.unlink()
 
+    from app.services import file_read_leases
+
+    release_calls = []
+    original_release = file_read_leases.release_file_read_lease
+
+    def track_release(lease_id, **kwargs):
+        release_calls.append((str(lease_id), dict(kwargs)))
+        return original_release(lease_id, **kwargs)
+
+    monkeypatch.setattr(file_read_leases, "release_file_read_lease", track_release)
+
     downloaded = client.get(f"/files/{file_id}", headers=headers)
     assert downloaded.status_code == 200
     assert downloaded.content == original_bytes
+    assert release_calls, "stream finalization did not invoke release_file_read_lease"
 
     deleted = client.delete(f"/files/{file_id}", headers=headers)
     assert deleted.status_code == 204
