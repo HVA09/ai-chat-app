@@ -116,6 +116,10 @@ def require_workspace_permission(
         raise PermissionError(f"Missing workspace permission: {permission}")
 
 
-def role_permissions(db: Session, role: WorkspaceRBACRole) -> set[str]:
-    db.refresh(role, attribute_names=["permissions"])
+def role_permissions(db: Session | None, role: WorkspaceRBACRole) -> set[str]:
+    # Response serialization may call this helper without a Session after the
+    # role and its permissions have already been loaded. Refresh only when a
+    # live Session is supplied; authorization paths still pass their Session.
+    if db is not None:
+        db.refresh(role, attribute_names=["permissions"])
     return {item.permission for item in role.permissions}
