@@ -1315,6 +1315,7 @@ def test_storage_cleanup_defers_until_active_reader_lease_is_released(
                 file_attachment_id=attachment.id,
                 user_id=owner.id,
                 expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+                fencing_token=1,
             )
         )
         setup_db.commit()
