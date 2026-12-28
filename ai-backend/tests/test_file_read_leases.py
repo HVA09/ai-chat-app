@@ -5,6 +5,7 @@ import time
 import pytest
 
 from app.services import file_read_leases
+from app.services.file_read_leases import ReaderLeaseHandle
 
 
 class BlockingBody:
@@ -39,7 +40,7 @@ def test_stream_lease_heartbeat_runs_while_storage_read_is_blocked(monkeypatch):
     monkeypatch.setattr(
         file_read_leases,
         "renew_file_read_lease",
-        lambda lease_id: renewals.append(lease_id) or True,
+        lambda lease_id, **_kwargs: renewals.append(lease_id) or True,
     )
     monkeypatch.setattr(
         file_read_leases,
@@ -47,7 +48,7 @@ def test_stream_lease_heartbeat_runs_while_storage_read_is_blocked(monkeypatch):
         lambda lease_id, **_kwargs: releases.append(lease_id),
     )
 
-    stream = file_read_leases.stream_file_with_lease(body, "lease-1", heartbeat_interval=0.01)
+    stream = file_read_leases.stream_file_with_lease(body, ReaderLeaseHandle("lease-1", 1), heartbeat_interval=0.01)
     received = []
     consumer = Thread(target=lambda: received.extend(stream))
     consumer.start()
@@ -66,13 +67,13 @@ def test_stream_lease_heartbeat_runs_while_storage_read_is_blocked(monkeypatch):
 def test_stream_stops_when_lease_heartbeat_cannot_renew(monkeypatch):
     body = BlockingBody()
     releases = []
-    monkeypatch.setattr(file_read_leases, "renew_file_read_lease", lambda _lease_id: False)
+    monkeypatch.setattr(file_read_leases, "renew_file_read_lease", lambda _lease_id, **_kwargs: False)
     monkeypatch.setattr(
         file_read_leases,
         "release_file_read_lease",
         lambda lease_id, **_kwargs: releases.append(lease_id),
     )
-    stream = file_read_leases.stream_file_with_lease(body, "lease-2", heartbeat_interval=0.01)
+    stream = file_read_leases.stream_file_with_lease(body, ReaderLeaseHandle("lease-2", 2), heartbeat_interval=0.01)
     errors = []
 
     def consume():
@@ -124,7 +125,7 @@ def test_stream_keeps_lease_when_heartbeat_worker_does_not_stop(monkeypatch):
     )
 
     stream = file_read_leases.stream_file_with_lease(
-        body, "lease-stuck-heartbeat", heartbeat_interval=0.01
+        body, ReaderLeaseHandle("lease-stuck-heartbeat", 3), heartbeat_interval=0.01
     )
     assert list(stream) == [b"chunk"]
     assert body.closed
@@ -394,7 +395,7 @@ def test_asgi_client_disconnect_closes_stream_and_releases_reader_lease(monkeypa
     monkeypatch.setattr(
         file_read_leases,
         "renew_file_read_lease",
-        lambda _lease_id: True,
+        lambda _lease_id, **_kwargs: True,
     )
     monkeypatch.setattr(
         file_read_leases,
@@ -403,7 +404,7 @@ def test_asgi_client_disconnect_closes_stream_and_releases_reader_lease(monkeypa
     )
 
     stream = file_read_leases.stream_file_with_lease(
-        body, "lease-asgi-disconnect", heartbeat_interval=60
+        body, ReaderLeaseHandle("lease-asgi-disconnect", 4), heartbeat_interval=60
     )
     response = LeaseAwareStreamingResponse(stream, media_type="text/plain")
 
@@ -1408,7 +1409,7 @@ def test_stream_retains_lease_when_body_close_fails(monkeypatch):
     )
 
     stream = file_read_leases.stream_file_with_lease(
-        CloseFailBody(), "lease-close-failure", heartbeat_interval=60
+        CloseFailBody(), ReaderLeaseHandle("lease-close-failure", 5), heartbeat_interval=60
     )
 
     assert list(stream) == [b"chunk"]
