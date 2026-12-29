@@ -130,3 +130,28 @@ The later unfinalized-upload compensation path follows the same durable-intent-t
 - Queue/claim/heartbeat/finalize helpers currently have no application callsites found (definition + tests only). Do not design around them as active production flows without a new callsite audit; retain service-contract tests if they remain public helpers.
 
 This audit narrows the live call graph and identifies a direct-delete bypass that any complete guard integration must close. It still does **not** prove a global acyclic order. No runtime changes or tests are claimed.
+
+## Workspace membership / assistant snapshot / account-deletion audit — 2026-12-29
+
+Reviewed workspace membership, RBAC, project-member, assistant-share, assistant-version restore/delete, account-deletion, and retention paths on PR #832 HEAD `99d2d132478794d089f141c5a45a903150f5c902`.
+
+### Confirmed existing lock sequences
+
+- Workspace membership role changes/removal, invitation revocation, RBAC role changes, assistant workspace-share changes, and project-member mutations serialize through `lock_workspaces_for_update()`, then re-read authorization/membership after acquiring the Workspace lock.
+- Project import takes User → Workspace before creating the project.
+- Account deletion takes User → workspace locks through account-retention, then Assistant → AssistantVersion → links/files before enqueuing account-prefix cleanup and deleting User.
+- Assistant snapshot restore: sorted shared Workspace locks → Assistant `FOR UPDATE` → AssistantVersion `FOR UPDATE` → AssistantFileLink replacement.
+- Retention privatization: Workspace → sorted Assistant → sorted AssistantVersion → AssistantFileLink → FileAttachment update.
+- Assistant deletion uses the same workspace → assistant context before cascade deletion.
+- Workspace membership/RBAC paths generally lock Workspace without locking User; do not introduce a Workspace → User edge.
+- Upload cleanup intent enqueue currently locks User (when present) → FileAttachment → UploadCleanupIntent. Ownerless enqueue after User deletion remains supported.
+
+### Deadlock hazards for proposed guards
+
+1. Prefix guard position is unresolved. Account deletion currently follows User → Workspace before it enqueues account-prefix cleanup. If upload takes User → prefix guard → Workspace while account deletion takes User → Workspace → prefix guard, the paths can deadlock. Account deletion and upload admission must acquire/commit the prefix barrier at a compatible point before entering conflicting Workspace chains, or use another formally proven acyclic protocol.
+2. Object guard must precede every FileAttachment lock/update and every direct external delete: request compensation, file deletion, retention privatization, and outbox completion. Guarding only the cleanup worker is insufficient.
+3. Existing Workspace → Assistant → AssistantVersion order is explicit in source comments. Do not place guards after Assistant in one path and before Assistant in another if both paths later touch object/file state.
+4. Workspace membership/RBAC mutations need no storage guard unless their authorization state participates in reader admission; they must continue serializing on Workspace and must not acquire User after Workspace.
+5. The final wait-for graph must include User, prefix/object guards, Workspace, Assistant, AssistantVersion, AssistantFileLink, FileAttachment, UploadLease, DurableParserHold, reader leases/fences, UploadCleanupIntent, StorageCleanupOutbox, and account-deletion cascades.
+
+**No complete global acyclic order is proven.** No runtime code, migration, or guard tests were added in this audit.
