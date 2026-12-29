@@ -325,3 +325,25 @@ A repository-wide search of the current `main` storage callsites found two non-t
 These are operational probes, not user attachment or preview objects. The CHAT-012 resource-guard implementation must explicitly classify them rather than silently treating every storage API call as a tenant object. Acceptable treatment is a narrowly scoped, documented maintenance namespace/credential policy for the `smoke/` prefix, with unique object keys, bounded lifetime, and cleanup-failure visibility. Do not grant a broad bypass to the storage adapter, and do not allow callers to select arbitrary prefixes as “smoke”. Include the operational smoke scripts in the final repository-wide storage-callsite inventory and tests for namespace isolation/cleanup behavior.
 
 The application tenant paths remain subject to the shared durable admission/deleting barrier: attachment uploads and reads, preview publish/read/compensation, tool-generated project archives, and cleanup workers. This operational exception does not resolve any of the outstanding global lock-order or external-I/O barrier proof obligations.
+
+
+## Upload ingress and cleanup-worker re-entry — 2026-12-30
+
+### Direct upload admission is still after local byte staging
+
+A fresh read of `ai-backend/app/routers/files.py::upload_file` on `main` confirms the request currently:
+
+1. validates the initial identity/quota/scope and captures the storage binding;
+2. creates the local staging destination and releases the DB connection;
+3. reads the request body in chunks into a `.upload-*` temporary file, then moves it to the per-user local destination;
+4. only after the complete body is staged, acquires `lock_user_for_update`, revalidates the active user, creates `UploadLease`, and commits before remote `put_file`.
+
+Therefore, account deletion can win the User-row lock while the upload body is being staged. The later admission lock should reject the upload before remote provider write, and the route removes the destination on that rejection, but the upload has already consumed request bandwidth, local disk, and staging work without a durable ingress lease. This is a confirmed ordering fact, not evidence that a remote object can be written after account deletion. The required fix remains: acquire and commit a durable ingress admission before reading request bytes, with no DB connection held during streaming; make staging identity and crash cleanup durable and scoped to the same lease. Revalidate the User and relevant workspace/domain state before provider I/O and finalization.
+
+### Cleanup outbox stale-running reclaim does not fence provider I/O
+
+`ai-backend/app/tasks.py::_run_storage_cleanup_outbox_batch` selects `running` rows whose `locked_at` is older than 15 minutes, replaces their `lease_token`, commits, and invokes `_perform_storage_cleanup` outside the claim transaction. Completion/failure updates are fenced by the token, but the token is not presented to the object-storage provider and cannot cancel or serialize an earlier worker already executing `delete_file` / `delete_user_objects`.
+
+This is a confirmed control-flow limitation. It does not prove that every provider performs a non-idempotent delete or that data corruption has occurred; it proves that database ownership fencing alone cannot establish exclusive external-I/O ownership after stale reclaim. A late old worker and a new worker can overlap provider operations. Before CHAT-012 implementation is considered safe, choose and prove a provider-I/O barrier strategy (for example, durable deleting guard plus no stale reclaim until the previous worker is proven stopped, or provider-side conditional/versioned operations with equivalent fencing). A timeout or new database token alone is not termination evidence. Add a deterministic two-worker test that pauses the first worker inside provider I/O, advances beyond the reclaim threshold, starts a second worker, and asserts the second cannot enter provider I/O until the first is conclusively stopped or the provider contract safely fences it.
+
+These findings add to, rather than replace, the existing global lock-order, preview reader, parser source-open, direct compensation-delete, and account-prefix barrier proof obligations. No runtime code or migration is changed by this documentation update.
