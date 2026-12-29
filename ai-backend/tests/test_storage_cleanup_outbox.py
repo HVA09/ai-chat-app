@@ -501,8 +501,8 @@ def test_postgres_two_workers_claim_distinct_outbox_rows_concurrently(monkeypatc
 
 
 
-def test_postgres_recovers_after_storage_cleanup_succeeds_but_completion_commit_fails(monkeypatch):
-    """An expired lease retries idempotent cleanup if completion could not persist."""
+def test_postgres_quarantines_cleanup_after_completion_commit_fails(monkeypatch):
+    """An uncertain external delete is quarantined, never automatically repeated."""
     import pytest
     from app.database import SessionLocal as IndependentSessionLocal
 
@@ -558,15 +558,17 @@ def test_postgres_recovers_after_storage_cleanup_succeeds_but_completion_commit_
             expiry_db.commit()
 
         monkeypatch.setattr(tasks, "SessionLocal", IndependentSessionLocal)
-        assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 1
-        assert len(cleanup_calls) == 2
+        assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 0
+        assert len(cleanup_calls) == 1
 
         with IndependentSessionLocal() as verify_db:
             saved = verify_db.get(StorageCleanupOutbox, row_id)
-            assert saved.status == "completed"
-            assert saved.attempt_count == 2
+            assert saved.status == "unresolved"
+            assert saved.attempt_count == 1
             assert saved.lease_token is None
-            assert saved.completed_at is not None
+            assert saved.locked_at is None
+            assert saved.completed_at is None
+            assert "external deletion may still be in flight" in saved.last_error
 
     finally:
         with IndependentSessionLocal() as cleanup_db:
