@@ -313,3 +313,15 @@ Source reviewed: PR #832 HEAD `99d2d132478794d089f141c5a45a903150f5c902`, `ai-ba
 The future object barrier must be the serialization point shared by admission and deletion. It must not weaken the current active/unresolved blocker semantics. If renewal is not made to acquire the object guard, the alternative must explicitly prove row-lock/fence ordering and post-barrier renewal rejection at the database isolation level in use. A check performed in a separate session before provider deletion is insufficient. No timeout-based auto-release or automatic guard reopening is allowed.
 
 These findings refine the source-level proof only. They are not PostgreSQL concurrency test results, do not establish a complete acyclic lock order, and do not authorize a migration or runtime wiring.
+
+
+## Operational storage smoke boundary — 2026-12-30
+
+A repository-wide search of the current `main` storage callsites found two non-tenant operational smoke paths in addition to the application paths already covered above:
+
+- `ai-backend/scripts/storage_smoke.py` writes, reads, and deletes a unique `smoke/ai-chat-app-storage-smoke-{uuid}.txt` object.
+- `ai-backend/scripts/start.sh` can optionally perform the same upload/read/delete round-trip under `smoke/render-startup-{uuid}.txt` when `STORAGE_SMOKE_ON_START=true`.
+
+These are operational probes, not user attachment or preview objects. The CHAT-012 resource-guard implementation must explicitly classify them rather than silently treating every storage API call as a tenant object. Acceptable treatment is a narrowly scoped, documented maintenance namespace/credential policy for the `smoke/` prefix, with unique object keys, bounded lifetime, and cleanup-failure visibility. Do not grant a broad bypass to the storage adapter, and do not allow callers to select arbitrary prefixes as “smoke”. Include the operational smoke scripts in the final repository-wide storage-callsite inventory and tests for namespace isolation/cleanup behavior.
+
+The application tenant paths remain subject to the shared durable admission/deleting barrier: attachment uploads and reads, preview publish/read/compensation, tool-generated project archives, and cleanup workers. This operational exception does not resolve any of the outstanding global lock-order or external-I/O barrier proof obligations.
