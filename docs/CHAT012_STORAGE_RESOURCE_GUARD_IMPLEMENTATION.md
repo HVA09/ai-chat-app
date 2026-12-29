@@ -241,3 +241,25 @@ Repository-wide search on PR #832 HEAD `99d2d132478794d089f141c5a45a903150f5c902
 The production inventory is therefore normal uploads, agent archives, preview writes/reads, attachment downloads/materialization, per-object compensation/outbox deletion, and account-prefix bulk deletion. Smoke scripts are not request paths, but should remain explicit operational exceptions. Re-run the inventory after integration and prove every production callsite is behind the appropriate prefix/object/read admission.
 
 No runtime changes or tests were made by this inventory pass.
+## Correction to the candidate ordering — 2026-12-29
+
+The earlier candidate listed Workspace locks before object guards, but also said every required guard must be acquired before any domain-row lock. Those two statements conflict because Workspace itself is a domain row. **That candidate ordering is internally inconsistent and must not be implemented as written.**
+
+A more coherent *proof candidate* to investigate is:
+1. Non-locking preflight reads discover the complete resource-key set and relevant owner/workspace IDs. Treat this snapshot as advisory only.
+2. In one transaction, lock User rows in ascending ID order.
+3. Acquire all applicable account-prefix guards in canonical order.
+4. Acquire the complete set of object guards in canonical `(storage_profile_id, canonical_object_key_digest)` order.
+5. Only then lock Workspace and all other domain rows (Project, ProjectPreviewArtifact, Assistant, AssistantVersion, UploadLease, DurableParserHold, FileAttachment, reader lease/fence, cleanup intent/outbox), following a single explicitly proven order.
+6. Revalidate authorization, object manifests, storage profile provenance, and the complete resource-key set under the domain locks. If the preflight set changed, roll back and retry from step 1 with a bounded retry policy; never acquire newly discovered guards incrementally after domain locks.
+
+This is still **unproven**. It must be checked against every callsite, especially project deletion/preview expiry (object keys discovered from manifests), retention (keys discovered from AssistantVersion links), account-prefix cleanup (prefix barrier blocks new admissions before enumerating existing objects), parser source-open, and outbox completion.
+
+Important sub-protocol constraints:
+- Prefix guard can serve as the admission barrier for bulk account deletion; it must prevent new prefix writes while admitted operations drain. Do not hold a DB transaction open during external I/O.
+- A worker may claim outbox rows with `SKIP LOCKED` in a short transaction, commit/release those locks, then acquire guards in canonical order in a new transaction. Completion must reacquire guards before outbox/attachment/intent/lease rows.
+- For preview reads and attachment readers, acquire the relevant object guard and persist a durable read admission before releasing the DB connection; perform storage I/O outside the transaction and release admission after materialization/stream completion.
+- Multi-key operations must acquire the entire known guard set in one canonical order; no incremental lock expansion after domain locks.
+- Revalidate the preflight key set and authorization after domain locks, otherwise stale preflight may omit a newly linked object.
+
+Until this corrected proof candidate is validated with independent PostgreSQL sessions and all lock edges, there is no approved global lock order and no runtime guard implementation should begin.
