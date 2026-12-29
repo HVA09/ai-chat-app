@@ -94,3 +94,39 @@ The following paths were re-read on PR #832 HEAD `99d2d132478794d089f141c5a45a90
 - Confirm object-key canonicalization and provider conditional/version-scoped delete support before designing any safe guard reopening.
 
 **No total order is approved by this matrix.** It records the remaining proof obligations. Do not add partial guard locks, migrations, or runtime wiring until the graph is complete and acyclic. No runtime changes or tests are claimed by this documentation update.
+
+## UploadLease mutator and direct-delete callsite audit — 2026-12-29
+
+Reviewed the full UploadLease service and request-compensation paths on PR #832 HEAD `99d2d132478794d089f141c5a45a903150f5c902`.
+
+| Helper | State transition / behavior | Application callsite status |
+|---|---|---|
+| `create_upload_lease` | INSERT + flush receiving; caller must hold User row lock | Called by request upload admission, currently after staging |
+| `queue_upload_lease` | CAS receiving → queued | Definition + tests only; no current app caller found |
+| `claim_upload_lease` | CAS queued → processing; increments generation; caller contract requires owner User lock | Definition + tests only; no current app caller found |
+| `heartbeat_upload_lease` | CAS processing heartbeat/expiry; caller contract requires coordination with account deletion | Definition + tests only; no current app caller found |
+| `mark_upload_lease_cleanup_pending` | CAS receiving/queued/processing → cleanup_pending | Called by request upload compensation |
+| `finalize_upload_lease` | CAS processing → committed | Definition + tests only; no current app caller found |
+| `complete_ingress_upload_lease` | CAS receiving → committed | Called by request upload finalization |
+| `mark_upload_lease_cleaned` | CAS cleanup_pending → cleaned | Called by request compensation and cleanup worker completion |
+
+### Direct object deletion bypass that guard integration must cover
+
+On provider `put_file()` failure, request compensation:
+1. transitions UploadLease to cleanup_pending;
+2. creates/locks UploadCleanupIntent (User → FileAttachment → UploadCleanupIntent when User exists);
+3. commits the durable intent;
+4. calls `delete_stored_file()` directly outside a DB transaction;
+5. records attempt result and may enqueue the outbox.
+
+The later unfinalized-upload compensation path follows the same durable-intent-then-direct-delete shape. Therefore, guarding only `_run_storage_cleanup_outbox_batch()` is insufficient: both direct request-compensation delete sites must acquire and commit the same object deletion barrier before provider I/O. Ownerless intent enqueue after User deletion must use stable prefix/object guard identity and cannot rely on a live User row.
+
+### Lock-order additions
+
+- Outbox completion: StorageCleanupOutbox row → optional FileAttachment delete → UploadCleanupIntent query/update → UploadLease CAS update.
+- Intent enqueue with live User: User → FileAttachment → UploadCleanupIntent.
+- Intent enqueue after User deletion: no User lock; FileAttachment → UploadCleanupIntent.
+- `record_upload_cleanup_attempt()` is a conditional UPDATE restricted to pending intents; it does not itself lock User or FileAttachment.
+- Queue/claim/heartbeat/finalize helpers currently have no application callsites found (definition + tests only). Do not design around them as active production flows without a new callsite audit; retain service-contract tests if they remain public helpers.
+
+This audit narrows the live call graph and identifies a direct-delete bypass that any complete guard integration must close. It still does **not** prove a global acyclic order. No runtime changes or tests are claimed.
