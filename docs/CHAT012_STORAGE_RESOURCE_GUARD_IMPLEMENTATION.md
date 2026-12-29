@@ -229,3 +229,15 @@ Both compensation deletes need a durable cleanup intent and the same deletion ba
 CHAT-012 scope now includes normal attachment upload/reader, parser hold/source-open, request compensation, cleanup worker/outbox, project preview publish/read/supersede/expire/delete, and agent-created archive write/compensation. Re-run repository-wide searches for `put_file`, `put_bytes`, `get_bytes`, `open_file`, and `delete_file` after implementation to prove no unguarded callsite remains.
 
 No runtime code, migrations, or tests were changed/claimed in this audit.
+## Complete production storage API callsite inventory — 2026-12-29
+
+Repository-wide search on PR #832 HEAD `99d2d132478794d089f141c5a45a903150f5c902` confirmed:
+- `put_file`: regular attachment ingress in `routers/files.py` and agent archive creation in `services/tools/registry.py`; startup/smoke scripts are non-request operational checks.
+- `put_bytes` / `get_bytes`: project preview publication and serving only, apart from storage service definitions/tests.
+- `open_file`: attachment download route and `materialize_file` used by reader-lease paths; startup/smoke scripts also call it.
+- `delete_file`: cleanup worker plus direct compensation paths in `routers/files.py` and `services/tools/registry.py`; smoke scripts are separate.
+- `delete_user_objects`: account-prefix cleanup worker in `tasks.py`; bulk prefix deletion is one external operation after current lease/intent checks and must acquire/commit a durable prefix `deleting` barrier before provider I/O.
+
+The production inventory is therefore normal uploads, agent archives, preview writes/reads, attachment downloads/materialization, per-object compensation/outbox deletion, and account-prefix bulk deletion. Smoke scripts are not request paths, but should remain explicit operational exceptions. Re-run the inventory after integration and prove every production callsite is behind the appropriate prefix/object/read admission.
+
+No runtime changes or tests were made by this inventory pass.
