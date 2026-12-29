@@ -251,3 +251,37 @@ Acceptance implications for CHAT-012:
 - The cohesive guard implementation must prevent duplicate external deletion even if a worker outlives its DB lease; absent provider-enforced conditional/version-scoped delete, stale workers must be quarantined and the resource remain blocked pending reconciliation.
 - Add an independent-PostgreSQL plus controllable-storage test where worker A is paused inside external delete beyond the lease threshold, worker B attempts recovery, and assert B cannot issue a second delete. Also assert late A completion/failure cannot reopen or overwrite a newer/deleting guard.
 - Keep PR #832 separate and Draft until its own acceptance and CHAT-012 reconciliation gates are met. No production mitigation is claimed by this documentation update.
+
+
+## Additional lock-edge audit — reader transitions, parser source-open, and cleanup barrier (2026-12-29)
+
+Source paths were re-read at PR #832 HEAD `99d2d132478794d089f141c5a45a903150f5c902`. This is source-level evidence, not runtime validation.
+
+### Reader lifecycle has distinct lock classes
+
+- `acquire_file_read_lease()` takes sorted User row locks, then discovers/locks Workspace where applicable, then FileAttachment `FOR UPDATE`, and creates/advances the reader fence under the attachment serialization invariant.
+- `renew_file_read_lease()` is not one uniform lock path: identity-free private/system renewals use conditional UPDATE predicates; private authenticated renewals can conditionally UPDATE the lease without User/Attachment row locks; shared-project renewals lock Workspace and revalidate ACL before the conditional UPDATE.
+- `release_file_read_lease()` and `mark_file_read_lease_unresolved()` use conditional UPDATEs in their own sessions without User/Workspace/Attachment locks.
+- Consequence: a global guard protocol cannot assume all reader state transitions take the same User → Workspace → Attachment chain. Define how renew/release/unresolved serialize with an object deleting barrier and fence generation, including the race where a renewal starts before the barrier and commits after its decision. A lease expiry alone is not proof that the reader process stopped.
+
+### Parser source-open currently spans the lease/hold transaction
+
+`open_parser_source_with_hold()` calls `authorize_parser_source_access()`, then invokes the supplied `source_opener()` while the same SQLAlchemy transaction and its User → UploadLease → DurableParserHold row locks remain active. This is an explicit lock-across-I/O boundary, unlike the cleanup worker's short claim transaction. It conflicts with the intended invariant that no DB transaction remains open during potentially blocking storage I/O and may hold lifecycle locks for an unbounded provider-open duration.
+
+Before implementation, specify a two-phase protocol: persist an object-guarded, durable source-open/read admission while authorization and hold identity are locked; commit and release DB resources; open/materialize the source externally; then finalize or release the admission with monotonic evidence. The protocol must prevent hold finalization/deletion from invalidating a source-open already admitted, and must fail closed if process termination cannot be attested. Do not simply move `source_opener()` after commit without a durable admission.
+
+### Cleanup worker barrier is currently a check-then-delete sequence
+
+At PR #832 HEAD, `_run_storage_cleanup_outbox_batch()` claims outbox rows with `SKIP LOCKED` and commits the running lease before invoking cleanup. `_perform_storage_cleanup()` separately checks active reader leases, admitted UploadLease rows, and pending UploadCleanupIntent rows, closes that DB session, and then performs provider deletion. The independent checks are not themselves a durable object/prefix deleting barrier; an admission may race after the checks unless all producers and readers serialize through a committed guard transition.
+
+The cleanup completion/retry path later updates StorageCleanupOutbox by row ID and lease token; attachment/lease/intent finalization must be included in a documented lock order relative to guard acquisition. The database lease token protects DB completion writes only; it cannot stop an already-running provider delete. Keep stale-worker quarantine on PR #832 as a separate defense, but do not treat it as a substitute for the shared guard barrier.
+
+### Updated proof obligations
+
+1. Define exact serialization points for reader admission, each renewal class, release, unresolved marking, parser source-open, upload/hold transitions, outbox claim, deletion barrier, external delete, and completion.
+2. Show that every producer/read admission either commits before the deleting barrier and is drained, or observes deleting/blocked and refuses; no check-then-act gap may remain.
+3. Show that source-open and reader materialization hold durable admission but no DB connection across external I/O.
+4. Show completion and compensation reacquire the full canonical guard set before touching domain rows, with no reverse edge to User/Workspace/UploadLease/hold/attachment/outbox locks.
+5. Test each interleaving with independent PostgreSQL sessions and controllable storage operations, including renew-vs-delete, release-vs-barrier, parser-open-vs-finalize/delete, and worker-check-vs-new-admission.
+
+The corrected global lock order remains unproven. No runtime guard schema, migration, or partial callsite wiring is approved by this audit.
