@@ -66,3 +66,31 @@ These edges are not yet a proof of one acyclic total order. The complete graph m
 - Prove the total lock order across User/Workspace/guards/UploadLease/DurableParserHold/FileAttachment/fence rows and account deletion cascades.
 - Trace every upload and cleanup entry point, including compensation and account deletion paths.
 - Confirm provider capabilities for conditional or generation-scoped delete before defining any automatic recovery path.
+
+## Additional source-audit matrix — 2026-12-29
+
+The following paths were re-read on PR #832 HEAD `99d2d132478794d089f141c5a45a903150f5c902`. These are observed current edges, not a proven global lock order.
+
+| Path | Observed lock / state sequence | Guard-design implication |
+|---|---|---|
+| `routers/files.py::upload_file` | Resolve scope and storage binding → stage full request body / replace local destination → User `FOR UPDATE` → insert/flush UploadLease(`receiving`) → commit/release DB connection → provider put | Durable admission is too late. Move User + resource admission and durable lease before staging/byte acceptance; release DB connection before streaming. |
+| `routers/users.py::delete_account` | User lock → retention privatization → sorted Workspace locks → Assistant → AssistantVersion / link and file updates → enqueue per-profile prefix cleanup → delete User → commit | Prefix admission/deletion must serialize before User cascade; cleanup must use stable account identity after User row is gone. |
+| `services/project_file_retention.py::privatize_project_attachments` | Workspace lock → discover affected files → Assistant → AssistantVersion / link and file updates | Workspace mutation paths must be reconciled with any proposed guard position. |
+| `services/project_file_retention.py::privatize_account_workspace_attachments` | User lock → sorted owned/affected Workspace locks → Assistant → AssistantVersion / link and file updates | Existing User → Workspace → Assistant ordering is an established edge. |
+| `services/file_read_leases.py::acquire_file_read_lease` | Sorted uploader/reader User locks → Workspace (shared files) → FileAttachment `FOR UPDATE` → reader-fence counter `FOR UPDATE`/create → insert reader lease | Reader admission must use the same guard barrier as delete/cleanup; preserve the attachment-row serialization of fence creation. |
+| Reader release / unresolved / attested termination | Conditional UPDATE of FileAttachmentReadLease in a new session; no User/Workspace/Attachment row lock | These are monotonic close/recovery transitions, but their races with barrier evaluation must be proven safe. Heartbeat expiry is not termination evidence. |
+| Reader renewal | Conditional UPDATE against current fence and attachment state for private/system paths; Workspace lock and ACL/scope recheck for shared project paths | Both private and shared renewal paths must be covered by the guard/fence protocol; do not assume every renewal takes User or Attachment locks. |
+| `services/durable_parser_holds.py` | Candidate lookup → User lock → UploadLease `FOR UPDATE` → DurableParserHold `FOR UPDATE`; finalization then FileAttachment `FOR UPDATE` | Any guard must be acquired before UploadLease consistently; source-open currently invokes the opener while the lease/hold transaction is still active. |
+| Upload provider compensation | Mark UploadLease cleanup_pending → create/update UploadCleanupIntent → commit → provider delete or durable cleanup enqueue → mark cleaned after verified completion | Compensation is a first-class writer/deleter path; it must not bypass prefix/object guards or invert their order. |
+| Cleanup outbox worker | Claim StorageCleanupOutbox with `SKIP LOCKED` → commit running lease → inspect reader/upload/compensation state in separate sessions → external delete → lock outbox row → optionally delete FileAttachment and update UploadLease/UploadCleanupIntent → commit | Guard barrier must be committed before external I/O; completion lock order (outbox, attachment, lease, intent) must be reconciled with all producer paths. A DB token cannot fence an external delete already in flight. |
+
+### Explicitly unresolved lock edges
+
+- Complete all UploadLease state-mutator callsites, including worker claim/finalize/cleanup-pending/cleaned transitions and any account-deletion cascade effects.
+- Trace every WorkspaceMember/project mutation and any path that locks Assistant/AssistantVersion or FileAttachment in a different order.
+- Resolve whether parser source-open can be split into a short guarded authorization/open boundary without holding a DB transaction across blocking provider I/O.
+- Define how reader renewals serialize with a deleting guard while preserving fail-closed fence semantics; release/unresolved transitions may remain monotonic if proven.
+- Reconcile StorageCleanupOutbox claim/completion with guard acquisition and all UploadCleanupIntent transitions.
+- Confirm object-key canonicalization and provider conditional/version-scoped delete support before designing any safe guard reopening.
+
+**No total order is approved by this matrix.** It records the remaining proof obligations. Do not add partial guard locks, migrations, or runtime wiring until the graph is complete and acyclic. No runtime changes or tests are claimed by this documentation update.
