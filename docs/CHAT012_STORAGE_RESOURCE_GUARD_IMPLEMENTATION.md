@@ -155,3 +155,22 @@ Reviewed workspace membership, RBAC, project-member, assistant-share, assistant-
 5. The final wait-for graph must include User, prefix/object guards, Workspace, Assistant, AssistantVersion, AssistantFileLink, FileAttachment, UploadLease, DurableParserHold, reader leases/fences, UploadCleanupIntent, StorageCleanupOutbox, and account-deletion cascades.
 
 **No complete global acyclic order is proven.** No runtime code, migration, or guard tests were added in this audit.
+
+## Project preview object lifecycle audit — 2026-12-29
+
+A repository-wide search found a second object family: `previews/{project_id}/{artifact_id}/{path}`.
+
+Observed lifecycle on PR #832 HEAD `99d2d132478794d089f141c5a45a903150f5c902`:
+
+- `publish_preview_artifact()` extracts validated files and calls `put_bytes()` for external writes before `register_preview_artifact()` persists metadata.
+- `register_preview_artifact()` locks active superseded `ProjectPreviewArtifact` rows, marks them superseded, enqueues per-object cleanup, and commits.
+- `expire_preview_artifacts()` locks expired artifact rows and enqueues cleanup.
+- `delete_preview_artifact()` enqueues every manifest object, deletes the metadata row, and commits.
+- Project deletion holds Workspace, locks its `ProjectPreviewArtifact` rows, enqueues cleanup for all manifest objects, privatizes uploaded files (Workspace → Assistant → AssistantVersion → links/files), then deletes the project and commits.
+- Preview object deletions use the common StorageCleanupOutbox worker, but preview publication is a direct external write path and has no UploadLease equivalent.
+
+### Required scope decision
+
+If CHAT-012 covers canonical object keys across storage profiles, it must include `previews/{project_id}/...` and the publish/supersede/expire/delete lifecycle, or explicitly document why this object family is outside the guard threat model. A user-prefix-only implementation would leave preview publish-vs-cleanup races unguarded. The Workspace → ProjectPreviewArtifact lock order must be reconciled with object-guard acquisition.
+
+No runtime changes, migrations, or tests are claimed by this audit.
