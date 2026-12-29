@@ -263,3 +263,15 @@ Important sub-protocol constraints:
 - Revalidate the preflight key set and authorization after domain locks, otherwise stale preflight may omit a newly linked object.
 
 Until this corrected proof candidate is validated with independent PostgreSQL sessions and all lock edges, there is no approved global lock order and no runtime guard implementation should begin.
+
+## Main-branch cleanup-worker baseline correction — 2026-12-29
+
+A fresh source read of `ai-backend/app/tasks.py` at the current PR #868 base commit `bf419fc0339a7f7c51e1d2ae0673db0d6ecf3a8b` found that `_run_storage_cleanup_outbox_batch()` still selects both due `pending` rows and `running` rows whose `locked_at` is at least 15 minutes old, then replaces the lease token and dispatches `_perform_storage_cleanup()` again. This can overlap an external delete already executing in the prior worker; the new DB token only fences later DB writes, not provider I/O.
+
+**Important status correction:** the earlier invariant “Expired cleanup workers are quarantined as unresolved” describes the proposed/fixed behavior on the unmerged PR #832 branch at HEAD `99d2d132478794d089f141c5a45a903150f5c902`; it is **not yet true on main**. PR #832 contains the fail-closed stale-worker quarantine change, but remains Open/Draft/Unmerged. Do not represent that mitigation as deployed or present on main until the exact code is merged and main is rechecked.
+
+Acceptance implications for CHAT-012:
+- Treat stale-running reclaim on main as an active baseline risk to close, not a solved invariant.
+- The cohesive guard implementation must prevent duplicate external deletion even if a worker outlives its DB lease; absent provider-enforced conditional/version-scoped delete, stale workers must be quarantined and the resource remain blocked pending reconciliation.
+- Add an independent-PostgreSQL plus controllable-storage test where worker A is paused inside external delete beyond the lease threshold, worker B attempts recovery, and assert B cannot issue a second delete. Also assert late A completion/failure cannot reopen or overwrite a newer/deleting guard.
+- Keep PR #832 separate and Draft until its own acceptance and CHAT-012 reconciliation gates are met. No production mitigation is claimed by this documentation update.
