@@ -207,3 +207,25 @@ This is a *candidate*, not a proven total order. It depends on every writer, rea
 - Prove sorted multi-key acquisition and exercise deadlock detection with independent PostgreSQL sessions.
 
 Do not implement a partial guard protocol until these proof obligations are closed. No runtime code, migrations, or guard tests are claimed by this proposal.
+## Agent archive and preview read lifecycle audit — 2026-12-29
+
+### Agent-created project archive
+
+`ai-backend/app/services/tools/registry.py::_create_project_archive` is another user-prefix write path:
+- Writes a ZIP locally under the user's upload directory and targets `users/{user_id}/{stored_filename}`.
+- Completes quota reads and releases the DB connection, then calls `put_file()` directly without creating an UploadLease or shared prefix/object admission.
+- Rechecks project ACL after the external upload; on revocation it directly deletes the object.
+- If later attachment/link/project-file persistence fails, exception compensation directly calls `delete_stored_file()` again.
+- FileAttachment and ConversationFileLink are persisted only after the object write.
+
+Both compensation deletes need a durable cleanup intent and the same deletion barrier. The archive write needs durable admission before external I/O, while retaining quota checks, ACL revalidation, and the no-DB-connection-during-provider-I/O property.
+
+### Preview artifact read
+
+`projects.py::serve_preview_artifact` reads active `ProjectPreviewArtifact` metadata then calls `read_preview_file()` → `get_bytes()` without a durable preview-reader lease/object guard. A concurrent supersede/expiry/delete can enqueue and execute object cleanup during an in-flight preview read. The route also holds its request DB session across external object read. The guard protocol needs a durable preview read admission before releasing the DB connection, storage read outside the transaction, and release only after response materialization; add independent PostgreSQL tests for preview-read-vs-delete/expiry and read-vs-deleting barrier.
+
+### Required inventory update
+
+CHAT-012 scope now includes normal attachment upload/reader, parser hold/source-open, request compensation, cleanup worker/outbox, project preview publish/read/supersede/expire/delete, and agent-created archive write/compensation. Re-run repository-wide searches for `put_file`, `put_bytes`, `get_bytes`, `open_file`, and `delete_file` after implementation to prove no unguarded callsite remains.
+
+No runtime code, migrations, or tests were changed/claimed in this audit.
