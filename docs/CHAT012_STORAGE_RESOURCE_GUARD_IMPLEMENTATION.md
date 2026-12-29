@@ -175,38 +175,14 @@ If CHAT-012 covers canonical object keys across storage profiles, it must includ
 
 No runtime changes, migrations, or tests are claimed by this audit.
 
-## Candidate serialization protocol for the next proof pass (not yet approved or implemented)
+## Withdrawn serialization candidate — superseded
 
-The source audit suggests testing a guard-first protocol rather than trying to preserve one identical legacy row-lock sequence in every subsystem:
+The earlier candidate that placed Workspace locks before object guards is withdrawn because it conflicts with the stated requirement to acquire all resource guards before domain-row locks. It is retained here only as audit history and MUST NOT be implemented.
 
-1. Lock all relevant User rows in ascending numeric ID order.
-2. Acquire account-prefix guard rows in deterministic `(storage_profile_id, canonical_user_prefix)` order. This must happen before any Workspace lock in account deletion and upload admission, eliminating the candidate User → prefix guard → Workspace vs User → Workspace → prefix guard cycle.
-3. Lock all relevant Workspace rows in ascending ID order.
-4. Acquire all object guard rows in deterministic `(storage_profile_id, canonical_object_key_digest)` order, before locking FileAttachment, ProjectPreviewArtifact, Assistant, AssistantVersion, UploadLease, DurableParserHold, UploadCleanupIntent, or StorageCleanupOutbox rows.
-5. Only after all resource guards are acquired, take the domain-row locks required by that operation. Preserve and explicitly test the existing local sequences (e.g. Assistant → AssistantVersion → AssistantFileLink in retention; UploadLease → DurableParserHold in parser lifecycle; FileAttachment → read-fence counter in reader admission).
+The only candidate to investigate is the corrected sequence in **“Correction to the candidate ordering”** below: non-locking preflight → User locks → prefix guards → complete sorted object-guard set → Workspace/domain locks → full revalidation, with bounded rollback/retry if the preflight resource-key set changed.
 
-This is a *candidate*, not a proven total order. It depends on every writer, reader admission/renewal, direct delete, preview publish/compensation, and cleanup completion acquiring the same relevant guard set before touching resource metadata. Multi-object operations must acquire the full set of guards in canonical sorted order before any domain-row lock; incremental guard acquisition after row locks is prohibited.
+That corrected sequence remains unproven. No runtime schema, service, migration, or callsite wiring may begin until every producer, reader, compensation, retention, preview, parser, and cleanup path has been checked and the global lock graph is demonstrated acyclic with independent PostgreSQL sessions.
 
-### Required worker and external-I/O shape
-
-- Outbox claim remains a short transaction: claim rows with `SKIP LOCKED`, persist lease token, commit, and release all locks.
-- In a separate transaction, acquire the prefix/object guard, revalidate active uploads/readers/parser holds and provenance, set durable `deleting` or `blocked` state, commit, then perform provider I/O with no DB transaction open.
-- After provider I/O, reacquire the same guard before any completion metadata locks; re-read and lock the outbox row and target metadata, verify lease/generation, then commit completion.
-- Never let completion lock the outbox row or FileAttachment before acquiring the resource guard. Otherwise it can race with producer paths that hold the guard while enqueueing cleanup.
-- Preview publication must create a durable write admission under its object guard before `put_bytes()`; registration/compensation must reacquire the same guard. A publish lease must remain visible to cleanup after the DB connection is released.
-- Reader renewal must serialize with object deletion under the same guard (or have a formally proven equivalent fencing predicate); release/unresolved transitions may remain guard-free only if proven monotonic and unable to revive a reader.
-- Prefix deletion must block new admissions before waiting for existing operations to drain. Existing admitted generations need a defined completion/compensation path; do not simply deny their finalization and strand uploaded objects.
-
-### Proof obligations before coding
-
-- Exhaustively search every object write/delete/read path and every metadata mutation path; no path may bypass guards.
-- Verify User → prefix guard → Workspace is consistent across self-service/admin account deletion, workspace/project creation/import, invitation acceptance, upload, file delete, and account retention.
-- Verify Workspace → object guards precedes ProjectPreviewArtifact and retention metadata in project delete/preview publish/expire/delete.
-- Verify parser hold and reader lifecycle acquire guards before lease/fence rows; renewals cannot race the deleting transition.
-- Verify cleanup worker claim releases outbox row locks before acquiring guards, and completion reacquires guard before outbox/attachment/intent/lease rows.
-- Prove sorted multi-key acquisition and exercise deadlock detection with independent PostgreSQL sessions.
-
-Do not implement a partial guard protocol until these proof obligations are closed. No runtime code, migrations, or guard tests are claimed by this proposal.
 ## Agent archive and preview read lifecycle audit — 2026-12-29
 
 ### Agent-created project archive
