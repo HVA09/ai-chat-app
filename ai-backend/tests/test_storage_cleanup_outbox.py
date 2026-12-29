@@ -332,8 +332,8 @@ def test_stale_worker_cannot_schedule_retry_after_lease_reclaim(db_session, monk
     assert saved.last_error is None
 
 
-def test_postgres_independent_workers_reclaim_and_fence_stale_completion(monkeypatch):
-    """Exercise A/B lease reclaim through separate PostgreSQL sessions."""
+def test_postgres_independent_workers_quarantine_expired_cleanup_lease(monkeypatch):
+    """A second worker must not repeat external deletion after a timeout."""
     from app.database import SessionLocal as IndependentSessionLocal
 
     row = StorageCleanupOutbox(
@@ -355,28 +355,30 @@ def test_postgres_independent_workers_reclaim_and_fence_stale_completion(monkeyp
     def storage_io(*_args):
         calls["count"] += 1
         if calls["count"] == 1:
-            # Expire A's lease from another independent connection, then let B
-            # reclaim and finish the same row before A attempts its completion.
+            # Expire A's lease from another independent connection. Worker B
+            # must quarantine the row, not issue a second external delete.
             with IndependentSessionLocal() as expiry_db:
                 current = expiry_db.get(StorageCleanupOutbox, row_id)
                 current.locked_at = datetime.now(timezone.utc) - timedelta(minutes=16)
                 expiry_db.commit()
-            assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 1
+            assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 0
 
     monkeypatch.setattr(tasks, "_perform_storage_cleanup", storage_io)
     assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 1
-    assert calls["count"] == 2
+    assert calls["count"] == 1
 
     with IndependentSessionLocal() as verify_db:
         saved = verify_db.get(StorageCleanupOutbox, row_id)
-        assert saved.status == "completed"
-        assert saved.attempt_count == 2
+        assert saved.status == "unresolved"
+        assert saved.attempt_count == 1
         assert saved.lease_token is None
-        assert saved.completed_at is not None
+        assert saved.locked_at is None
+        assert saved.completed_at is None
+        assert "external deletion may still be in flight" in saved.last_error
 
 
-def test_postgres_independent_workers_ignore_stale_failure_after_reclaim(monkeypatch):
-    """A's late failure must not overwrite B's successful completion."""
+def test_postgres_independent_workers_quarantine_before_stale_failure(monkeypatch):
+    """A late failure cannot make an uncertain external delete retryable."""
     from app.database import SessionLocal as IndependentSessionLocal
 
     row = StorageCleanupOutbox(
@@ -402,20 +404,21 @@ def test_postgres_independent_workers_ignore_stale_failure_after_reclaim(monkeyp
                 current = expiry_db.get(StorageCleanupOutbox, row_id)
                 current.locked_at = datetime.now(timezone.utc) - timedelta(minutes=16)
                 expiry_db.commit()
-            assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 1
+            assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 0
             raise OSError("late stale worker failure")
 
     monkeypatch.setattr(tasks, "_perform_storage_cleanup", storage_io)
     assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 1
-    assert calls["count"] == 2
+    assert calls["count"] == 1
 
     with IndependentSessionLocal() as verify_db:
         saved = verify_db.get(StorageCleanupOutbox, row_id)
-        assert saved.status == "completed"
-        assert saved.attempt_count == 2
+        assert saved.status == "unresolved"
+        assert saved.attempt_count == 1
         assert saved.lease_token is None
-        assert saved.last_error is None
-        assert saved.completed_at is not None
+        assert saved.last_error is not None
+        assert "external deletion may still be in flight" in saved.last_error
+        assert saved.completed_at is None
 
 
 
