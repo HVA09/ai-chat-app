@@ -389,9 +389,15 @@ def _race(
         assert target_statements, outcomes
         target = target_statements[0]
         assert outcomes.get("lock_observation") is not None, outcomes
+        # PostgreSQL releases row locks while processing COMMIT, before the
+        # first client's session.commit() call necessarily returns. Therefore
+        # the SQL statement may finish before first_commit_completed_ns even
+        # though it was blocked until the first transaction committed.
+        # Assert the actual invariant: the observed lock wait occurred during
+        # this exact statement, then rely on the committed snapshots/outcomes
+        # below each race to verify the serialized state transition.
         assert target["started_ns"] < outcomes["lock_observation"]["observed_at_ns"], outcomes
-        assert outcomes["lock_observation"]["observed_at_ns"] < outcomes["first_commit_completed_ns"], outcomes
-        assert outcomes["first_commit_completed_ns"] < target["finished_ns"], outcomes
+        assert outcomes["lock_observation"]["observed_at_ns"] < target["finished_ns"], outcomes
     return outcomes
 
 def _snapshot(factory, item):
