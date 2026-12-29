@@ -285,3 +285,31 @@ The cleanup completion/retry path later updates StorageCleanupOutbox by row ID a
 5. Test each interleaving with independent PostgreSQL sessions and controllable storage operations, including renew-vs-delete, release-vs-barrier, parser-open-vs-finalize/delete, and worker-check-vs-new-admission.
 
 The corrected global lock order remains unproven. No runtime guard schema, migration, or partial callsite wiring is approved by this audit.
+
+
+## Reader lease serialization refinement — 2026-12-29
+
+Source reviewed: PR #832 HEAD `99d2d132478794d089f141c5a45a903150f5c902`, `ai-backend/app/services/file_read_leases.py`.
+
+### Existing fail-closed reader invariants
+
+- `acquire_file_read_lease()` locks uploader/reader User rows in sorted order, locks Workspace when applicable, then locks FileAttachment. It validates `deletion_status == available`, checks current authorization, and persists a lease at the current fence generation before the caller releases its DB connection for storage I/O.
+- `current_file_read_fence_generation()` creates/reads the fence counter while the attachment row is locked. `delete_file()` takes the same attachment lock before advancing the fence and committing deletion intent. This serializes the known acquire/advance paths; retain that invariant.
+- `renew_file_read_lease()` requires an active, unexpired lease, the exact caller fencing token, a matching current fence generation, and an available attachment. Shared-project renewal additionally locks Workspace and revalidates ACL. Private/system and workspace-only renewal branches use conditional lease UPDATEs without taking User/Attachment locks; the UPDATE row-locks the lease tuple, but there is no common object-guard serialization point.
+- `release_file_read_lease()` is a conditional active/unresolved → released transition with the matching fencing token. `mark_file_read_lease_unresolved()` is active → unresolved. These transitions are monotonic and do not reopen admissions.
+- `_has_unresolved_reader_leases()` converts expired active rows to unresolved and then blocks on both active and unresolved. Expiry is not proof of termination and is not a cleanup permit.
+- `stream_file_with_lease()` closes the body when renewal fails and releases only after the heartbeat worker stops and body close succeeds; uncertain close becomes unresolved. `leased_materialize_file()` persists admission and releases the DB connection before materialization; it releases only after successful materialization/consumer exit, otherwise unresolved.
+
+### Required concurrency proof
+
+1. Reader acquire vs delete/fence advance: preserve the FileAttachment row serialization and prove the lease either commits before deletion (and remains a blocker) or observes deletion-pending and refuses.
+2. Renewal vs fence advance: use independent PostgreSQL sessions to force both commit orders. A renewal that wins before fence advance must remain visible as active/unresolved and block cleanup; a renewal after the committed fence advance must fail its current-generation/availability predicates. Confirm no stale UPDATE can extend a lease and then be treated as released/absent.
+3. Release/unresolved vs barrier: prove only monotonic transitions occur. A late release may cause a conservative defer but must not create a new read admission; unresolved must continue blocking until verified termination/reconciliation.
+4. Expiry vs renewal: verify PostgreSQL row-update serialization ensures either the renewed active lease survives or expiry changes it to unresolved; neither order may make it eligible for destructive cleanup.
+5. Stream/materialization close failure and process interruption: assert the lease remains unresolved and the deletion barrier cannot clear merely because its heartbeat expired.
+
+### Guard integration constraint
+
+The future object barrier must be the serialization point shared by admission and deletion. It must not weaken the current active/unresolved blocker semantics. If renewal is not made to acquire the object guard, the alternative must explicitly prove row-lock/fence ordering and post-barrier renewal rejection at the database isolation level in use. A check performed in a separate session before provider deletion is insufficient. No timeout-based auto-release or automatic guard reopening is allowed.
+
+These findings refine the source-level proof only. They are not PostgreSQL concurrency test results, do not establish a complete acyclic lock order, and do not authorize a migration or runtime wiring.
