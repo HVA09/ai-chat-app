@@ -191,7 +191,7 @@ def test_active_reader_deferral_does_not_consume_cleanup_retry_budget(db_session
     assert saved.available_at > datetime.now(timezone.utc)
 
 
-def test_storage_cleanup_worker_recovers_expired_running_lease(db_session, monkeypatch):
+def test_storage_cleanup_worker_quarantines_expired_running_lease(db_session, monkeypatch):
     _clear_pending_cleanup_rows(db_session)
     row = StorageCleanupOutbox(
         operation="delete_user_prefix",
@@ -201,6 +201,7 @@ def test_storage_cleanup_worker_recovers_expired_running_lease(db_session, monke
         attempt_count=1,
         available_at=datetime.now(timezone.utc) - timedelta(minutes=16),
         locked_at=datetime.now(timezone.utc) - timedelta(minutes=16),
+        lease_token="worker-a-lease",
     )
     db_session.add(row)
     db_session.commit()
@@ -214,13 +215,15 @@ def test_storage_cleanup_worker_recovers_expired_running_lease(db_session, monke
         lambda *args: performed.append(args),
     )
 
-    assert tasks._run_storage_cleanup_outbox_batch(batch_size=5) == 1
+    assert tasks._run_storage_cleanup_outbox_batch(batch_size=5) == 0
     db_session.expire_all()
     saved = db_session.get(StorageCleanupOutbox, row_id)
-    assert saved.status == "completed"
-    assert saved.attempt_count == 2
+    assert saved.status == "unresolved"
+    assert saved.attempt_count == 1
     assert saved.locked_at is None
-    assert len(performed) == 1
+    assert saved.lease_token is None
+    assert "external deletion may still be in flight" in saved.last_error
+    assert performed == []
 
 
 def test_local_file_cleanup_is_idempotent_when_object_is_already_missing(tmp_path, monkeypatch):
