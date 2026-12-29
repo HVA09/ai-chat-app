@@ -347,3 +347,31 @@ Therefore, account deletion can win the User-row lock while the upload body is b
 This is a confirmed control-flow limitation. It does not prove that every provider performs a non-idempotent delete or that data corruption has occurred; it proves that database ownership fencing alone cannot establish exclusive external-I/O ownership after stale reclaim. A late old worker and a new worker can overlap provider operations. Before CHAT-012 implementation is considered safe, choose and prove a provider-I/O barrier strategy (for example, durable deleting guard plus no stale reclaim until the previous worker is proven stopped, or provider-side conditional/versioned operations with equivalent fencing). A timeout or new database token alone is not termination evidence. Add a deterministic two-worker test that pauses the first worker inside provider I/O, advances beyond the reclaim threshold, starts a second worker, and asserts the second cannot enter provider I/O until the first is conclusively stopped or the provider contract safely fences it.
 
 These findings add to, rather than replace, the existing global lock-order, preview reader, parser source-open, direct compensation-delete, and account-prefix barrier proof obligations. No runtime code or migration is changed by this documentation update.
+
+## PostgreSQL race-test harness audit — 2026-12-30
+
+A repository-wide test-harness check confirms that the existing backend CI already provides PostgreSQL 16 as a disposable service (.github/workflows/ci.yml, backend job). No new external database, production connection, or paid workflow dispatch is required to add CHAT-012 race tests.
+
+Existing patterns that can be reused:
+
+- ai-backend/tests/test_file_read_leases.py::test_account_delete_waits_for_inflight_reader_lease_acquisition_on_postgres creates independent SQLAlchemy sessions with sessionmaker, uses two threads and synchronization Events, and skips when the dialect is not PostgreSQL. It verifies that account deletion waits behind the actual User-row lock held by reader admission.
+- The same test module uses committed setup/verification sessions rather than relying on the default fixture's outer SAVEPOINT, which would be invisible to other connections.
+- ai-backend/tests/test_storage_profiles.py::test_concurrent_profile_creation_converges_to_one_postgres_row includes an explicit safety guard limiting concurrent writes to the disposable local localhost:5432/ai_backend_test database.
+- The CI backend job starts PostgreSQL 16 and runs the backend pytest suite after migration/schema checks.
+
+### Required extension, not yet implemented
+
+Use this established independent-session pattern for the CHAT-012 race matrix. Each test must coordinate the exact transaction boundary with Events/barriers and a controllable provider fake, then assert both database state and whether provider I/O was entered. At minimum:
+
+1. upload admission vs account-prefix deleting barrier, including a paused request-body stream;
+2. reader renewal vs object deleting barrier, for private and shared-project branches;
+3. reader release/unresolved vs barrier evaluation, preserving fail-closed unresolved semantics;
+4. parser source-open vs hold finalization and object deletion, with provider open paused outside any DB transaction in the proposed design;
+5. worker 1 paused inside provider delete vs stale lease age and worker 2 claim, proving no overlapping provider I/O;
+6. preview publish/read vs supersede/expire/delete;
+7. archive write and compensation delete vs account-prefix deletion;
+8. deadlock/lock-order stress across account deletion, workspace retention, and object cleanup.
+
+A test that only observes a SQLAlchemy pre-execution event or a changed database lease token is insufficient to prove provider-I/O exclusion. Where lock contention is claimed, observe PostgreSQL's actual blocking state or prove the blocked transaction cannot pass its synchronization gate. The tests must run against the CI PostgreSQL service and must not connect to remote or production databases.
+
+This audit confirms that the test infrastructure is available; it does not claim that any of the above CHAT-012 race tests, guard implementation, migration, or runtime wiring already exists.
