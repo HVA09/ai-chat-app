@@ -429,3 +429,21 @@ A further model-level audit identifies implicit referential-integrity work that 
 4. Preserve a single documented lock order that includes guard rows, User, Workspace, Project/PreviewArtifact, Assistant/AssistantVersion, FileAttachment, lease/hold rows, and all implicit FK effects. If the exact lock order cannot be proven for a cascade statement, redesign the operation into explicit, bounded steps with durable intent rather than relying on an opaque cascade as the serialization protocol.
 
 This inventory is intentionally conservative: FK declarations identify referential actions but do not, by themselves, specify every runtime lock acquisition or prove an actual deadlock. The next implementation gate remains a schema-derived lock matrix plus reproducible PostgreSQL interleavings. No runtime code, migration, or production data was changed by this audit.
+
+## Lease, outbox, preview metadata FK-survival audit — 2026-12-30
+
+A focused re-read of the storage lifecycle models adds three concrete constraints to the schema-derived guard design:
+
+- `UploadLease` stores `account_user_id` as a non-FK identity specifically so ownership survives account deletion, while its optional `user_id` FK uses `ON DELETE SET NULL`; `attachment_id` also uses `ON DELETE SET NULL`; and `storage_profile_id` uses `ON DELETE RESTRICT`. See `app/models/upload_lease.py`.
+- `StorageCleanupOutbox` deliberately has no FK for its `user_id` or `file_attachment_id` fields so committed cleanup survives deletion of the account or attachment. Its `storage_profile_id` FK is `ON DELETE RESTRICT`. See `app/models/storage_cleanup_outbox.py`.
+- `ProjectPreviewArtifact.project_id` uses `ON DELETE CASCADE`, while `storage_profile_id` uses `ON DELETE RESTRICT`. The artifact manifest and key namespace are therefore coupled to project-row lifetime, but storage-profile deletion is explicitly blocked while registry rows reference it. See `app/models/project_preview_artifact.py`.
+
+### Guard design consequences
+
+1. Account-prefix and object guard rows must not depend on a live User or FileAttachment FK if they are required to survive account/attachment deletion. Use stable, non-FK identity columns and explicit lifecycle cleanup only after the barrier is conclusively complete.
+2. The outbox is already designed to outlive the rows whose storage it cleans. Do not add cascading FKs from outbox intents to User/FileAttachment, and preserve its existing retention semantics during guard integration.
+3. UploadLease and ProjectPreviewArtifact can block StorageProfile deletion through RESTRICT. The implementation must define whether guard rows also pin the storage profile and how completed/unresolved leases and cleanup intents release that pin; otherwise profile retirement can either be blocked forever or race required cleanup.
+4. Project deletion cascades preview registry rows, but that cascade does not delete provider objects. The durable object guard/cleanup intent must therefore survive registry-row removal and must not rely on reading the artifact row after project deletion.
+5. These model declarations are not a substitute for checking the deployed migration schema. The remaining schema gate is to cross-check the FK names/actions and indexes against the complete migration chain and disposable PostgreSQL catalog, then test the parent-delete and concurrent-child-insert interleavings.
+
+This is a model-source finding only. No guard schema, migration, runtime code, or production data was changed.
