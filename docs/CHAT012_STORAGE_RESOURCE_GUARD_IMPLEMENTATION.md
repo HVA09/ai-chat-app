@@ -467,3 +467,14 @@ The relevant model declarations were cross-checked against the migration files p
 5. Migration source confirms declared FK actions and indexes, but it does not reveal the actual lock mode/order for every PostgreSQL referential-integrity trigger or concurrent insert/delete interleaving. The next test gate must inspect `pg_constraint`, `pg_indexes`, and actual blocking behavior in the disposable CI PostgreSQL database, including parent delete racing child insert.
 
 This cross-check is source-level migration evidence only. It is not a claim that the disposable PostgreSQL catalog has been inspected or that concurrency behavior has been proven. No runtime implementation or migration was changed.
+
+## Cleanup outbox provenance constraint detail — 2026-12-30
+
+A targeted migration search confirms that revision `0088_transactional_file_delete` (stored in `0086_transactional_file_delete.py`) adds `storage_cleanup_outbox.file_attachment_id` as a nullable integer with its own index, not a foreign key, and adds `storage_profile_id → storage_profiles.id ON DELETE RESTRICT` with an index. This is deliberate: cleanup work can outlive the attachment row, while the storage backend identity remains pinned.
+
+The outbox's three identifiers therefore have intentionally different semantics:
+- `user_id`: durable account-prefix identity, no FK;
+- `file_attachment_id`: optional diagnostic/association value, no FK;
+- `storage_profile_id`: enforced FK with RESTRICT, preserving the backend needed for cleanup.
+
+Do not normalize these into uniform FK relationships in the guard implementation. In particular, an attachment deletion must not erase or block its outbox intent, while profile retirement must remain blocked until cleanup is reconciled. This is a migration-source finding; the PostgreSQL catalog and runtime lock behavior remain to be tested.
