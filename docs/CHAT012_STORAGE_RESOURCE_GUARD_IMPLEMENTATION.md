@@ -616,3 +616,23 @@ The model declarations add these concrete child-row edges to the FK graph:
 - `file_attachment_read_leases` and `file_read_lease_fence_counters` intentionally have no FK to attachments or users. Their rows are retained as safety evidence across metadata/account deletion; the guard protocol must not assume database cascades clean them up.
 
 These declarations imply multi-parent delete paths for conversation links, assistant-file links, project memories, and project members. A child insert racing either parent deletion must be included in the lock-order proof. For reader leases and fence counters, retained rows need explicit reconciliation/retention policy and must be included in deletion admission checks by stable identity, rather than relying on FK cascades. This is a source-level model inventory only: no PostgreSQL catalog inspection or runtime interleaving is claimed.
+
+
+## Preview read versus cleanup admission — 2026-12-30
+
+### Source-audit evidence
+
+- `serve_preview_artifact()` in `ai-backend/app/routers/projects.py` selects an active, unexpired `ProjectPreviewArtifact` and calls `read_preview_file()` using its `storage_profile_id`. This read path does not acquire a durable preview-reader lease, a canonical object guard, or a Workspace lock before external storage I/O.
+- Project deletion takes the Workspace lock, locks the project's preview-artifact rows, enqueues cleanup, deletes the project, and commits before dispatching storage cleanup. The read path above does not participate in that Workspace-lock protocol.
+- Therefore the source establishes a missing shared admission/fencing protocol between preview reads and cleanup. It does not, by itself, prove that a physical delete/read race has been reproduced; no runtime race result is claimed here.
+
+### Required protocol and deterministic PostgreSQL tests
+
+1. Preview read admission must acquire the canonical prefix/object guard and persist a generation-bound reader lease before opening external storage. The admission transaction must commit before provider I/O; no database connection may remain checked out while bytes stream.
+2. Cleanup must acquire the same guard, commit a durable deleting barrier, and refuse new preview-reader admissions before external delete. Existing readers must retain the object until their actual close is confirmed; uncertain read/close outcomes remain unresolved and block deletion.
+3. Test with independent PostgreSQL sessions: pause a preview reader after admission and race project delete, artifact expiry, and supersession; assert deletion cannot enter provider I/O while a valid reader remains. Then test reader close versus barrier commit, admission versus barrier commit, worker crash/uncertain close, and stale-generation completion. Capture lock waits, final guard/lease/outbox state from a third session, and whether the provider delete entrypoint was invoked.
+4. Include workspace deletion and project deletion paths, because their cascades and cleanup intents differ. Confirm that artifact metadata changes and object cleanup intent commit atomically.
+
+### Scope boundary
+
+This is a source-audit finding and test requirement only. It does not add a runtime lease, guard model, migration, or production change. The global lock-order candidate remains unproven until this path and all other producer/read/delete paths are reconciled in one acyclic protocol.
