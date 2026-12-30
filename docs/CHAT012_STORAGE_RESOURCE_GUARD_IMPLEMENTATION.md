@@ -636,3 +636,24 @@ These declarations imply multi-parent delete paths for conversation links, assis
 ### Scope boundary
 
 This is a source-audit finding and test requirement only. It does not add a runtime lease, guard model, migration, or production change. The global lock-order candidate remains unproven until this path and all other producer/read/delete paths are reconciled in one acyclic protocol.
+
+
+## Assistant-file link writers versus snapshot/retention locks — 2026-12-30
+
+### Confirmed source-audit findings
+
+- `restore_assistant_version()` calls `_lock_assistant_version_context()`, which discovers shared workspaces, locks them in ascending ID order, then locks the Assistant row. It subsequently locks the selected AssistantVersion and replaces AssistantFileLink rows.
+- `_privatize_attachment_ids()` follows the documented Workspace (held by caller) → Assistant → AssistantVersion → AssistantFileLink order. It locks candidate Assistant rows, re-scans snapshots after the Assistant locks, locks candidate snapshots in ascending ID order, then deletes matching AssistantFileLink rows and updates FileAttachment scope.
+- `attach_assistant_file()` and `detach_assistant_file()` currently do not call `_lock_assistant_version_context()` and do not explicitly lock the Assistant row before inserting/deleting AssistantFileLink. Consequently, those link writers are not serialized by the same Assistant lock used by snapshot restore and retention.
+- `attach_assistant_file()` checks the current link count before insert without a shared Assistant-row serialization point. Concurrent requests attaching different files can both observe a count below `MAX_KNOWLEDGE_FILES` and may exceed the intended limit. The composite primary key on (assistant_id, file_id) prevents duplicate pairs, but does not enforce the maximum link count.
+- The AssistantFileLink foreign keys cascade from both Assistant and FileAttachment. A concurrent parent delete and link insert therefore adds implicit FK lock edges that must be covered by the global graph; application-level SELECT/DELETE ordering alone is insufficient.
+
+### Required focused tests and implementation boundary
+
+1. Race restore against attach and detach using independent PostgreSQL sessions. Assert the committed snapshot and live links agree with the serialization order, and that no link referencing an out-of-scope/deleted file survives.
+2. Race two attach requests for distinct personal files when the assistant is one below `MAX_KNOWLEDGE_FILES`. Assert the configured maximum cannot be exceeded.
+3. Race Assistant deletion and FileAttachment deletion against link insertion. Capture `pg_blocking_pids()`, `pg_locks`, SQL outcomes, and final link state from a third session.
+4. Reconcile whether all link writers must use the existing Workspace → Assistant lock helper, and prove that the caller's earlier Assistant/FileAttachment reads are safely revalidated after acquiring the serialization locks. Do not add Assistant → Workspace ordering on any path.
+5. Include retention's bulk link deletion and snapshot JSON cleanup in the same tests; preserve the existing Assistant → AssistantVersion → AssistantFileLink ordering.
+
+This is a newly confirmed source-audit finding and test requirement only. No runtime code, migration, database concurrency test, or production change is claimed. The exact FK-trigger lock interactions and final safe helper placement remain unproven until deterministic PostgreSQL tests run on the implementation.
