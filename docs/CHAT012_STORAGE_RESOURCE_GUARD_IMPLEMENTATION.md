@@ -375,3 +375,30 @@ Use this established independent-session pattern for the CHAT-012 race matrix. E
 A test that only observes a SQLAlchemy pre-execution event or a changed database lease token is insufficient to prove provider-I/O exclusion. Where lock contention is claimed, observe PostgreSQL's actual blocking state or prove the blocked transaction cannot pass its synchronization gate. The tests must run against the CI PostgreSQL service and must not connect to remote or production databases.
 
 This audit confirms that the test infrastructure is available; it does not claim that any of the above CHAT-012 race tests, guard implementation, migration, or runtime wiring already exists.
+
+## Workspace/domain lock-chain re-audit — 2026-12-30
+
+A focused re-read of the workspace, project, assistant, RBAC, and preview callsites at the current PR #868 base (`bf419fc0339a7f7c51e1d2ae0673db0d6ecf3a8b`) adds the following concrete edges to the global-order proof. This is a source audit only; it does not establish deadlock freedom.
+
+| Callsite | Observed lock sequence after preflight reads | CHAT-012 implication |
+|---|---|---|
+| `routers/projects.py::_lock_and_reauthorize_project_manager` | Workspace `FOR UPDATE` → re-read project and membership → later project/member mutations | Any resource guard for affected project objects must be acquired before Workspace, or the entire path needs a proven alternative that does not expand the guard set after Workspace. |
+| `routers/projects.py::delete_project` | Workspace `FOR UPDATE` → ProjectPreviewArtifact rows `FOR UPDATE` → enqueue cleanup intents → commit | Discover the complete preview object-key set before locks; acquire all preview object guards before Workspace, then revalidate artifact manifest/status under Workspace and artifact locks. |
+| `routers/projects.py::delete_preview_artifact` | Workspace `FOR UPDATE` → ProjectPreviewArtifact `FOR UPDATE` → enqueue cleanup and delete registry row | Same preflight/guard/revalidation requirement as project deletion. |
+| `services/project_preview_artifact_registry.py::register_preview_artifact` | ProjectPreviewArtifact superseded rows `FOR UPDATE` → update active artifact rows → enqueue cleanup → commit | Publication currently performs provider writes before registry registration. The publish admission and superseded-object cleanup need one protocol covering both new and old artifact keys; registry-only locking is too late to protect provider I/O. |
+| `routers/assistant_workspace_shares.py::share_assistant_with_workspace` | Workspace `FOR UPDATE` → revalidate membership → Assistant `FOR UPDATE` | Keep Workspace → Assistant ordering after all relevant guards; owner User identity is currently preflight-read but not row-locked by this path. |
+| `routers/assistants.py::_lock_assistant_version_context` | Discover shared workspaces → sorted Workspace locks → Assistant `FOR UPDATE` | Snapshot creation/update/retention paths must be included when deriving object keys from AssistantFileLink and AssistantVersion data. |
+| `services/image_rag.py::_revalidate_project_reader` | Workspace `FOR UPDATE` → FileAttachment `FOR UPDATE` → revalidate Project/User ACL → persist chunk output | Object read admission and any relevant object guard must precede Workspace; this path must not acquire a new guard after FileAttachment. |
+| `routers/workspace_rbac.py` role update/delete/assignment | Workspace `FOR UPDATE` → RBAC role / permission / membership rows | These are Workspace-first mutations that can change effective project-reader authorization; their relationship to User/prefix admission must be explicit, not assumed. |
+| `routers/workspace_members.py` role change/removal/invitation revocation | Workspace `FOR UPDATE` → WorkspaceMember / invitation / project-grant rows | Treat membership and permission changes as authorization mutations in the same Workspace serialization domain. |
+| `routers/workspace_members.py::accept_workspace_invitation` | User `FOR UPDATE` → Workspace `FOR UPDATE` → membership/project-grant changes | Confirms the existing User → Workspace edge and must share the same pre-Workspace guard acquisition rule as upload/account paths. |
+
+### Consequences for the proof candidate
+
+1. The existing domain order has at least two stable subchains: User → Workspace → (Project/PreviewArtifact or Assistant or membership/RBAC rows), and Workspace → FileAttachment in project-reader revalidation. The global order must preserve those edges and enumerate any FK-induced row/key-share locks as well.
+2. Workspace-only mutation paths are real and cannot be retrofitted with a User lock casually: adding User acquisition after Workspace would invert the User → Workspace edge used by account deletion and invitation acceptance. Either their authorization/ownership checks are made safe without acquiring User after Workspace, or their lock entry point is redesigned and race-tested.
+3. Preview object keys are derived from mutable manifests. Preflight guard discovery must be treated as advisory, and the manifest must be revalidated after acquiring the full guard set. If the key set changed, rollback and retry from the beginning; do not lock additional object guards while holding Workspace/Project/Artifact rows.
+4. Assistant snapshot file IDs and historical version links are also mutable discovery inputs. The same all-guards-first/revalidate-or-retry rule applies before Assistant/AssistantVersion/AssistantFileLink locks.
+5. No path in this audit proves that the proposed total order is acyclic across every mutation and cleanup completion path. The next proof step is to enumerate all lock acquisitions (including implicit FK locks and bulk UPDATE/DELETE effects), then encode opposing interleavings as independent-session PostgreSQL tests before runtime guard schema or migration work.
+
+The source reads above do not show that a production deadlock has occurred. They identify ordering constraints and unresolved integration requirements; no runtime behavior or production data was changed.
