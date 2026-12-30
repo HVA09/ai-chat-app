@@ -603,3 +603,16 @@ This is an ORM source-audit and test-plan addition only. No PostgreSQL catalog q
 ### Additional confirmed multi-path FK detail
 
 The model declarations show two independent parent paths into `workspace_projects`: `workspace_id → workspaces.id ON DELETE CASCADE` and `owner_id → users.id ON DELETE CASCADE`. A user deletion can therefore reach a project both through owned workspaces and directly through project ownership. A project deletion also applies `SET NULL` to `file_attachments.project_id`, while workspace deletion applies `SET NULL` to `file_attachments.workspace_id`; neither action itself proves that the object is safe to delete or that a cleanup intent exists. Account deletion separately cascades `file_attachments.user_id`, while `upload_leases.user_id` is set null and `storage_cleanup_outbox` deliberately survives without a user/attachment FK. These overlapping paths must be represented explicitly in the FK-trigger lock graph and tested with concurrent child insertions, not reduced to a single conceptual parent chain.
+
+
+### Child-row cascade and retained reader-fence evidence — 2026-12-30
+
+The model declarations add these concrete child-row edges to the FK graph:
+
+- `conversation_file_links.conversation_id → conversations.id ON DELETE CASCADE` and `file_id → file_attachments.id ON DELETE CASCADE`; a link can be removed through either parent.
+- `file_chunks.file_id → file_attachments.id ON DELETE CASCADE`.
+- `assistant_file_links.assistant_id → assistants.id ON DELETE CASCADE` and `file_id → file_attachments.id ON DELETE CASCADE`.
+- `project_files.project_id`, `project_members.project_id`, and `project_preview_artifacts.project_id` each cascade from `workspace_projects.id`; `project_memories.project_id` also cascades from project and `created_by_user_id` cascades from `users.id`. `project_members.user_id` independently cascades from users.
+- `file_attachment_read_leases` and `file_read_lease_fence_counters` intentionally have no FK to attachments or users. Their rows are retained as safety evidence across metadata/account deletion; the guard protocol must not assume database cascades clean them up.
+
+These declarations imply multi-parent delete paths for conversation links, assistant-file links, project memories, and project members. A child insert racing either parent deletion must be included in the lock-order proof. For reader leases and fence counters, retained rows need explicit reconciliation/retention policy and must be included in deletion admission checks by stable identity, rather than relying on FK cascades. This is a source-level model inventory only: no PostgreSQL catalog inspection or runtime interleaving is claimed.
