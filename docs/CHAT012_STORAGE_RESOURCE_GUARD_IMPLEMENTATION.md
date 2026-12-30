@@ -536,3 +536,27 @@ Therefore:
 2. Keep a separate guard-level integration test requirement for object/prefix guard admission, deletion-barrier commit, late worker completion, and multi-key/account-prefix cleanup interactions.
 3. Do not claim provider-side cancellation, exactly-once external deletion, or runtime guard correctness from DB lease-token fencing or these mocked-provider tests.
 4. This is a source/test audit only. No tests were executed during this review, and no runtime code or migration was changed.
+
+
+## Parser source-open transaction and concurrency-test boundary — 2026-12-30
+
+A direct re-read of PR #832 HEAD `99d2d132478794d089f141c5a45a903150f5c902` narrows the parser source-open finding to the exact implementation and test boundary:
+
+- `authorize_parser_source_access()` first resolves the hold, locks the current UploadLease through `_lock_current_lease()`, then locks the DurableParserHold row with `FOR UPDATE`. It validates active state, retained source, lease generation, owner, object-key digest, claim-token digest, hold generation, and parser invocation identity.
+- `open_parser_source_with_hold()` calls that authorization helper and then invokes the supplied `source_opener()` before the same SQLAlchemy transaction ends. It explicitly rejects a missing/inactive transaction and closes the opened handle if the transaction identity changes or becomes inactive.
+- Consequently, the current implementation deliberately holds User/UploadLease/DurableParserHold row locks across external source-open I/O. This avoids an authorization-to-open gap in the current path, but it also keeps a database transaction and row locks open during potentially slow I/O. It is not the desired final resource-guard protocol.
+- The current concurrency test module `ai-backend/tests/test_durable_parser_hold_concurrency.py` contains four tests: activation vs account deletion; finalization vs attachment deletion-pending; activation vs unresolved transition; and finalization vs unresolved transition. It contains no `open_parser_source_with_hold`, `source_opener`, or source-open-vs-delete interleaving test.
+- These tests use a PostgreSQL race harness with independent sessions and controlled lock waits. Their existing coverage must be retained; the missing source-open race must be added rather than inferred from the four existing tests.
+
+### Required source-open protocol proof
+
+1. Define a durable parser-source reader admission tied to the exact hold identity, upload-lease generation, object digest, storage-profile identity, and canonical object guard.
+2. Commit that admission before invoking the external source opener, then release the database connection for the entire external open/read operation.
+3. Make deletion-barrier acquisition serialize with source-open admission. Once the deleting barrier commits, no new source-open admission may succeed.
+4. Keep the source admission active until the actual source handle is confirmed closed. If open, read, process termination, or close outcome is uncertain, transition monotonically to unresolved and keep cleanup blocked; heartbeat expiry alone is not termination evidence.
+5. Add deterministic independent-PostgreSQL-session tests for: source admission wins before delete; deleting barrier wins before source admission; source opener blocks while deletion attempts to proceed; source-open failure before handle creation; close failure; parser process/worker interruption; and stale generation attempting late close or completion.
+6. In each interleaving, verify committed hold/lease/guard/outbox state from a third session and assert whether the fake provider's delete entry point was reached. Do not treat row-lock acquisition or a successful source-open return as proof of safe deletion.
+
+### Acceptance boundary
+
+This is a source and test-inventory audit only. No runtime code, migration, parser wiring, test execution, or production change is claimed. The existing lock-held source-open behavior remains in PR #832 and must not be described as already replaced by durable source admission. PR #832 and PR #868 remain Open/Draft/Unmerged until the unified protocol, implementation, focused PostgreSQL tests, and exact-head checks are complete.
