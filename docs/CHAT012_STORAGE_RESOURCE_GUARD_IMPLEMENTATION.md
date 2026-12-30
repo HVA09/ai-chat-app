@@ -478,3 +478,40 @@ The outbox's three identifiers therefore have intentionally different semantics:
 - `storage_profile_id`: enforced FK with RESTRICT, preserving the backend needed for cleanup.
 
 Do not normalize these into uniform FK relationships in the guard implementation. In particular, an attachment deletion must not erase or block its outbox intent, while profile retirement must remain blocked until cleanup is reconciled. This is a migration-source finding; the PostgreSQL catalog and runtime lock behavior remain to be tested.
+
+## Reader renewal race-test audit — 2026-12-30
+
+The current `main` source and `ai-backend/tests/test_file_read_leases.py` were re-read at source commit `bf419fc0339a7f7c51e1d2ae0673db0d6ecf3a8b` (file blobs: `file_read_leases.py` `6fd859f87f8d4ef9e4594f40514001edab4d7493`; tests blob re-read from the same `main` ref).
+
+### Existing coverage observed
+
+- `test_storage_cleanup_cannot_race_a_new_project_reader_lease` starts from an attachment already marked `deletion_pending`, pauses physical cleanup after its active-reader check, and asserts a new lease acquisition is rejected. It tests admission after the barrier, not an already-existing lease heartbeat racing the barrier.
+- `test_project_reader_heartbeat_serializes_with_concurrent_grant_revocation` covers Workspace/project ACL serialization for project-scoped renewal. It does not establish serialization with the file deletion transition.
+- `test_account_delete_waits_for_inflight_reader_lease_acquisition_on_postgres` covers User-row lock ordering for admission vs account deletion.
+- `test_reader_lease_fencing_epoch_is_shared_and_delete_advances_it` checks generation advancement and that a stale generation cannot renew. It is not a two-session race test against the deletion transaction.
+
+### Renewal paths requiring separate proof
+
+`renew_file_read_lease()` has materially different branches:
+
+1. Identity-free/private-system renewal performs a conditional UPDATE of the lease with an EXISTS predicate requiring an available, non-project attachment.
+2. Authenticated private and workspace-only renewal can conditionally UPDATE the lease without taking the attachment row lock.
+3. Project-scoped renewal locks Workspace and revalidates ACL, then conditionally UPDATEs the lease; this is not the same lock sequence as file deletion's User → Workspace → FileAttachment path.
+
+The current conditional predicates are useful fail-closed checks, but source inspection alone does not prove the commit ordering or provider-I/O exclusion in every interleaving. In particular, do not infer that a successful lease UPDATE means a subsequent delete is safe, or that a heartbeat which began before deletion necessarily commits before the deletion barrier.
+
+### Required independent-PostgreSQL tests
+
+Add deterministic two-session tests with independent connections and Events (not SQLite and not a single-session fixture transaction):
+
+- **Private/system renewal vs file deletion:** pause the renewal at a controlled SQL boundary, commit `deletion_pending` plus fence advancement in the deletion session, then resume renewal. Assert renewal returns false or cannot extend the lease after the committed barrier; assert cleanup does not enter provider delete while any pre-barrier active/unresolved reader remains.
+- **Renewal wins before deletion:** allow the renewal to commit first, then start deletion. Assert deletion observes the live lease and defers physical provider deletion until a valid close/release transition; lease expiry alone must not count as close evidence.
+- **Authenticated private/workspace-only renewal:** repeat the barrier race for each branch that currently updates the lease without taking FileAttachment `FOR UPDATE`; verify the same serialization outcome.
+- **Project renewal vs file deletion:** coordinate Workspace locking, ACL revalidation, and deletion in two sessions; assert no stale heartbeat can renew a lease after deletion commits and that the lock graph remains acyclic.
+- **Release/unresolved vs deleting barrier:** race both terminal-state updates against deletion and assert a reader record is considered drained only when its valid close evidence is committed; an unresolved transition must continue to block destructive cleanup.
+
+Each test must inspect the committed lease/fence/attachment/outbox state from a third verification session and record whether the fake storage provider's delete entry point was reached. SQL statement observation alone is insufficient unless paired with committed-state and provider-entry assertions.
+
+### Acceptance boundary
+
+This is a source-audit/test-plan update only. No runtime implementation, migration, or test execution is claimed by this documentation change. The guard implementation still must make every renewal/admission serialize against the durable deleting barrier, and must keep provider I/O outside database transactions.
