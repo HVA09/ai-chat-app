@@ -560,3 +560,41 @@ A direct re-read of PR #832 HEAD `99d2d132478794d089f141c5a45a903150f5c902` narr
 ### Acceptance boundary
 
 This is a source and test-inventory audit only. No runtime code, migration, parser wiring, test execution, or production change is claimed. The existing lock-held source-open behavior remains in PR #832 and must not be described as already replaced by durable source admission. PR #832 and PR #868 remain Open/Draft/Unmerged until the unified protocol, implementation, focused PostgreSQL tests, and exact-head checks are complete.
+
+
+## FK cascade and referential-integrity lock-order audit — 2026-12-30
+
+A targeted source audit of the current `main` ORM models was performed for the parent/child relationships that can delete, detach, or retain storage-related metadata. This extends the earlier migration-source inventory; it does not claim that PostgreSQL's actual lock graph has been observed.
+
+### Confirmed ORM/FK relationships relevant to storage
+
+- `users` → `file_attachments.user_id`: `ON DELETE CASCADE`. The `User` relationship uses `passive_deletes=True`, so account deletion can delegate child-row removal to PostgreSQL rather than loading every attachment into the ORM session.
+- `users` → `workspaces.owner_id`: `ON DELETE CASCADE`; `workspaces` → `workspace_projects.workspace_id`: `ON DELETE CASCADE`. The Workspace model also marks project membership and project relationships with `passive_deletes=True`.
+- `workspace_projects` → `project_files.project_id`, `project_members.project_id`, `project_memories.project_id`, and `project_preview_artifacts.project_id`: each declares `ON DELETE CASCADE`.
+- `file_attachments` → chunk/link children use ORM delete-orphan relationships with `passive_deletes=True`; the exact FK actions for each child must be reconciled against their model and migration definitions before implementation.
+- `file_attachments.workspace_id` and `project_id`: `ON DELETE SET NULL`, not cascade. A workspace/project deletion can therefore mutate attachment rows without deleting the stored object.
+- `upload_leases.user_id` and `attachment_id`: `ON DELETE SET NULL`; the lease row survives and retains its independent `account_user_id` identity and storage-profile reference.
+- `file_attachments.storage_profile_id`, `upload_leases.storage_profile_id`, `storage_cleanup_outbox.storage_profile_id`, and `project_preview_artifacts.storage_profile_id`: `ON DELETE RESTRICT`. These references pin the storage profile while dependent records remain.
+- `storage_cleanup_outbox.user_id` and `file_attachment_id` intentionally have no FK. Durable cleanup intent can therefore outlive account and attachment metadata deletion.
+
+### Lock-order implications
+
+1. A User or Workspace delete can invoke multiple FK actions (CASCADE and SET NULL) on storage-adjacent rows. The guard protocol must cover the resulting object/prefix set before parent deletion is allowed to commit; relying only on explicit application-level child delete statements is insufficient.
+2. A Project delete cascades preview-artifact metadata, while provider objects require independent durable cleanup intent and object/prefix guard state. Metadata cascade must never silently bypass the storage deletion barrier.
+3. A Workspace delete can SET NULL attachment workspace references while deleting project metadata and cascading preview rows. The protocol must define how all affected object guards are discovered and acquired before the domain delete, without later acquiring a guard while holding a Workspace or child-row lock.
+4. A concurrent child insert/update referencing a parent can interact with PostgreSQL referential-integrity triggers and row locks. The global lock-order proof must include these implicit FK checks and actions, including insert-vs-parent-delete, SET NULL-vs-guard admission, and cascaded child deletion—not just locks explicitly requested by application SQL.
+5. RESTRICT references intentionally keep StorageProfile rows from being removed while attachments, leases, outbox intents, or preview metadata still refer to them. Guard cleanup must preserve the exact profile identity until external I/O is conclusively reconciled.
+
+### Required PostgreSQL catalog and interleaving proof
+
+Run only against the disposable PostgreSQL 16 CI service, not production:
+
+- Inspect `pg_constraint` (including `confdeltype`, deferrability, and referenced/referencing relations) and `pg_indexes` for every storage-related FK path.
+- Use two independent sessions to race: (a) account deletion vs new attachment/lease insert; (b) workspace deletion vs project/attachment/preview creation; (c) project deletion vs preview publish/read admission; (d) attachment deletion vs chunk/link insert and reader renewal; (e) StorageProfile retirement vs outbox/lease/preview reference creation.
+- Capture `pg_blocking_pids()`, `pg_locks`, transaction outcomes, and committed rows from a third verification session. Assert whether the fake provider delete entry point was reached and that every surviving object has a durable guard/cleanup intent.
+- Include deadlock and serialization-retry assertions. A successful test must prove a single acyclic order across explicit locks and FK-trigger locks; do not infer lock compatibility from the ORM declarations.
+- Ensure guard-key preflight is stable against concurrent child creation. If the key set changes, abort/retry before taking Workspace/domain/child locks; never discover a new guard key after acquiring those locks.
+
+### Evidence boundary
+
+This is an ORM source-audit and test-plan addition only. No PostgreSQL catalog query, concurrency test, runtime guard implementation, migration, or production change was executed or claimed. The FK actions above are declarations in current source; their exact runtime lock behavior remains unproven. PR #868 and PR #832 remain Open/Draft/Unmerged until the complete shared protocol, runtime implementation, deterministic PostgreSQL tests, and exact-head checks are satisfied.
