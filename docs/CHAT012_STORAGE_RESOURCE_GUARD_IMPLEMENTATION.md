@@ -402,3 +402,30 @@ A focused re-read of the workspace, project, assistant, RBAC, and preview callsi
 5. No path in this audit proves that the proposed total order is acyclic across every mutation and cleanup completion path. The next proof step is to enumerate all lock acquisitions (including implicit FK locks and bulk UPDATE/DELETE effects), then encode opposing interleavings as independent-session PostgreSQL tests before runtime guard schema or migration work.
 
 The source reads above do not show that a production deadlock has occurred. They identify ordering constraints and unresolved integration requirements; no runtime behavior or production data was changed.
+
+
+## PostgreSQL FK and cascade lock inventory — 2026-12-30
+
+A further model-level audit identifies implicit referential-integrity work that must be included in the CHAT-012 lock graph. These are schema facts and required proof edges, not claims that PostgreSQL currently deadlocks.
+
+### Attachment parent and dependent rows
+
+- `FileAttachment.user_id` references `users.id` with `ON DELETE CASCADE`; its `workspace_id` and `project_id` reference their parent rows with `ON DELETE SET NULL`.
+- `FileChunk.file_id`, `AssistantFileLink.file_id`, and `ConversationFileLink.file_id` reference `file_attachments.id` with `ON DELETE CASCADE`. ORM relationships also declare delete-orphan/passive-delete behavior for chunks and assistant links.
+- `UploadLease.attachment_id` references `file_attachments.id` with `ON DELETE SET NULL`; the durable lease/hold models must therefore be considered when deleting attachment rows.
+- These FK actions can acquire row/key-share locks or perform child-table modifications during parent insert/update/delete. A design that reasons only about explicit `FOR UPDATE` statements is incomplete. Enumerate the exact PostgreSQL lock modes and child-table operations for the actual statements, including cascades and `SET NULL`, in the disposable PostgreSQL race suite.
+
+### User and workspace cascades
+
+- User-owned resources include workspaces, assistants, API keys, sessions, OAuth state/connections, notifications, saved prompts, conversations, scheduled tasks, and other records with user FKs using `ON DELETE CASCADE`; some audit/usage references use `SET NULL`.
+- Workspace deletion cascades through projects, memberships, invitations, RBAC, shared assistant/conversation records, scheduled tasks/runs, and conversations. Project deletion cascades through project files, members, memories, and preview artifact registry rows.
+- Account deletion is consequently a multi-table referential-integrity operation, not merely a User-row delete. Its explicit User → Workspace retention chain must be reconciled with implicit FK actions and with concurrent child-row creation paths. Do not assume an FK's internal lock acquisition is interchangeable with an application-level guard.
+
+### Concrete proof obligations
+
+1. Build a schema-derived FK graph from SQLAlchemy metadata and migrations, grouping each parent delete/update by CASCADE, SET NULL, and RESTRICT actions. Cross-check model metadata against the migrated PostgreSQL schema.
+2. For every CHAT-012 guarded object class, identify which FK parent/child mutations can create, detach, or remove its metadata while a guard is being acquired or deleted.
+3. Add independent-session PostgreSQL tests for attachment delete vs reader/lease child-row creation, project/workspace cascade vs preview cleanup and attachment retention, and account deletion vs concurrent child-row admission. Assert both database outcomes and provider fake entry; do not infer external-I/O safety from FK blocking alone.
+4. Preserve a single documented lock order that includes guard rows, User, Workspace, Project/PreviewArtifact, Assistant/AssistantVersion, FileAttachment, lease/hold rows, and all implicit FK effects. If the exact lock order cannot be proven for a cascade statement, redesign the operation into explicit, bounded steps with durable intent rather than relying on an opaque cascade as the serialization protocol.
+
+This inventory is intentionally conservative: FK declarations identify referential actions but do not, by themselves, specify every runtime lock acquisition or prove an actual deadlock. The next implementation gate remains a schema-derived lock matrix plus reproducible PostgreSQL interleavings. No runtime code, migration, or production data was changed by this audit.
