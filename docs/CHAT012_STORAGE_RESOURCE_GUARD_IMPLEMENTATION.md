@@ -515,3 +515,24 @@ Each test must inspect the committed lease/fence/attachment/outbox state from a 
 ### Acceptance boundary
 
 This is a source-audit/test-plan update only. No runtime implementation, migration, or test execution is claimed by this documentation change. The guard implementation still must make every renewal/admission serialize against the durable deleting barrier, and must keep provider I/O outside database transactions.
+
+
+## Existing stale-cleanup quarantine test audit — 2026-12-30
+
+The unmerged PR #832 branch at HEAD `99d2d132478794d089f141c5a45a903150f5c902` was re-read to distinguish already-present regression coverage from remaining CHAT-012 proof obligations.
+
+### Existing tests found in `ai-backend/tests/test_storage_cleanup_outbox.py`
+
+- `test_postgres_independent_workers_quarantine_expired_cleanup_lease`: uses independent PostgreSQL sessions; while worker A is still inside the mocked provider-I/O callback, it ages A's persisted `locked_at` from a second connection and invokes the worker batch again. The second invocation returns zero, provider callback count remains one, and a third verification session observes `unresolved`, cleared lease metadata, and no completion timestamp.
+- `test_postgres_independent_workers_quarantine_before_stale_failure`: repeats the interleaving, then raises a late provider error from worker A. The row remains `unresolved`; the late failure cannot make it pending/retryable or replace the quarantine reason.
+- `test_postgres_recovers_after_storage_cleanup_succeeds_but_completion_commit_fails`: proves a later retry after an uncertain completion commit is quarantined rather than issuing a second provider call.
+
+### Exact coverage boundary
+
+These tests are meaningful deterministic PostgreSQL regression coverage for the stale-lease recovery policy in PR #832. The first two invoke the second worker synchronously from inside worker A's provider callback after expiring the lease; they do not create two independently scheduled worker threads blocked concurrently inside a real provider implementation. They also validate the quarantine policy, not a provider-enforced conditional/version-scoped delete or the future shared object/prefix guard protocol.
+
+Therefore:
+1. Reuse and preserve these tests when reconciling PR #832; do not duplicate them blindly in CHAT-012.
+2. Keep a separate guard-level integration test requirement for object/prefix guard admission, deletion-barrier commit, late worker completion, and multi-key/account-prefix cleanup interactions.
+3. Do not claim provider-side cancellation, exactly-once external deletion, or runtime guard correctness from DB lease-token fencing or these mocked-provider tests.
+4. This is a source/test audit only. No tests were executed during this review, and no runtime code or migration was changed.
