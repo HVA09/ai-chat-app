@@ -598,3 +598,8 @@ Run only against the disposable PostgreSQL 16 CI service, not production:
 ### Evidence boundary
 
 This is an ORM source-audit and test-plan addition only. No PostgreSQL catalog query, concurrency test, runtime guard implementation, migration, or production change was executed or claimed. The FK actions above are declarations in current source; their exact runtime lock behavior remains unproven. PR #868 and PR #832 remain Open/Draft/Unmerged until the complete shared protocol, runtime implementation, deterministic PostgreSQL tests, and exact-head checks are satisfied.
+
+
+### Additional confirmed multi-path FK detail
+
+The model declarations show two independent parent paths into `workspace_projects`: `workspace_id → workspaces.id ON DELETE CASCADE` and `owner_id → users.id ON DELETE CASCADE`. A user deletion can therefore reach a project both through owned workspaces and directly through project ownership. A project deletion also applies `SET NULL` to `file_attachments.project_id`, while workspace deletion applies `SET NULL` to `file_attachments.workspace_id`; neither action itself proves that the object is safe to delete or that a cleanup intent exists. Account deletion separately cascades `file_attachments.user_id`, while `upload_leases.user_id` is set null and `storage_cleanup_outbox` deliberately survives without a user/attachment FK. These overlapping paths must be represented explicitly in the FK-trigger lock graph and tested with concurrent child insertions, not reduced to a single conceptual parent chain.
