@@ -447,3 +447,23 @@ A focused re-read of the storage lifecycle models adds three concrete constraint
 5. These model declarations are not a substitute for checking the deployed migration schema. The remaining schema gate is to cross-check the FK names/actions and indexes against the complete migration chain and disposable PostgreSQL catalog, then test the parent-delete and concurrent-child-insert interleavings.
 
 This is a model-source finding only. No guard schema, migration, runtime code, or production data was changed.
+
+## Migration-chain FK cross-check — 2026-12-30
+
+The relevant model declarations were cross-checked against the migration files present at the PR #868 base. This narrows the schema proof obligations and corrects an important distinction between model metadata and migration ownership:
+
+- `0083_upload_leases` creates `upload_leases.user_id → users.id ON DELETE SET NULL` and `attachment_id → file_attachments.id ON DELETE SET NULL`, with indexes on both FK columns, status/expiry, and user/created time. `0096_upload_admission_barrier` later adds non-FK `account_user_id`, adds `storage_profile_id → storage_profiles.id ON DELETE RESTRICT`, indexes both, backfills account identity, and recovers selected legacy cleanup linkage.
+- `0084_upload_cleanup_intents` creates `upload_cleanup_intents.user_id → users.id ON DELETE SET NULL` and `lease_id → upload_leases.id ON DELETE SET NULL`. This means deleting a User or UploadLease detaches the FK but does not delete the durable cleanup intent. `0095_storage_binding_provenance` adds its storage-profile FK with `ON DELETE RESTRICT`.
+- The outbox is introduced as revision `0085_storage_cleanup_outbox` (the repository filename is `0083_storage_cleanup_outbox.py`) with intentionally no User FK. Revision `0088_transactional_file_delete` owns the later `storage_profile_id` FK/index; revision `0095_storage_binding_provenance` explicitly says not to add them twice. Revision `0095` expands allowed outbox status to include `unresolved` and quarantines legacy rows with unknown profile provenance.
+- `0075_project_preview_artifacts` creates `project_id → workspace_projects.id ON DELETE CASCADE`. Revision `0094_preview_storage_provenance` adds `storage_profile_id → storage_profiles.id ON DELETE RESTRICT`.
+- The cleanup outbox's `file_attachment_id` is deliberately a plain integer rather than an FK, as confirmed by its model and revision `0086_transactional_file_delete`; it can preserve cleanup work after attachment deletion.
+
+### Newly explicit integrity and lifecycle requirements
+
+1. The durable cleanup intent has two detachable FKs (User and UploadLease), so guard completion must be keyed by immutable lease/object identity and generation, not by the continued presence of either parent row.
+2. The `0096` backfill derives `account_user_id` from the canonical `users/{id}/...` key only when the explicit identity is absent. Guard-key canonicalization must match that existing namespace contract and reject malformed or ambiguous keys rather than guessing.
+3. Outbox and upload-cleanup rows can pin StorageProfile through RESTRICT. Guard finalization and unresolved/quarantine semantics must preserve the exact profile identity until the external cleanup is conclusively reconciled.
+4. Preview project cascade deletes registry metadata but leaves provider-object cleanup to durable intents. The cleanup record and object guard must survive that cascade independently.
+5. Migration source confirms declared FK actions and indexes, but it does not reveal the actual lock mode/order for every PostgreSQL referential-integrity trigger or concurrent insert/delete interleaving. The next test gate must inspect `pg_constraint`, `pg_indexes`, and actual blocking behavior in the disposable CI PostgreSQL database, including parent delete racing child insert.
+
+This cross-check is source-level migration evidence only. It is not a claim that the disposable PostgreSQL catalog has been inspected or that concurrency behavior has been proven. No runtime implementation or migration was changed.
