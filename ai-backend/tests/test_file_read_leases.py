@@ -256,7 +256,9 @@ def test_account_delete_waits_for_inflight_reader_lease_acquisition_on_postgres(
     from app.tasks import _perform_storage_cleanup
 
     if engine.dialect.name != "postgresql":
-        pytest.skip("PostgreSQL row-lock behavior is required for this concurrency test")
+        pytest.skip(
+            "PostgreSQL row-lock behavior is required for this concurrency test"
+        )
 
     session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     monkeypatch.setattr(file_read_leases, "SessionLocal", session_factory)
@@ -878,9 +880,13 @@ def test_workspace_reader_renewal_serializes_with_membership_revocation_on_postg
     )
     try:
         revoke_thread.start()
-        assert membership_revocation_flushed.wait(10), "revocation did not hold Workspace lock"
+        assert membership_revocation_flushed.wait(10), (
+            "revocation did not hold Workspace lock"
+        )
         renew_thread.start()
-        assert renewal_workspace_lock_attempted.wait(10), "renewal did not attempt Workspace lock"
+        assert renewal_workspace_lock_attempted.wait(10), (
+            "renewal did not attempt Workspace lock"
+        )
 
         blocked_by_revocation = False
         deadline = monotonic() + 10
@@ -894,7 +900,9 @@ def test_workspace_reader_renewal_serializes_with_membership_revocation_on_postg
                 blocked_by_revocation = True
                 break
             sleep(0.05)
-        assert blocked_by_revocation, "PostgreSQL did not report renewal blocked by revocation"
+        assert blocked_by_revocation, (
+            "PostgreSQL did not report renewal blocked by revocation"
+        )
 
         allow_revocation_commit.set()
         revoke_thread.join(timeout=10)
