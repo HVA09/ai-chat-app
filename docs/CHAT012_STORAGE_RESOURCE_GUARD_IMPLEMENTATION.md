@@ -788,6 +788,8 @@ The current-main test files were re-read to avoid treating nearby tests as proof
 
 Therefore this is not a duplicate of an existing test. It is a **Test Gap**. No test was added or executed during this source audit. The intended new PostgreSQL coverage should live alongside the upload lifecycle tests or in a dedicated narrowly scoped test module, and must run against a disposable PostgreSQL database with no provider calls.
 
+The Reader Lease source interleaving matrix added below is also a test requirement; existing independent-session tests for acquisition/deletion do not cover heartbeat, release, unresolved, or cleanup-check races.
+
 
 ### UploadLease production-call graph — implementation boundary — 2027-01-01
 
@@ -814,3 +816,21 @@ The test must exercise the real route transaction or the same production deletio
 For the two-session inversion test, keep Session A's lease update uncommitted, start the real deletion transaction in Session B, and wait until PostgreSQL reports Session B blocked by Session A before making Session A request the User lock. This proves the intended interleaving rather than relying on sleeps. A third session must verify atomic final state after the deadlock victim rolls back. Record backend PIDs and query `pg_blocking_pids()`/ `pg_locks`; do not hard-code the victim. For finalization, separately hold/update the UploadCleanupIntent and then UploadLease in the real production order while account deletion reaches its FK actions. Observe, rather than assume, which FK edge is reached first.
 
 No PostgreSQL concurrency test was added or run by this documentation update. This remains source-level proof plus an explicit Test Gap; no second deadlock finding is created.
+
+
+### Reader Lease heartbeat/close versus file deletion — detailed source interleaving — 2027-01-01
+
+The current-main source was re-read at the reader lifecycle boundary:
+
+- `delete_file()` locks actor/uploader User rows in ascending order, then Workspace where applicable, then the FileAttachment row. In the same transaction it enqueues durable cleanup, sets `deletion_status = deletion_pending`, advances the per-file `FileReadLeaseFenceCounter`, and commits.
+- `acquire_file_read_lease()` takes User → Workspace (for shared project scope) → FileAttachment locks and rejects non-available attachments. This serializes initial admission with the delete path.
+- `renew_file_read_lease()` does not use the same complete lock path. The identity-free branch conditionally updates the lease using an EXISTS predicate for an available non-project FileAttachment and current fence. The identity-bearing private/workspace-only branch can also update the lease without locking User or FileAttachment; the project branch locks Workspace but not the FileAttachment row or User rows before its conditional lease UPDATE.
+- `release_file_read_lease()` and `mark_file_read_lease_unresolved()` conditionally UPDATE the lease row and commit independently; they do not acquire the User/Workspace/FileAttachment deletion lock path.
+- Delete advances the fence counter and changes attachment state, but does not itself lock/update each reader lease row. The heartbeat's conditional predicate and delete's fence/state transition therefore need real PostgreSQL interleaving proof; source inspection alone cannot establish whether every interleaving is safely ordered under MVCC and row locks.
+- The cleanup worker separately reads active/unresolved reader leases before provider deletion. Its read/check is not yet a durable admission barrier that prevents a concurrent renewal or unresolved transition from changing the lease set after inspection.
+
+**Classification:** Extended the existing Reader Lease renewal/release versus delete **Test Gap**. This is not a newly reproduced reader/delete race and must not be recorded as a separate runtime defect.
+
+**Required PostgreSQL matrix:** (1) private identity-free heartbeat versus delete; (2) private identity-bearing heartbeat versus delete; (3) workspace-only heartbeat versus delete; (4) project heartbeat with Workspace lock versus project/file delete; (5) release and unresolved transitions versus delete and cleanup-worker reader check. Use independent sessions, explicit barriers/events rather than sleeps, capture backend PIDs and `pg_blocking_pids()`/`pg_locks`, assert the final fence generation, attachment status, lease status/expiry and cleanup decision from a third session. Include both orders (heartbeat first and delete first), and test whether a cleanup worker can pass its reader check while a heartbeat commits. Provider I/O must be mocked or absent.
+
+No PostgreSQL test was added or run in this source-audit update. Do not patch heartbeat locks in isolation: reconcile the entire reader/upload/parser/cleanup global lock order first. No runtime or migration is authorized by this finding.
