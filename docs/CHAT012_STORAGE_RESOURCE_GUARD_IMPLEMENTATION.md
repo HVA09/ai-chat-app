@@ -1,6 +1,6 @@
 # CHAT-012 — PostgreSQL Storage Resource Guard Implementation
 
-Status: execution plan; implementation pending.
+Status: partial implementation in PR #868; global protocol proof and durable guard integration remain pending.
 
 ## Objective
 
