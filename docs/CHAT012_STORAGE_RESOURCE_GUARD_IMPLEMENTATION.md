@@ -787,3 +787,14 @@ The current-main test files were re-read to avoid treating nearby tests as proof
 - `tests/test_storage_cleanup_outbox.py` also demonstrates independent sessions, but its stale-worker reclaim tests do not establish the UploadLease/User or UploadCleanupIntent/UploadLease lock order.
 
 Therefore this is not a duplicate of an existing test. It is a **Test Gap**. No test was added or executed during this source audit. The intended new PostgreSQL coverage should live alongside the upload lifecycle tests or in a dedicated narrowly scoped test module, and must run against a disposable PostgreSQL database with no provider calls.
+
+
+### UploadLease production-call graph — implementation boundary — 2027-01-01
+
+A default-branch code-search of all state-transition helpers found:
+
+- Production request path calls: `create_upload_lease()`, `complete_ingress_upload_lease()`, `mark_upload_lease_cleanup_pending()`, and `mark_upload_lease_cleaned()`, all from `app/routers/files.py`.
+- `queue_upload_lease()`, `claim_upload_lease()`, `heartbeat_upload_lease()`, and `finalize_upload_lease()` appear only as definitions in `app/services/upload_leases.py` and references in `tests/test_upload_leases.py`; no production caller was found on the audited `main` tree.
+- Consequently, the audited main branch currently exercises direct request ingress and compensation, not a wired background upload/parser worker lifecycle through queued/processing transitions. This aligns with the already recorded absence of the parser worker/hold modules; do not create a duplicate finding.
+- The helper docstrings require callers of claim/heartbeat to acquire/revalidate the User lock first, but that contract is documentation rather than enforcement inside those helper functions. Any future worker integration must make User-first serialization explicit and prove it across the full operation before external I/O.
+- Classification: **Confirmed implementation boundary / extension of the existing upload/parser worker gap**, not a new lock inversion. No production worker or state transition was activated or added.
