@@ -1278,30 +1278,20 @@ def _run_storage_cleanup_outbox_batch(batch_size: int = 50) -> int:
     expired_lease = now - timedelta(minutes=15)
     claim_db = SessionLocal()
     try:
-        # A database lease token fences only database writes. It cannot stop a
-        # worker that is still inside external object deletion. Quarantine stale
-        # running rows instead of handing the same delete to another worker.
-        claim_db.query(StorageCleanupOutbox).filter(
-            StorageCleanupOutbox.status == "running",
-            StorageCleanupOutbox.locked_at.is_not(None),
-            StorageCleanupOutbox.locked_at <= expired_lease,
-        ).update(
-            {
-                "status": "unresolved",
-                "lease_token": None,
-                "locked_at": None,
-                "last_error": (
-                    "Cleanup worker lease expired; external deletion may still be "
-                    "in flight. Manual reconciliation required before retry."
-                ),
-            },
-            synchronize_session=False,
-        )
         rows = (
             claim_db.query(StorageCleanupOutbox)
             .filter(
-                StorageCleanupOutbox.status == "pending",
-                StorageCleanupOutbox.available_at <= now,
+                or_(
+                    and_(
+                        StorageCleanupOutbox.status == "pending",
+                        StorageCleanupOutbox.available_at <= now,
+                    ),
+                    and_(
+                        StorageCleanupOutbox.status == "running",
+                        StorageCleanupOutbox.locked_at.is_not(None),
+                        StorageCleanupOutbox.locked_at <= expired_lease,
+                    ),
+                )
             )
             .order_by(StorageCleanupOutbox.available_at.asc(), StorageCleanupOutbox.id.asc())
             .with_for_update(skip_locked=True)
