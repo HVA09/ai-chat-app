@@ -1,6 +1,6 @@
 # CHAT-012 — PostgreSQL Storage Resource Guard Implementation
 
-Status: partial implementation in PR #868; global protocol proof and durable guard integration remain pending.
+Status: source audit and design only; no CHAT-012 runtime implementation is included in PR #868. Global lock proof remains the execution gate.
 
 ## Objective
 
@@ -13,7 +13,7 @@ Serialize upload admission, reader access, durable parser holds, and physical cl
 - Parser-hold operations currently follow User → UploadLease → DurableParserHold → FileAttachment.
 - Upload captures the operation-scoped storage profile/binding before staging, but the current handler still creates the destination/staging path, releases the DB connection, consumes the complete request body into a temporary file, and replaces the destination before it locks User and persists UploadLease. Storage identity capture is not durable admission.
 - Cleanup currently checks reader/upload/compensation state in separate sessions before provider deletion. A durable deleting barrier must be committed before external I/O, with no DB transaction held during that I/O.
-- Expired cleanup workers are quarantined as unresolved; do not automatically reclaim an external delete that may still be running.
+- Required fail-closed behavior: an expired cleanup operation with uncertain provider I/O must be quarantined as unresolved, never automatically reclaimed. This is not implemented on main; PR #832 contains an unmerged branch-only candidate.
 - Prefix cleanup must remain operable after the User row has been deleted.
 
 ## Lock-order design gate
