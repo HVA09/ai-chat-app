@@ -408,6 +408,7 @@ def renew_file_read_lease(
                 .where(
                     FileAttachment.id == FileAttachmentReadLease.file_attachment_id,
                     FileAttachment.project_id.is_(None),
+                    FileAttachment.workspace_id.is_(None),
                     FileAttachment.deletion_status == "available",
                 )
                 .exists()
@@ -423,6 +424,7 @@ def renew_file_read_lease(
         scope_query = (
             db.query(
                 FileAttachmentReadLease.file_attachment_id,
+                FileAttachment.user_id,
                 FileAttachment.project_id,
                 FileAttachment.workspace_id,
             )
@@ -437,44 +439,27 @@ def renew_file_read_lease(
             db.rollback()
             return False
 
-        file_id, project_id, workspace_id = scope
-        if project_id is None:
-            # Project deletion/account retention can detach an attachment into
-            # private uploader-only scope while an old project reader is still
-            # streaming. Do not let that scope transition silently downgrade
-            # the lease into an identity-free renewal path.
-            if workspace_id is None:
-                attachment = (
-                    db.query(FileAttachment)
-                    .filter(
-                        FileAttachment.id == file_id,
-                        FileAttachment.project_id.is_(None),
-                        FileAttachment.workspace_id.is_(None),
-                        FileAttachment.deletion_status == "available",
-                    )
-                    .populate_existing()
-                    .first()
-                )
-                if attachment is None or attachment.user_id != reader_user_id:
-                    db.rollback()
-                    return False
+        file_id, owner_id, project_id, workspace_id = scope
 
-            # Workspace-only attachments retain their separate established
-            # policy; private attachments are strictly uploader-only.
-            result = db.execute(
-                update(FileAttachmentReadLease)
-                .where(*lease_conditions)
-                .values(expires_at=expiry, heartbeat_at=instant)
-            )
-            db.commit()
-            return result.rowcount == 1
-
-        if workspace_id is None:
+        # Match lease admission and account deletion: lock uploader and reader
+        # identities in ascending order before any Workspace lock.
+        user_ids = sorted({int(owner_id), int(reader_user_id)})
+        locked_user_ids = {
+            user_id
+            for (user_id,) in db.query(User.id)
+            .filter(User.id.in_(user_ids))
+            .order_by(User.id.asc())
+            .with_for_update()
+            .all()
+        }
+        if locked_user_ids != set(user_ids):
             db.rollback()
             return False
 
-        lock_workspaces_for_update(db, [workspace_id])
+        if workspace_id is not None:
+            lock_workspaces_for_update(db, [workspace_id])
         db.expire_all()
+
         lease = (
             db.query(FileAttachmentReadLease)
             .filter(*lease_conditions)
@@ -485,16 +470,22 @@ def renew_file_read_lease(
             db.query(FileAttachment)
             .filter(
                 FileAttachment.id == file_id,
+                FileAttachment.user_id == owner_id,
                 FileAttachment.project_id == project_id,
                 FileAttachment.workspace_id == workspace_id,
                 FileAttachment.deletion_status == "available",
             )
+            .with_for_update()
             .populate_existing()
             .first()
         )
         if lease is None or attachment is None:
             db.rollback()
             return False
+
+        # Workspace-only attachments require current membership just like
+        # project attachments require their current project ACL. Private
+        # attachments remain uploader-only.
         _require_attachment_reader(attachment, reader_user_id, db)
         result = db.execute(
             update(FileAttachmentReadLease)
