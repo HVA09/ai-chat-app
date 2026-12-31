@@ -191,7 +191,7 @@ def test_active_reader_deferral_does_not_consume_cleanup_retry_budget(db_session
     assert saved.available_at > datetime.now(timezone.utc)
 
 
-def test_storage_cleanup_worker_quarantines_expired_running_lease(db_session, monkeypatch):
+def test_storage_cleanup_worker_recovers_expired_running_lease(db_session, monkeypatch):
     _clear_pending_cleanup_rows(db_session)
     row = StorageCleanupOutbox(
         operation="delete_user_prefix",
@@ -214,15 +214,13 @@ def test_storage_cleanup_worker_quarantines_expired_running_lease(db_session, mo
         lambda *args: performed.append(args),
     )
 
-    assert tasks._run_storage_cleanup_outbox_batch(batch_size=5) == 0
+    assert tasks._run_storage_cleanup_outbox_batch(batch_size=5) == 1
     db_session.expire_all()
     saved = db_session.get(StorageCleanupOutbox, row_id)
-    assert saved.status == "unresolved"
-    assert saved.attempt_count == 1
+    assert saved.status == "completed"
+    assert saved.attempt_count == 2
     assert saved.locked_at is None
-    assert saved.lease_token is None
-    assert "manual reconciliation required" in saved.last_error
-    assert performed == []
+    assert len(performed) == 1
 
 
 def test_local_file_cleanup_is_idempotent_when_object_is_already_missing(tmp_path, monkeypatch):
@@ -331,8 +329,8 @@ def test_stale_worker_cannot_schedule_retry_after_lease_reclaim(db_session, monk
     assert saved.last_error is None
 
 
-def test_postgres_expired_inflight_cleanup_is_quarantined_without_duplicate_io(monkeypatch):
-    """An expired lease must not let worker B duplicate A external storage I/O."""
+def test_postgres_independent_workers_reclaim_and_fence_stale_completion(monkeypatch):
+    """Exercise A/B lease reclaim through separate PostgreSQL sessions."""
     from app.database import SessionLocal as IndependentSessionLocal
 
     row = StorageCleanupOutbox(
@@ -360,24 +358,22 @@ def test_postgres_expired_inflight_cleanup_is_quarantined_without_duplicate_io(m
                 current = expiry_db.get(StorageCleanupOutbox, row_id)
                 current.locked_at = datetime.now(timezone.utc) - timedelta(minutes=16)
                 expiry_db.commit()
-            assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 0
+            assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 1
 
     monkeypatch.setattr(tasks, "_perform_storage_cleanup", storage_io)
     assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 1
-    assert calls["count"] == 1
+    assert calls["count"] == 2
 
     with IndependentSessionLocal() as verify_db:
         saved = verify_db.get(StorageCleanupOutbox, row_id)
-        assert saved.status == "unresolved"
-        assert saved.attempt_count == 1
+        assert saved.status == "completed"
+        assert saved.attempt_count == 2
         assert saved.lease_token is None
-        assert saved.locked_at is None
-        assert saved.completed_at is None
-        assert "manual reconciliation required" in saved.last_error
+        assert saved.completed_at is not None
 
 
-def test_postgres_late_failure_cannot_overwrite_expired_lease_quarantine(monkeypatch):
-    """A's late failure must not overwrite the unresolved quarantine state."""
+def test_postgres_independent_workers_ignore_stale_failure_after_reclaim(monkeypatch):
+    """A's late failure must not overwrite B's successful completion."""
     from app.database import SessionLocal as IndependentSessionLocal
 
     row = StorageCleanupOutbox(
@@ -403,21 +399,20 @@ def test_postgres_late_failure_cannot_overwrite_expired_lease_quarantine(monkeyp
                 current = expiry_db.get(StorageCleanupOutbox, row_id)
                 current.locked_at = datetime.now(timezone.utc) - timedelta(minutes=16)
                 expiry_db.commit()
-            assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 0
+            assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 1
             raise OSError("late stale worker failure")
 
     monkeypatch.setattr(tasks, "_perform_storage_cleanup", storage_io)
     assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 1
-    assert calls["count"] == 1
+    assert calls["count"] == 2
 
     with IndependentSessionLocal() as verify_db:
         saved = verify_db.get(StorageCleanupOutbox, row_id)
-        assert saved.status == "unresolved"
-        assert saved.attempt_count == 1
+        assert saved.status == "completed"
+        assert saved.attempt_count == 2
         assert saved.lease_token is None
-        assert saved.locked_at is None
-        assert "manual reconciliation required" in saved.last_error
-        assert saved.completed_at is None
+        assert saved.last_error is None
+        assert saved.completed_at is not None
 
 
 
@@ -500,8 +495,8 @@ def test_postgres_two_workers_claim_distinct_outbox_rows_concurrently(monkeypatc
 
 
 
-def test_postgres_completion_commit_failure_quarantines_expired_operation(monkeypatch):
-    """An expired operation with uncertain provider outcome requires reconciliation."""
+def test_postgres_recovers_after_storage_cleanup_succeeds_but_completion_commit_fails(monkeypatch):
+    """An expired lease retries idempotent cleanup if completion could not persist."""
     import pytest
     from app.database import SessionLocal as IndependentSessionLocal
 
@@ -557,17 +552,15 @@ def test_postgres_completion_commit_failure_quarantines_expired_operation(monkey
             expiry_db.commit()
 
         monkeypatch.setattr(tasks, "SessionLocal", IndependentSessionLocal)
-        assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 0
-        assert len(cleanup_calls) == 1
+        assert tasks._run_storage_cleanup_outbox_batch(batch_size=1) == 1
+        assert len(cleanup_calls) == 2
 
         with IndependentSessionLocal() as verify_db:
             saved = verify_db.get(StorageCleanupOutbox, row_id)
-            assert saved.status == "unresolved"
-            assert saved.attempt_count == 1
+            assert saved.status == "completed"
+            assert saved.attempt_count == 2
             assert saved.lease_token is None
-            assert saved.locked_at is None
-            assert "manual reconciliation required" in saved.last_error
-            assert saved.completed_at is None
+            assert saved.completed_at is not None
 
     finally:
         with IndependentSessionLocal() as cleanup_db:
