@@ -250,7 +250,7 @@ Until this corrected proof candidate is validated with independent PostgreSQL se
 
 A fresh source read of `ai-backend/app/tasks.py` at the current PR #868 base commit `bf419fc0339a7f7c51e1d2ae0673db0d6ecf3a8b` found that `_run_storage_cleanup_outbox_batch()` still selects both due `pending` rows and `running` rows whose `locked_at` is at least 15 minutes old, then replaces the lease token and dispatches `_perform_storage_cleanup()` again. This can overlap an external delete already executing in the prior worker; the new DB token only fences later DB writes, not provider I/O.
 
-**Important status correction:** the earlier invariant “Expired cleanup workers are quarantined as unresolved” describes the proposed/fixed behavior on the unmerged PR #832 branch at HEAD `99d2d132478794d089f141c5a45a903150f5c902`; it is **not yet true on main**. PR #832 contains the fail-closed stale-worker quarantine change, but remains Open/Draft/Unmerged. Do not represent that mitigation as deployed or present on main until the exact code is merged and main is rechecked.
+**Important status correction (2026-12-31):** the stale-worker quarantine candidate previously present on PR #832 was removed from that branch to comply with the CHAT-012 execution gate. It is not present on `main` or either active PR. Do not represent the mitigation as implemented or deployed.
 
 Acceptance implications for CHAT-012:
 - Treat stale-running reclaim on main as an active baseline risk to close, not a solved invariant.
@@ -280,7 +280,7 @@ Before implementation, specify a two-phase protocol: persist an object-guarded, 
 
 At PR #832 HEAD, `_run_storage_cleanup_outbox_batch()` claims outbox rows with `SKIP LOCKED` and commits the running lease before invoking cleanup. `_perform_storage_cleanup()` separately checks active reader leases, admitted UploadLease rows, and pending UploadCleanupIntent rows, closes that DB session, and then performs provider deletion. The independent checks are not themselves a durable object/prefix deleting barrier; an admission may race after the checks unless all producers and readers serialize through a committed guard transition.
 
-The cleanup completion/retry path later updates StorageCleanupOutbox by row ID and lease token; attachment/lease/intent finalization must be included in a documented lock order relative to guard acquisition. The database lease token protects DB completion writes only; it cannot stop an already-running provider delete. Keep stale-worker quarantine on PR #832 as a separate defense, but do not treat it as a substitute for the shared guard barrier.
+The cleanup completion/retry path later updates StorageCleanupOutbox by row ID and lease token; attachment/lease/intent finalization must be included in a documented lock order relative to guard acquisition. The database lease token protects DB completion writes only; it cannot stop an already-running provider delete. Do not add stale-worker quarantine as a standalone partial worker change; include it in the cohesive shared guard implementation after the global proof.
 
 ### Updated proof obligations
 
@@ -523,9 +523,9 @@ Each test must inspect the committed lease/fence/attachment/outbox state from a 
 This is a source-audit/test-plan update only. No runtime implementation, migration, or test execution is claimed by this documentation change. The guard implementation still must make every renewal/admission serialize against the durable deleting barrier, and must keep provider I/O outside database transactions.
 
 
-## Existing stale-cleanup quarantine test audit — 2026-12-30
+## Withdrawn stale-cleanup quarantine test candidate — 2026-12-31
 
-The unmerged PR #832 branch at HEAD `99d2d132478794d089f141c5a45a903150f5c902` was re-read to distinguish already-present regression coverage from remaining CHAT-012 proof obligations.
+A stale-worker quarantine test candidate was briefly present on PR #832, then removed on 2026-12-31 together with its runtime change to comply with the governing CHAT-012 execution gate. The tests below are historical only and are not present on the current branch or `main`.
 
 ### Existing tests found in `ai-backend/tests/test_storage_cleanup_outbox.py`
 
@@ -535,13 +535,13 @@ The unmerged PR #832 branch at HEAD `99d2d132478794d089f141c5a45a903150f5c902` w
 
 ### Exact coverage boundary
 
-These tests are meaningful deterministic PostgreSQL regression coverage for the stale-lease recovery policy in PR #832. The first two invoke the second worker synchronously from inside worker A's provider callback after expiring the lease; they do not create two independently scheduled worker threads blocked concurrently inside a real provider implementation. They also validate the quarantine policy, not a provider-enforced conditional/version-scoped delete or the future shared object/prefix guard protocol.
+These tests were present only in a temporary, unmerged PR #832 candidate and were removed on 2026-12-31. They are not current regression coverage and cannot be cited as passing or available tests. Their historical design also did not prove provider-enforced conditional/version-scoped delete or the future shared object/prefix guard protocol.
 
 Therefore:
-1. Reuse and preserve these tests when reconciling PR #832; do not duplicate them blindly in CHAT-012.
-2. Keep a separate guard-level integration test requirement for object/prefix guard admission, deletion-barrier commit, late worker completion, and multi-key/account-prefix cleanup interactions.
-3. Do not claim provider-side cancellation, exactly-once external deletion, or runtime guard correctness from DB lease-token fencing or these mocked-provider tests.
-4. This is a source/test audit only. No tests were executed during this review, and no runtime code or migration was changed.
+1. Do not count or reuse these withdrawn tests as current acceptance evidence.
+2. Recreate the required independent-PostgreSQL interleavings only as part of the cohesive CHAT-012 implementation after the global proof.
+3. Do not claim provider-side cancellation, exactly-once external deletion, or runtime guard correctness from DB lease-token fencing or historical mocked-provider tests.
+4. This PR remains a source/design audit only. No runtime code, migration, or test-file changes are included.
 
 
 ## Parser source-open transaction and concurrency-test boundary — 2026-12-30
