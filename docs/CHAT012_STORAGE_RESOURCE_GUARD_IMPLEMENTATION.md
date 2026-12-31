@@ -53,6 +53,15 @@ These edges are not yet a proof of one acyclic total order. The complete graph m
 - These checks validate only the initial documentation commit; they do not validate runtime implementation or the audit comment added afterward.
 - No runtime changes or tests are claimed. No production migration, deployment, secrets, customer data, or manually triggered paid CI.
 
+## Incremental implementation — Workspace-only Reader Lease renewal
+
+- `file_read_leases.py::renew_file_read_lease()` now locks uploader and reader User rows in ascending ID order before Workspace, refreshes and locks the FileAttachment row, and revalidates the current reader authorization before extending the lease.
+- Workspace-only attachments now pass through `_require_attachment_reader()`; a removed WorkspaceMember can no longer renew an existing lease.
+- Identity-free/system heartbeat is restricted to private attachments with both `project_id` and `workspace_id` null.
+- Added `test_workspace_only_reader_lease_renewal_fails_after_membership_revocation` to cover the sequential revoke/renew contract.
+- This is a scoped ACL/lock-order correction, not completion of the global CHAT-012 guard protocol. It does not add a guard table, migration, parser runtime, cleanup behavior, or production change.
+- Validation is pending on the updated PR head; do not treat the source change or test addition as passing until exact-head checks execute.
+
 ## Non-goals and safety
 
 - No production migration execution, deployment, secrets, or customer-data access.
@@ -79,7 +88,7 @@ The following paths were re-read on PR #832 HEAD `99d2d132478794d089f141c5a45a90
 | `services/project_file_retention.py::privatize_account_workspace_attachments` | User lock → sorted owned/affected Workspace locks → Assistant → AssistantVersion / link and file updates | Existing User → Workspace → Assistant ordering is an established edge. |
 | `services/file_read_leases.py::acquire_file_read_lease` | Sorted uploader/reader User locks → Workspace (shared files) → FileAttachment `FOR UPDATE` → reader-fence counter `FOR UPDATE`/create → insert reader lease | Reader admission must use the same guard barrier as delete/cleanup; preserve the attachment-row serialization of fence creation. |
 | Reader release / unresolved / attested termination | Conditional UPDATE of FileAttachmentReadLease in a new session; no User/Workspace/Attachment row lock | These are monotonic close/recovery transitions, but their races with barrier evaluation must be proven safe. Heartbeat expiry is not termination evidence. |
-| Reader renewal | Conditional UPDATE against current fence and attachment state for private/system paths; Workspace lock and ACL/scope recheck for shared project paths | Both private and shared renewal paths must be covered by the guard/fence protocol; do not assume every renewal takes User or Attachment locks. |
+| Reader renewal | Updated in this PR: read the lease scope, lock uploader/reader User rows in ascending order, then Workspace when present, refresh the lease and lock/revalidate FileAttachment, and run `_require_attachment_reader()` for private, Workspace-only, and project scopes before heartbeat UPDATE. Identity-free heartbeat is restricted to private attachments (`project_id IS NULL AND workspace_id IS NULL`). | This closes the source-confirmed Workspace-only membership-renewal gap and aligns renewal with the User → Workspace → FileAttachment order. The focused sequential revocation test is added; independent-session PostgreSQL contention test and full guard integration remain pending. |
 | `services/durable_parser_holds.py` | Candidate lookup → User lock → UploadLease `FOR UPDATE` → DurableParserHold `FOR UPDATE`; finalization then FileAttachment `FOR UPDATE` | Any guard must be acquired before UploadLease consistently; source-open currently invokes the opener while the lease/hold transaction is still active. |
 | Upload provider compensation | Mark UploadLease cleanup_pending → create/update UploadCleanupIntent → commit → provider delete or durable cleanup enqueue → mark cleaned after verified completion | Compensation is a first-class writer/deleter path; it must not bypass prefix/object guards or invert their order. |
 | Cleanup outbox worker | Claim StorageCleanupOutbox with `SKIP LOCKED` → commit running lease → inspect reader/upload/compensation state in separate sessions → external delete → lock outbox row → optionally delete FileAttachment and update UploadLease/UploadCleanupIntent → commit | Guard barrier must be committed before external I/O; completion lock order (outbox, attachment, lease, intent) must be reconciled with all producer paths. A DB token cannot fence an external delete already in flight. |
