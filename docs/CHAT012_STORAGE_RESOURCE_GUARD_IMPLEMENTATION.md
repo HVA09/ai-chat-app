@@ -695,3 +695,58 @@ This sequence is a source-derived race candidate, not a claim that a production 
 ### Acceptance boundary
 
 This is a source-audit finding and protocol requirement only. No runtime code, migration, or concurrency test was changed or executed. It strengthens the global CHAT-012 lock-set proof; it does not authorize a standalone helper patch before the full acyclic order is proven.
+
+
+## Upload compensation versus account deletion — lock-order inversion candidate — 2027-01-01
+
+Source re-read against `main` SHA `5f39daa248275c3cad19778c3c7f47f8447a652e`. This is a new concrete wait-for edge within the existing UploadLease/account-deletion proof obligation; it is not a reproduced PostgreSQL deadlock.
+
+### Source-derived paths
+
+**Request compensation (both callsites in `app/routers/files.py`):**
+
+1. On provider `put_file()` failure, the handler calls `mark_upload_lease_cleanup_pending()`, implemented as a conditional UPDATE of `UploadLease`. It then calls `enqueue_upload_cleanup_intent()` in the same transaction, without an intervening commit.
+2. The later `cleanup_unfinalized_upload()` helper first rolls back its previous transaction, then performs the same UploadLease state UPDATE and invokes `enqueue_upload_cleanup_intent()` without committing between those operations.
+3. When the User row still exists, `enqueue_upload_cleanup_intent()` executes `SELECT User.id FOR UPDATE` before locking FileAttachment and UploadCleanupIntent.
+
+The resulting explicit order in both compensation paths is **UploadLease → User**.
+
+**Self-service and administrative account deletion:**
+
+1. `users.delete_account()` and `admin.delete_user()` acquire the User row lock first.
+2. Both paths enqueue account cleanup and then delete the User within the same transaction.
+3. `UploadLease.user_id` references `users.id` with `ON DELETE SET NULL`. The User model has no ORM UploadLease relationship; the database referential action is therefore an implicit child-row update during parent deletion.
+4. `enqueue_account_storage_cleanup()` reads matching UploadLease rows but does not acquire `FOR UPDATE` locks on them before the User delete.
+
+The resulting deletion order is **User → UploadLease** through the FK action.
+
+### Candidate wait-for cycle
+
+- Compensation holds the UploadLease row lock and waits for the User row lock.
+- Account deletion holds the User row lock and its FK `SET NULL` action waits to update the same UploadLease row.
+
+This is a **New — source-level lock-order inversion**. It extends the existing UploadLease mutator and account-deletion FK analysis; do not create a duplicate finding for each compensation callsite or for the self-service/admin deletion variants.
+
+### Evidence boundary
+
+- The source establishes the opposing lock orders and the FK action.
+- It does **not** establish that PostgreSQL has selected a deadlock victim in a real execution.
+- Classification: **New source-level inversion; PostgreSQL reproduction remains Test Gap**.
+- No runtime defect, production incident, or provider-side impact is claimed.
+
+### Required independent PostgreSQL test
+
+Use two independent SQLAlchemy sessions against disposable PostgreSQL:
+
+1. Create one User and one UploadLease with `user_id` set to that User.
+2. Session A updates the lease into `cleanup_pending` and deliberately retains its transaction/row lock.
+3. Session B locks the User row, then executes the account-delete statement so the FK `ON DELETE SET NULL` action waits on Session A's lease row.
+4. Session A then executes the same User `SELECT FOR UPDATE` used by `enqueue_upload_cleanup_intent()`, creating the opposing wait.
+5. Capture `pg_blocking_pids()`, `pg_locks`, transaction outcomes, and PostgreSQL SQLSTATE `40P01`. Assert that PostgreSQL detects a deadlock and that one transaction rolls back; do not assume which session is chosen as victim.
+6. From a third session, verify the committed User/UploadLease state and that no partial cleanup intent or false `cleaned` state was committed. Keep provider I/O mocked or absent.
+
+Run the same lock-pair proof against the shared deletion helper semantics used by both self-service and administrative deletion; route-level tests may separately verify both routes call that helper before deleting the User. SQLite and mocked lock calls are not acceptable evidence.
+
+### Protocol consequence
+
+Do not patch only one compensation callsite or move a single lock without reviewing all UploadLease transitions, ownerless cleanup after User deletion, FK-trigger effects, and the global CHAT-012 order. Any eventual correction must preserve durable cleanup intent, account-prefix admission, and fail-closed behavior when the User row no longer exists. No runtime code, migration, worker, or provider behavior was changed by this audit update.
