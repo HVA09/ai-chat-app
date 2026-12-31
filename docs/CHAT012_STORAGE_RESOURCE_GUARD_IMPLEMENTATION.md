@@ -750,3 +750,27 @@ Run the same lock-pair proof against the shared deletion helper semantics used b
 ### Protocol consequence
 
 Do not patch only one compensation callsite or move a single lock without reviewing all UploadLease transitions, ownerless cleanup after User deletion, FK-trigger effects, and the global CHAT-012 order. Any eventual correction must preserve durable cleanup intent, account-prefix admission, and fail-closed behavior when the User row no longer exists. No runtime code, migration, worker, or provider behavior was changed by this audit update.
+
+
+### Follow-on lifecycle edge review — cleanup intent finalization — 2027-01-01
+
+A further caller audit found a second relevant lock edge that must be included in the same UploadLease/account-deletion proof. It is not yet a separate deadlock finding because the order in which PostgreSQL executes the two child-table FK actions must be observed, not inferred.
+
+**Immediate compensation success/failure finalization:**
+
+- After exact-object provider I/O, `files.py` calls `record_upload_cleanup_attempt()`, which conditionally UPDATEs the `UploadCleanupIntent` row.
+- On successful delete, it then calls `mark_upload_lease_cleaned()`, which UPDATEs the matching `UploadLease` row in the same transaction, followed by commit.
+- This creates an explicit **UploadCleanupIntent → UploadLease** edge.
+- `UploadCleanupIntent.user_id` also has `ON DELETE SET NULL` to `users.id`, while `UploadLease.user_id` has its own `ON DELETE SET NULL` FK. Account deletion therefore has implicit FK update edges from User to both child tables.
+- `enqueue_account_storage_cleanup()` reads UploadLease and UploadCleanupIntent without `FOR UPDATE`; it does not establish an explicit child-row lock order before the parent delete.
+- The source alone does not prove which child-table FK action PostgreSQL reaches first, so do not declare a second cycle from this edge without an independent PostgreSQL observation.
+
+**Expanded proof matrix:**
+
+1. Reproduce the already identified compensation **UploadLease → User** versus deletion **User → UploadLease** cycle using independent PostgreSQL sessions and the real FK action. Capture SQLSTATE `40P01`.
+2. Exercise cleanup finalization **UploadCleanupIntent → UploadLease** concurrently with account deletion. Capture actual blocking PIDs and lock rows, and determine the FK child-action order. If the delete holds UploadLease while waiting for UploadCleanupIntent, assert whether PostgreSQL detects a second deadlock; if it waits on the intent first, verify the finalizer can complete without a cycle.
+3. Verify both account-deletion entry points (self-service and admin) retain the same User-first serialization and transaction rollback behavior.
+4. Verify post-deadlock committed state from a third session: User deletion either commits atomically with both FK detachments and cleanup outbox intent, or rolls back; cleanup intent and lease generations/status must not be partially advanced.
+5. Keep provider I/O absent or mocked; test the DB transition only. Do not use SQLite or mocked row locks as evidence.
+
+**Classification update:** the original UploadLease → User inversion remains **New — source-level inversion; PostgreSQL reproduction Test Gap**. The UploadCleanupIntent → UploadLease edge is **Extended lock-graph coverage / FK-order Test Gap**, not a separate confirmed deadlock finding. This review changes no application code or migration and does not authorize a partial lock-order fix.
