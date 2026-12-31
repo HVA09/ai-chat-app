@@ -63,7 +63,8 @@ jobs:
             head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pr_json")
             head_ref=$(jq -r '.head.ref' <<<"$pr_json")
             head_sha=$(jq -r '.head.sha' <<<"$pr_json")
-            base_sha=$(jq -r '.base.sha' <<<"$pr_json")
+            # The PR payload can carry a stale base SHA; resolve the live target ref.
+            base_sha=$(gh api "repos/$REPOSITORY/git/ref/heads/$base_ref" --jq '.object.sha')
 
             [[ "$base_ref" == "$EVENT_BASE_REF" ]] || continue
             [[ "$head_repo" == "$REPOSITORY" ]] || continue
