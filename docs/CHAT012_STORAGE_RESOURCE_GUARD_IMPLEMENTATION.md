@@ -663,3 +663,35 @@ This is a source-audit finding and test requirement only. It does not add a runt
 5. Include retention's bulk link deletion and snapshot JSON cleanup in the same tests; preserve the existing Assistant → AssistantVersion → AssistantFileLink ordering.
 
 This is a newly confirmed source-audit finding and test requirement only. No runtime code, migration, database concurrency test, or production change is claimed. The exact FK-trigger lock interactions and final safe helper placement remain unproven until deterministic PostgreSQL tests run on the implementation.
+
+
+## Assistant share-set discovery versus workspace lock acquisition — 2026-12-31
+
+A focused re-read of `assistants.py::_lock_assistant_version_context()` and `assistant_workspace_shares.py` identifies a further lock-set completeness race.
+
+### Confirmed source behavior
+
+- `_lock_assistant_version_context()` reads the assistant's current `AssistantWorkspaceShare.workspace_id` values, orders that snapshot, locks those Workspace rows, and then locks the Assistant row.
+- `share_assistant_with_workspace()` and `unshare_assistant_from_workspace()` lock the target Workspace first and then lock the Assistant via `_lock_owned_assistant()`. Share creation inserts the `AssistantWorkspaceShare` row and commits while holding those locks.
+- The snapshot helper does not re-read the share set after it acquires the Assistant row. The initially discovered workspace set can therefore become stale while the helper is acquiring its locks.
+
+### Concrete interleaving to prove
+
+1. Transaction A reads the current shared-workspace set for Assistant X (for example, only Workspace A), but has not yet acquired Workspace locks.
+2. Transaction B acquires Workspace B, then Assistant X, inserts a share for Workspace B, and commits.
+3. Transaction A acquires its previously discovered Workspace A set, then obtains the Assistant X lock after B commits.
+4. Transaction A proceeds without having acquired Workspace B, even though Workspace B is now part of the assistant's live share set.
+
+This sequence is a source-derived race candidate, not a claim that a production incident or deadlock has occurred. It means the helper's pre-lock share-set discovery is not, by itself, proof that all relevant Workspace rows are locked when Assistant is finally locked.
+
+### Required safe protocol and tests
+
+- After acquiring the Assistant lock, re-read the complete ordered share set and compare it with the exact Workspace IDs locked by the transaction.
+- If the set differs, do not acquire the newly discovered Workspace while holding Assistant (that would invert Workspace → Assistant ordering). Abort/rollback and retry from a fresh transaction with the complete ordered Workspace set.
+- Bound retries and fail closed if the share set does not stabilize; do not proceed with a partial workspace lock set.
+- Add deterministic independent-session PostgreSQL tests for share creation and unshare racing snapshot create/update/restore/delete and retention privatization. Pause A between discovery and lock acquisition, commit B's share mutation, then assert A detects the changed set and retries without taking Workspace B after Assistant.
+- Capture `pg_blocking_pids()`, `pg_locks`, the final share set and snapshot/link state from a third session. Include the reverse ordering where A acquires its Workspace set first and B must wait on Workspace/Assistant.
+
+### Acceptance boundary
+
+This is a source-audit finding and protocol requirement only. No runtime code, migration, or concurrency test was changed or executed. It strengthens the global CHAT-012 lock-set proof; it does not authorize a standalone helper patch before the full acyclic order is proven.
