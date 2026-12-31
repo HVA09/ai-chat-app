@@ -1278,20 +1278,31 @@ def _run_storage_cleanup_outbox_batch(batch_size: int = 50) -> int:
     expired_lease = now - timedelta(minutes=15)
     claim_db = SessionLocal()
     try:
+        # A database lease cannot fence an external delete already in flight.
+        # Never auto-reclaim an expired running row: quarantine it so another
+        # worker cannot issue a duplicate provider operation while the old
+        # worker may still be active. Reconciliation must inspect provider state.
+        claim_db.query(StorageCleanupOutbox).filter(
+            StorageCleanupOutbox.status == "running",
+            StorageCleanupOutbox.locked_at.is_not(None),
+            StorageCleanupOutbox.locked_at <= expired_lease,
+        ).update(
+            {
+                StorageCleanupOutbox.status: "unresolved",
+                StorageCleanupOutbox.locked_at: None,
+                StorageCleanupOutbox.lease_token: None,
+                StorageCleanupOutbox.last_error: (
+                    "Worker lease expired; external storage operation may still "
+                    "be in flight; manual reconciliation required."
+                ),
+            },
+            synchronize_session=False,
+        )
         rows = (
             claim_db.query(StorageCleanupOutbox)
             .filter(
-                or_(
-                    and_(
-                        StorageCleanupOutbox.status == "pending",
-                        StorageCleanupOutbox.available_at <= now,
-                    ),
-                    and_(
-                        StorageCleanupOutbox.status == "running",
-                        StorageCleanupOutbox.locked_at.is_not(None),
-                        StorageCleanupOutbox.locked_at <= expired_lease,
-                    ),
-                )
+                StorageCleanupOutbox.status == "pending",
+                StorageCleanupOutbox.available_at <= now,
             )
             .order_by(StorageCleanupOutbox.available_at.asc(), StorageCleanupOutbox.id.asc())
             .with_for_update(skip_locked=True)
