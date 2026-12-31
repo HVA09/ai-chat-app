@@ -798,3 +798,19 @@ A default-branch code-search of all state-transition helpers found:
 - Consequently, the audited main branch currently exercises direct request ingress and compensation, not a wired background upload/parser worker lifecycle through queued/processing transitions. This aligns with the already recorded absence of the parser worker/hold modules; do not create a duplicate finding.
 - The helper docstrings require callers of claim/heartbeat to acquire/revalidate the User lock first, but that contract is documentation rather than enforcement inside those helper functions. Any future worker integration must make User-first serialization explicit and prove it across the full operation before external I/O.
 - Classification: **Confirmed implementation boundary / extension of the existing upload/parser worker gap**, not a new lock inversion. No production worker or state transition was activated or added.
+
+
+### FK migration provenance and ORM boundary — 2027-01-01
+
+The migration definitions were checked directly on current `main`:
+
+- `0083_upload_leases.py` creates `upload_leases.user_id → users.id ON DELETE SET NULL`.
+- `0084_upload_cleanup_intents.py` creates `upload_cleanup_intents.user_id → users.id ON DELETE SET NULL` and `upload_cleanup_intents.lease_id → upload_leases.id ON DELETE SET NULL`.
+- `User` has no ORM relationship mapped to either `UploadLease` or `UploadCleanupIntent`. The child-row detachment for these two references is therefore performed by PostgreSQL referential actions during parent deletion, rather than an explicitly ordered SQLAlchemy relationship cascade.
+- Migration creation order is not evidence of runtime FK-trigger execution order. Do not infer whether PostgreSQL processes the UploadLease or UploadCleanupIntent child action first from migration filenames or table creation order.
+
+The test must exercise the real route transaction or the same production deletion helper and actual FK constraints. A raw `DELETE users` test is useful as a minimal FK mechanism probe, but it does not replace route-level verification of the User lock, workspace retention steps, account cleanup outbox, rollback, and dispatch-after-commit behavior. Exercise both `users.delete_account()` and `admin.delete_user()` in route-level coverage; both are User-first, but the self-service route verifies password first while the admin route re-reads the target User after waiting for its lock.
+
+For the two-session inversion test, keep Session A's lease update uncommitted, start the real deletion transaction in Session B, and wait until PostgreSQL reports Session B blocked by Session A before making Session A request the User lock. This proves the intended interleaving rather than relying on sleeps. A third session must verify atomic final state after the deadlock victim rolls back. Record backend PIDs and query `pg_blocking_pids()`/ `pg_locks`; do not hard-code the victim. For finalization, separately hold/update the UploadCleanupIntent and then UploadLease in the real production order while account deletion reaches its FK actions. Observe, rather than assume, which FK edge is reached first.
+
+No PostgreSQL concurrency test was added or run by this documentation update. This remains source-level proof plus an explicit Test Gap; no second deadlock finding is created.
