@@ -53,14 +53,11 @@ These edges are not yet a proof of one acyclic total order. The complete graph m
 - These checks validate only the initial documentation commit; they do not validate runtime implementation or the audit comment added afterward.
 - No runtime changes or tests are claimed. No production migration, deployment, secrets, customer data, or manually triggered paid CI.
 
-## Incremental implementation — Workspace-only Reader Lease renewal
+## Withdrawn incremental implementation candidate — 2026-12-31
 
-- `file_read_leases.py::renew_file_read_lease()` now locks uploader and reader User rows in ascending ID order before Workspace, refreshes and locks the FileAttachment row, and revalidates the current reader authorization before extending the lease.
-- Workspace-only attachments now pass through `_require_attachment_reader()`; a removed WorkspaceMember can no longer renew an existing lease.
-- Identity-free/system heartbeat is restricted to private attachments with both `project_id` and `workspace_id` null.
-- Added `test_workspace_only_reader_lease_renewal_fails_after_membership_revocation` for the sequential revoke/renew contract and `test_workspace_reader_renewal_serializes_with_membership_revocation_on_postgres` for independent-session blocking/revocation ordering via `pg_blocking_pids()`.
-- This is a scoped ACL/lock-order correction, not completion of the global CHAT-012 guard protocol. It does not add a guard table, migration, parser runtime, cleanup behavior, or production change.
-- Validation is pending on the updated PR head; do not treat the source change or test addition as passing until exact-head checks execute.
+A bounded Workspace-only Reader Lease renewal change and its tests were briefly added to this branch, then fully reverted after re-reading the governing CHAT-012 execution gate. The current PR diff contains no runtime or test-file changes. Do not treat the withdrawn candidate as implemented or validated.
+
+The source-level issue remains: Workspace-only renewal must serialize with membership revocation and revalidate the live reader ACL. Its implementation belongs in the cohesive protocol after the complete global lock/wait-for proof, not as a partial runtime patch.
 
 ## Non-goals and safety
 
