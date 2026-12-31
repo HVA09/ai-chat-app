@@ -744,6 +744,206 @@ def test_workspace_only_reader_lease_renewal_fails_after_membership_revocation(
             cleanup_db.commit()
 
 
+
+def test_workspace_reader_renewal_serializes_with_membership_revocation_on_postgres(
+    db_session, monkeypatch
+):
+    """Renewal waits behind Workspace revocation, then rejects the revoked reader."""
+    from threading import Event, Thread
+    from time import monotonic, sleep
+    from uuid import uuid4
+
+    from sqlalchemy import event, text
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.file_attachment import FileAttachment
+    from app.models.file_attachment_read_lease import FileAttachmentReadLease
+    from app.models.user import User
+    from app.models.workspace import Workspace, WorkspaceMember, WorkspaceRole
+    from app.services.project_file_retention import lock_workspaces_for_update
+
+    bind = db_session.get_bind()
+    engine = bind.engine if hasattr(bind, "engine") else bind
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL row-lock behavior is required for this concurrency test")
+
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False
+    )
+    suffix = uuid4().hex
+    owner_id = reader_id = workspace_id = file_id = None
+    lease_id = None
+    with session_factory() as setup_db:
+        owner = User(
+            email=f"workspace-renew-race-owner-{suffix}@example.test",
+            hashed_password="test-only-hash",
+        )
+        reader = User(
+            email=f"workspace-renew-race-reader-{suffix}@example.test",
+            hashed_password="test-only-hash",
+        )
+        setup_db.add_all([owner, reader])
+        setup_db.flush()
+        workspace = Workspace(
+            owner_id=owner.id, name=f"Workspace renewal race {suffix}"
+        )
+        setup_db.add(workspace)
+        setup_db.flush()
+        setup_db.add(
+            WorkspaceMember(
+                workspace_id=workspace.id,
+                user_id=reader.id,
+                role=WorkspaceRole.member,
+            )
+        )
+        attachment = FileAttachment(
+            user_id=owner.id,
+            workspace_id=workspace.id,
+            original_filename="workspace-race.txt",
+            stored_filename=f"workspace-race-{suffix}.txt",
+            object_key=f"users/{owner.id}/workspace-race-{suffix}.txt",
+            content_type="text/plain",
+            size_bytes=12,
+        )
+        setup_db.add(attachment)
+        setup_db.commit()
+        owner_id, reader_id = owner.id, reader.id
+        workspace_id, file_id = workspace.id, attachment.id
+
+    with session_factory() as lease_db:
+        lease_id = file_read_leases.acquire_file_read_lease(
+            file_id, lease_db, reader_user_id=reader_id
+        )
+        lease_db.commit()
+
+    membership_revocation_flushed = Event()
+    allow_revocation_commit = Event()
+    renewal_workspace_lock_attempted = Event()
+    revoker_pid = []
+    renewal_pid = []
+    revocation_errors = []
+    renewal_errors = []
+    renewal_results = []
+
+    def revoke_membership():
+        try:
+            with session_factory() as revoke_db:
+                revoker_pid.append(
+                    revoke_db.connection().exec_driver_sql(
+                        "SELECT pg_backend_pid()"
+                    ).scalar_one()
+                )
+                lock_workspaces_for_update(revoke_db, [workspace_id])
+                revoke_db.query(WorkspaceMember).filter(
+                    WorkspaceMember.workspace_id == workspace_id,
+                    WorkspaceMember.user_id == reader_id,
+                ).delete(synchronize_session=False)
+                revoke_db.flush()
+                membership_revocation_flushed.set()
+                if not allow_revocation_commit.wait(10):
+                    raise TimeoutError("test did not release membership revocation")
+                revoke_db.commit()
+        except BaseException as exc:
+            revocation_errors.append(exc)
+
+    def capture_workspace_lock_attempt(
+        _conn, _cursor, statement, _parameters, _context, _many
+    ):
+        normalized = statement.lower()
+        if "for update" in normalized and "workspaces" in normalized:
+            renewal_workspace_lock_attempted.set()
+
+    def renewal_session_factory():
+        session = session_factory()
+        renewal_pid.append(
+            session.connection().exec_driver_sql(
+                "SELECT pg_backend_pid()"
+            ).scalar_one()
+        )
+        return session
+
+    monkeypatch.setattr(file_read_leases, "SessionLocal", renewal_session_factory)
+    event.listen(engine, "before_cursor_execute", capture_workspace_lock_attempt)
+
+    revoke_thread = Thread(target=revoke_membership, daemon=True)
+    renew_thread = Thread(
+        target=lambda: _capture_renewal_result(
+            file_read_leases,
+            lease_id,
+            reader_id,
+            renewal_results,
+            renewal_errors,
+        ),
+        daemon=True,
+    )
+    try:
+        revoke_thread.start()
+        assert membership_revocation_flushed.wait(10), "revocation did not hold Workspace lock"
+        renew_thread.start()
+        assert renewal_workspace_lock_attempted.wait(10), "renewal did not attempt Workspace lock"
+
+        blocked_by_revocation = False
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            with engine.connect() as observer:
+                blockers = observer.execute(
+                    text("SELECT pg_blocking_pids(:pid)"),
+                    {"pid": renewal_pid[0]},
+                ).scalar_one()
+            if revoker_pid[0] in blockers:
+                blocked_by_revocation = True
+                break
+            sleep(0.05)
+        assert blocked_by_revocation, "PostgreSQL did not report renewal blocked by revocation"
+
+        allow_revocation_commit.set()
+        revoke_thread.join(timeout=10)
+        renew_thread.join(timeout=10)
+        assert not revoke_thread.is_alive()
+        assert not renew_thread.is_alive()
+        assert revocation_errors == []
+        assert renewal_errors == []
+        assert renewal_results == [False]
+    finally:
+        allow_revocation_commit.set()
+        revoke_thread.join(timeout=10)
+        renew_thread.join(timeout=10)
+        event.remove(engine, "before_cursor_execute", capture_workspace_lock_attempt)
+        with session_factory() as cleanup_db:
+            if lease_id is not None:
+                cleanup_db.query(FileAttachmentReadLease).filter(
+                    FileAttachmentReadLease.id == lease_id
+                ).delete(synchronize_session=False)
+            if file_id is not None:
+                cleanup_db.query(FileAttachment).filter(
+                    FileAttachment.id == file_id
+                ).delete(synchronize_session=False)
+            if workspace_id is not None:
+                cleanup_db.query(Workspace).filter(
+                    Workspace.id == workspace_id
+                ).delete(synchronize_session=False)
+            if owner_id is not None:
+                cleanup_db.query(User).filter(User.id == owner_id).delete(
+                    synchronize_session=False
+                )
+            if reader_id is not None:
+                cleanup_db.query(User).filter(User.id == reader_id).delete(
+                    synchronize_session=False
+                )
+            cleanup_db.commit()
+
+
+def _capture_renewal_result(service, lease_id, reader_id, results, errors):
+    try:
+        results.append(
+            service.renew_file_read_lease(
+                lease_id, reader_user_id=reader_id
+            )
+        )
+    except BaseException as exc:
+        errors.append(exc)
+
+
 def test_project_reader_lease_renewal_fails_after_project_access_revocation(
     db_session, monkeypatch
 ):
