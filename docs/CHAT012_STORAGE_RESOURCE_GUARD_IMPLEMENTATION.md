@@ -774,3 +774,16 @@ A further caller audit found a second relevant lock edge that must be included i
 5. Keep provider I/O absent or mocked; test the DB transition only. Do not use SQLite or mocked row locks as evidence.
 
 **Classification update:** the original UploadLease → User inversion remains **New — source-level inversion; PostgreSQL reproduction Test Gap**. The UploadCleanupIntent → UploadLease edge is **Extended lock-graph coverage / FK-order Test Gap**, not a separate confirmed deadlock finding. This review changes no application code or migration and does not authorize a partial lock-order fix.
+
+
+### Existing test coverage inventory — 2027-01-01
+
+The current-main test files were re-read to avoid treating nearby tests as proof of this race:
+
+- `tests/test_upload_leases.py` covers compare-and-swap transitions and a simulated detached `user_id`, but does not use independent PostgreSQL sessions for upload-compensation versus account deletion.
+- `tests/test_upload_cleanup_intents.py` covers idempotent enqueue, attachment ownership checks, monotonic attempts, terminal completion, and SAVEPOINT behavior; it does not cover the FK/delete interleavings.
+- `tests/test_profile.py` covers successful self-service deletion and operation ordering with mocks; it does not exercise the FK lock wait against a live upload lease.
+- `tests/test_file_read_leases.py` already contains reusable PostgreSQL concurrency patterns: independent SQLAlchemy sessions, worker threads/events, backend PID capture, polling `pg_blocking_pids()`, and final-state assertions. This is the best existing harness to adapt for the upload proof.
+- `tests/test_storage_cleanup_outbox.py` also demonstrates independent sessions, but its stale-worker reclaim tests do not establish the UploadLease/User or UploadCleanupIntent/UploadLease lock order.
+
+Therefore this is not a duplicate of an existing test. It is a **Test Gap**. No test was added or executed during this source audit. The intended new PostgreSQL coverage should live alongside the upload lifecycle tests or in a dedicated narrowly scoped test module, and must run against a disposable PostgreSQL database with no provider calls.
