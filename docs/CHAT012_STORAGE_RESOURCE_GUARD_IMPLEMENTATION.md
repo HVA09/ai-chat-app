@@ -834,3 +834,16 @@ The current-main source was re-read at the reader lifecycle boundary:
 **Required PostgreSQL matrix:** (1) private identity-free heartbeat versus delete; (2) private identity-bearing heartbeat versus delete; (3) workspace-only heartbeat versus delete; (4) project heartbeat with Workspace lock versus project/file delete; (5) release and unresolved transitions versus delete and cleanup-worker reader check. Use independent sessions, explicit barriers/events rather than sleeps, capture backend PIDs and `pg_blocking_pids()`/`pg_locks`, assert the final fence generation, attachment status, lease status/expiry and cleanup decision from a third session. Include both orders (heartbeat first and delete first), and test whether a cleanup worker can pass its reader check while a heartbeat commits. Provider I/O must be mocked or absent.
 
 No PostgreSQL test was added or run in this source-audit update. Do not patch heartbeat locks in isolation: reconcile the entire reader/upload/parser/cleanup global lock order first. No runtime or migration is authorized by this finding.
+
+
+### Parser-hold branch audit — PR #832 boundary — 2027-01-01
+
+The existing parser-hold foundation was inspected at PR #832 HEAD `e82b21199b0f923e2cf4d6bc503f5cb07dfcbe0c` (not current `main`):
+
+- `_lock_current_lease()` and `_lock_lease_for_hold_identity()` acquire User first, then UploadLease `FOR UPDATE`; activation and source authorization then lock DurableParserHold. Finalization additionally locks FileAttachment after the hold.
+- `open_parser_source_with_hold()` calls `authorize_parser_source_access()` and invokes the supplied `source_opener()` while the same SQLAlchemy transaction remains active. It closes the returned handle and rejects if the transaction ended during the call.
+- This serializes the source-open authorization boundary against transitions that need the same User/UploadLease/Hold locks, but it also retains database row locks and an open transaction across the source-open operation. It is not evidence of a completed global lock proof, and its blocking duration/provider behavior has not been established by this audit.
+- `release_durable_parser_hold()` is deliberately disabled; unresolved transition retains the source. The model/service documentation says this foundation is disconnected from upload/runtime workers.
+- PR #832 remains a separate existing Draft foundation, not a runtime-enabled implementation. Its audited HEAD `e82b21199b0f923e2cf4d6bc503f5cb07dfcbe0c` has CI run `52889217268` and CodeQL run `52889217252` both successful on that exact SHA; this validates that branch's checks only, not parser safety or CHAT-012.
+
+**Classification:** Extended the existing Parser source-open/termination and implementation-boundary proof obligation. No new independent finding is created. Required follow-up is to test source-open versus hold unresolved/finalization/owner deletion with independent PostgreSQL sessions and a controlled blocking opener, capture lock waits and transaction duration, and verify the source handle is closed on every rejected/failed path. Provider I/O must remain mocked. Do not wire workers or enable release/runtime based on these tests alone.
