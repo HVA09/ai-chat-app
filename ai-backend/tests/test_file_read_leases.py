@@ -751,7 +751,7 @@ def test_workspace_reader_renewal_serializes_with_membership_revocation_on_postg
     db_session, monkeypatch
 ):
     """Renewal waits behind Workspace revocation, then rejects the revoked reader."""
-    from threading import Event, Thread
+    from threading import Event, Thread, get_ident
     from time import monotonic, sleep
     from uuid import uuid4
 
@@ -823,6 +823,7 @@ def test_workspace_reader_renewal_serializes_with_membership_revocation_on_postg
     renewal_workspace_lock_attempted = Event()
     revoker_pid = []
     renewal_pid = []
+    renewal_thread_ident = []
     revocation_errors = []
     renewal_errors = []
     renewal_results = []
@@ -852,10 +853,16 @@ def test_workspace_reader_renewal_serializes_with_membership_revocation_on_postg
         _conn, _cursor, statement, _parameters, _context, _many
     ):
         normalized = statement.lower()
-        if "for update" in normalized and "workspaces" in normalized:
+        if (
+            renewal_thread_ident
+            and get_ident() == renewal_thread_ident[0]
+            and "for update" in normalized
+            and "workspaces" in normalized
+        ):
             renewal_workspace_lock_attempted.set()
 
     def renewal_session_factory():
+        renewal_thread_ident.append(get_ident())
         session = session_factory()
         renewal_pid.append(
             session.connection().exec_driver_sql(
