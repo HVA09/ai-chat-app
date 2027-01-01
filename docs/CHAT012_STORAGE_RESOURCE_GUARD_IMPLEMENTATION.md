@@ -925,3 +925,44 @@ Observed transaction-held edges:
 This is a **partial observed graph**, not a global acyclic lock proof. It deliberately omits unresolved implicit FK lock acquisition order, trigger execution order, bulk DML locks, provider-operation fencing, and races involving newly discovered resource sets. No lock order should be treated as approved from this table alone.
 
 No Runtime, migration, tests, provider calls, or production changes were made in this source-audit update.
+
+
+### ORM foreign-key cascade edges relevant to the global lock proof — 2027-01-01
+
+Current-main model declarations confirm these database-side referential actions:
+
+| Parent / referenced row | Child FK | Action |
+|---|---|---|
+| User | Assistant.user_id | CASCADE |
+| Assistant | AssistantVersion.assistant_id | CASCADE |
+| Assistant | AssistantFileLink.assistant_id | CASCADE |
+| FileAttachment | AssistantFileLink.file_id | CASCADE |
+| Assistant | AssistantWorkspaceShare.assistant_id | CASCADE |
+| Workspace | AssistantWorkspaceShare.workspace_id | CASCADE |
+| User | AssistantWorkspaceShare.shared_by_user_id | CASCADE |
+| User | FileAttachment.user_id | CASCADE |
+| Workspace | FileAttachment.workspace_id | SET NULL |
+| Project | FileAttachment.project_id | SET NULL |
+| Workspace | Project.workspace_id | CASCADE |
+| User | Project.owner_id | CASCADE |
+| Assistant | Project.assistant_id | SET NULL |
+| Project | ProjectPreviewArtifact.project_id | CASCADE |
+| FileAttachment | ConversationFileLink.file_id | CASCADE |
+| Conversation | ConversationFileLink.conversation_id | CASCADE |
+| FileAttachment | FileChunk.file_id | CASCADE |
+| StorageProfile | FileAttachment.storage_profile_id / ProjectPreviewArtifact.storage_profile_id | RESTRICT |
+
+These FK actions are not ordinary application-level lock calls. Parent delete/update can cause PostgreSQL referential-integrity triggers to visit and modify child rows, while concurrent child inserts/updates can acquire key-share or row locks on parent/child records. A transaction's apparent ORM lock order therefore does not enumerate the complete wait-for graph.
+
+Particularly important overlapping child sets:
+- Assistant deletion and FileAttachment deletion can both cascade into AssistantFileLink.
+- User deletion cascades into Assistant, FileAttachment, Project, and AssistantWorkspaceShare; those parent rows in turn cascade into AssistantVersion, AssistantFileLink, ConversationFileLink, FileChunk, ProjectPreviewArtifact, and other rows.
+- Workspace deletion cascades into Project and AssistantWorkspaceShare, while FileAttachment.workspace_id is SET NULL; project deletion separately privatizes attachments and removes AssistantFileLink references through bulk DML.
+- Project deletion cascades ProjectPreviewArtifact while the route first locks and enqueues cleanup for artifact rows; FK cascade is a second path that must be tested against explicit artifact cleanup.
+- StorageProfile RESTRICT can make deletion fail if any attachment or preview artifact still references it; cleanup must not delete the profile before all such references are gone.
+
+**Classification:** This is an expansion of the existing FK/cascade/bulk-DML Test Gap, not a reproduced deadlock. ORM declarations establish intended FK actions, but actual deployed migration constraints and PostgreSQL trigger/lock behavior must be verified on a disposable database built from the exact migrations.
+
+Required matrix: concurrent User deletion vs assistant/file/project/workspace cascades; Assistant deletion vs FileAttachment deletion where both target AssistantFileLink; Workspace deletion vs project deletion/share/unshare; Project deletion vs preview artifact registration/expiry; bulk retention DELETE/UPDATE vs FK cascades; StorageProfile delete vs attachment/preview references. Observe PostgreSQL locks/wait chains and SQLSTATE 40P01 without assuming which transaction is selected as victim. Verify all-or-nothing final state from a third independent session.
+
+No test was added or run. No migration or runtime changes were made.
