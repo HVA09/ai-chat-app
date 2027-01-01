@@ -847,3 +847,48 @@ The existing parser-hold foundation was inspected at PR #832 HEAD `e82b21199b0f9
 - PR #832 remains a separate existing Draft foundation, not a runtime-enabled implementation. Its audited HEAD `e82b21199b0f923e2cf4d6bc503f5cb07dfcbe0c` has CI run `52889217268` and CodeQL run `52889217252` both successful on that exact SHA; this validates that branch's checks only, not parser safety or CHAT-012.
 
 **Classification:** Extended the existing Parser source-open/termination and implementation-boundary proof obligation. No new independent finding is created. Required follow-up is to test source-open versus hold unresolved/finalization/owner deletion with independent PostgreSQL sessions and a controlled blocking opener, capture lock waits and transaction duration, and verify the source handle is closed on every rejected/failed path. Provider I/O must remain mocked. Do not wire workers or enable release/runtime based on these tests alone.
+
+
+### Cleanup outbox, prefix pagination, Preview lifecycle, and archive admission — source audit — 2027-01-01
+
+#### Cleanup worker and prefix deletion
+
+Current-main source confirms:
+
+- Outbox claims are short transactions using `FOR UPDATE SKIP LOCKED`, set `running` + lease token, and commit before provider I/O.
+- Provider I/O occurs outside the claim transaction. Success/failure metadata is later written only when the same row remains `running` with the same lease token.
+- Stale `running` rows are reclaimed after 15 minutes. This fences stale DB completion but does not stop an already-started external delete; existing PostgreSQL test deliberately causes two invocations and asserts `calls["count"] == 2`.
+- Prefix cleanup checks reader leases, upload leases, and pending upload-compensation intents using a separate DB session, closes it, then calls `delete_user_objects()`. These are observations, not a durable prefix admission barrier; new admission or state transitions can race after the check.
+- `delete_user_objects()` uses the SDK paginator over `list_objects_v2`, and deletes each page in chunks of at most 1000. It raises on per-response `Errors`.
+- Existing large-prefix test returns a single paginator page containing 1001 keys and proves chunking `[1000, 1]`; it does **not** prove a multi-page traversal, continuation-token progression, or a failure on a later page after earlier pages have already been deleted.
+
+**Classification:** Extended the existing cleanup-worker stale-reclaim / prefix-cleanup Test Gap. The duplicate external invocation is already represented by the existing stale-worker finding; do not create a duplicate. Multi-page prefix coverage is a Test Gap, not a proven implementation defect.
+
+Required tests: multi-page paginator with at least three pages, empty intermediate page, >1000 keys on a later page, repeated keys if provider may return them, and injected failure on a later page; verify exact requested prefix and idempotent retry behavior. Separately, independent PostgreSQL sessions must demonstrate that prefix cleanup cannot pass its final admission barrier while a new upload/reader/compensation admission is accepted. No live provider calls.
+
+#### Preview artifact lifecycle
+
+Current-main source confirms:
+
+- Build reads project files, releases the DB connection before the external builder, rechecks project access after build, captures the exact storage profile, releases the connection, then publishes objects externally.
+- The publication path writes each object before registry metadata exists. On known publish/registry failure it queues exact-key cleanup compensation; if compensation enqueue itself fails, it logs the failure and cannot claim durable cleanup.
+- `register_preview_artifact()` locks existing active artifact rows but does not first lock/revalidate the Workspace/Project through the same lock path used by project deletion.
+- Project deletion locks Workspace, rechecks authorization, locks preview artifact rows, and enqueues cleanup before deleting the project.
+- `serve_preview_artifact()` reads active metadata and then fetches the object without a durable preview-reader lease/object guard. It performs provider read while its request DB session remains checked out.
+- Expiry/deletion enqueue cleanup and update artifact metadata, but no durable reader admission protocol is visible in the read route.
+- FK/cascade on ProjectPreviewArtifact cannot alone prevent orphaned object writes or prove ordering between publish, registration, read, and deletion.
+
+**Classification:** Extended the existing Preview lifecycle Test Gap. No reproduced race or new independent finding. Required independent-session PostgreSQL tests: publish/object write vs project delete/archive, register vs project delete, reader admission vs artifact delete/expiry, cleanup vs in-flight read, and compensation enqueue failure. Use a controllable fake provider and assert metadata + object state from a third session. Include the order where object write completes but project deletion wins before registry insert; prove no orphan survives or that it is durably quarantined for cleanup.
+
+#### Agent-created project archive
+
+Current-main source confirms:
+
+- `_create_project_archive()` writes the archive locally, checks quotas, releases the DB connection, and uploads directly to the user object prefix without UploadLease or durable prefix/object admission.
+- After provider upload it rechecks project edit ACL, then creates FileAttachment and ConversationFileLink and writes project files in one DB transaction.
+- If ACL is revoked, it attempts `delete_stored_file()` directly and suppresses deletion errors. If later persistence fails, it rolls back and again attempts direct deletion while suppressing errors.
+- Thus the archive path has no durable cleanup intent if compensation fails, and the prefix cleanup check cannot see an upload lease for this archive. This extends the previously recorded archive admission/compensation obligation; do not split it into a duplicate finding.
+
+**Classification:** Extended existing Upload admission/compensation and archive lifecycle proof gap. Required tests: account/project deletion and prefix cleanup vs archive upload; ACL revocation after provider write; DB failure after provider write; failed compensation must leave a durable exact-profile cleanup intent or a fail-closed unresolved state. Provider calls must be mocked. Do not patch archive in isolation before global lock order is proven.
+
+No PostgreSQL test was added or run in this update. Source was inspected only. No runtime/migration/worker/provider/production changes.
