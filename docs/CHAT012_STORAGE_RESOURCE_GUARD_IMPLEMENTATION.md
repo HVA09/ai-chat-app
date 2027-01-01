@@ -1001,3 +1001,40 @@ Required disposable-PostgreSQL proof:
 remove_workspace_member() acquires Workspace FOR UPDATE, revalidates the manager and membership, then _revoke_workspace_project_memberships() bulk-deletes matching ProjectMember rows before deleting WorkspaceMember. ProjectMember has CASCADE FKs to both WorkspaceProject and User. Project deletion takes Workspace before deleting Project, and account deletion takes User before Workspace inventory/retention and then deletes User. These bulk/FK paths add Workspace → ProjectMember and parent-delete → ProjectMember edges to the graph. No reverse cycle is established from this source sequence alone. Add the following PostgreSQL interleavings to the FK/bulk-DML matrix: workspace member removal vs project deletion; workspace member removal vs account deletion; project deletion vs account deletion, with exact child-row final state and lock-wait capture.
 
 No runtime or migration changes, PostgreSQL tests, provider calls, or production operations were made.
+
+
+### Migration FK verification and adjacent RLS/Stage workflow findings — 2027-01-01
+
+#### Actual migration constraints versus ORM declarations
+
+The migration source was checked against the current-main ORM models for the upload-cleanup path:
+
+- `0083_upload_leases` creates `upload_leases.user_id → users.id ON DELETE SET NULL` and `attachment_id → file_attachments.id ON DELETE SET NULL`.
+- `0084_upload_cleanup_intents` creates `upload_cleanup_intents.user_id → users.id ON DELETE SET NULL` and `lease_id → upload_leases.id ON DELETE SET NULL`.
+- `0095_storage_binding_provenance` adds `upload_cleanup_intents.storage_profile_id → storage_profiles.id ON DELETE RESTRICT`.
+- `0096_upload_admission_barrier` adds non-FK `account_user_id` and `storage_profile_id → storage_profiles.id ON DELETE RESTRICT` to `upload_leases`, backfills ownership/provenance conservatively, and preserves pending cleanup barriers.
+- `0085_storage_cleanup_outbox` deliberately creates no FK from its user/attachment identifiers, so committed cleanup instructions survive parent deletion. Later `0088_transactional_file_delete` adds the StorageProfile RESTRICT reference and attachment identifier.
+
+These migration edges agree with the inspected ORM declarations for the listed columns. The self-service and administrative account-delete routes both lock User before workspace retention and the final User delete. The FK SET NULL actions then update UploadLease and UploadCleanupIntent rows as part of referential integrity. This confirms the previously identified reverse lock-order candidate at the schema level; it does not prove a deadlock. The exact trigger/row-lock interleaving still requires independent PostgreSQL sessions and SQLSTATE 40P01 observation.
+
+**Classification:** Extended evidence for the existing UploadLease/account-deletion lock-order finding; no duplicate finding and no reproduced deadlock.
+
+#### New source-level RLS migration gap: StorageCleanupOutbox
+
+The `0081_harden_all_public_tables` migration enables RLS on its explicit 46-table list, but that list predates the later creation of `storage_cleanup_outbox` in migration `0085_storage_cleanup_outbox`. The outbox creation migration does not enable RLS, the ORM model does not enable it, and source search found no later migration enabling RLS for this table. By contrast, the later `upload_leases` and `upload_cleanup_intents` migrations explicitly enable RLS.
+
+The repository's Stage migration workflow checks that RLS is enabled on every public table, so this table would be included in its `rls_off` check if execution reaches that step. Whether any deployed Data API role can actually read or mutate the table is not established here; role grants and deployed catalog state were not inspected. Treat this as a source-level hardening gap, not a confirmed data exposure.
+
+**Classification:** New — migration/RLS coverage gap. No production DB inspection or change was performed.
+
+Required validation/fix: add an additive migration enabling RLS on `storage_cleanup_outbox` (default-deny; no policies unless separately approved), then verify on a disposable PostgreSQL/Supabase-compatible database that all public application tables have `relrowsecurity=true` and that anon/authenticated/service roles have only intended grants. Do not alter production.
+
+#### New Stage migration verifier drift
+
+The current `.github/workflows/stage-db-migrations.yml` runs `python -m alembic upgrade head`, but its verification step hardcodes `expected_head = "0081_harden_all_public_tables"`. The current migration chain contains later revisions through `0096_upload_admission_barrier` (which revises `0095_storage_binding_provenance`), so the hardcoded version check is stale relative to the repository migration head. The same workflow also checks all public tables for RLS, which would expose the outbox omission above if the version check were corrected or bypassed.
+
+**Classification:** New — Stage migration workflow verification drift. This is a deterministic source inconsistency; the workflow was not run in this audit and no Stage database was touched.
+
+Required validation/fix: derive expected Alembic head(s) from the checked-out migration graph rather than pinning an ancestor revision; verify the database's `alembic_version` against those heads after upgrade; run the workflow only against an explicitly disposable/authorized Stage database. Add a regression test for head drift and the all-public-table RLS assertion.
+
+No migration, runtime, workflow, production, or database changes were made. No PostgreSQL concurrency tests were added or run. These adjacent findings do not change CHAT-012's Global Lock Proof Pending status.
