@@ -892,3 +892,36 @@ Current-main source confirms:
 **Classification:** Extended existing Upload admission/compensation and archive lifecycle proof gap. Required tests: account/project deletion and prefix cleanup vs archive upload; ACL revocation after provider write; DB failure after provider write; failed compensation must leave a durable exact-profile cleanup intent or a fail-closed unresolved state. Provider calls must be mocked. Do not patch archive in isolation before global lock order is proven.
 
 No PostgreSQL test was added or run in this update. Source was inspected only. No runtime/migration/worker/provider/production changes.
+
+
+### Assistant workspace-share discovery and partial global lock graph — 2027-01-01
+
+#### Assistant share-set discovery
+
+Current-main source confirms:
+
+- _lock_assistant_version_context() reads the current AssistantWorkspaceShare.workspace_id set without row locks, locks the discovered Workspace rows in ascending order, then locks the Assistant row.
+- Share creation and unshare both lock the target Workspace first, revalidate membership, then lock the Assistant row before inserting/deleting the share row. Project deletion also locks Workspace before assistant retention work.
+- The snapshot writer therefore has a discovery-to-lock interval in which a new share can be committed after the workspace set was read but before the Assistant lock is obtained. The writer can then proceed with an incomplete workspace lock set.
+- Existing PostgreSQL tests cover snapshot creation versus retention when the relevant share/assistant lock context is already established, and restore versus retention. The inspected test set does not establish the concurrent new share insertion interleaving with snapshot writer/retention.
+- This source sequence alone does not prove a deadlock or data corruption. The share mutation's Workspace → Assistant ordering and the writer's discovered Workspace(s) → Assistant ordering must be tested under the precise race, including the effect of a workspace deletion already holding that newly shared Workspace.
+
+**Classification:** Extended the previously recorded Assistant workspace share-set discovery race / Test Gap. Do not create a duplicate finding and do not claim a reproduced defect.
+
+Required PostgreSQL interleavings: (1) writer discovers empty set, share creator acquires Workspace and Assistant then commits, writer acquires Assistant with stale empty set; (2) writer discovers existing set while concurrent share/unshare occurs on a second workspace; (3) workspace deletion races with share insertion and snapshot writer. Capture workspace and assistant backend lock waits and verify the committed share set, snapshot version, and retention scrub from a third session. A candidate repair must be selected only after the full graph is proven; possible approaches include a stable Assistant-row serialization point before share-set discovery or a schema-level share-set generation protocol, but either can change lock ordering and is not approved for implementation here.
+
+#### Partial lock graph extracted from source (not a proven global order)
+
+Observed transaction-held edges:
+- Account deletion: User → Workspace(s) → Assistant(s) → AssistantVersion(s) → AssistantFileLink(s); account deletion also reaches UploadLease and UploadCleanupIntent through FK referential actions during User deletion.
+- Project deletion: Workspace → ProjectPreviewArtifact → Assistant(s) → AssistantVersion(s) → AssistantFileLink(s) → FileAttachment bulk update; exact implicit FK/cascade edges remain to be included.
+- Assistant snapshot/restore: discovered Workspace(s) → Assistant → AssistantVersion → AssistantFileLink.
+- Assistant share/unshare: Workspace → Assistant → AssistantWorkspaceShare.
+- Upload compensation: UploadLease → User → FileAttachment → UploadCleanupIntent (source-level inversion against account deletion's User → UploadLease FK action).
+- Cleanup worker: outbox claim row (short transaction) → commit → external provider I/O → conditional outbox finalize; stale reclaim may overlap old provider I/O.
+- Preview publish/read/cleanup: external object write before registry insert; Workspace → ProjectPreviewArtifact for project deletion; preview read currently has no durable reader admission.
+- File deletion: ordered User(s) → Workspace → FileAttachment, then durable outbox intent and reader fence; Reader Lease heartbeat/close transitions do not all share this order.
+
+This is a **partial observed graph**, not a global acyclic lock proof. It deliberately omits unresolved implicit FK lock acquisition order, trigger execution order, bulk DML locks, provider-operation fencing, and races involving newly discovered resource sets. No lock order should be treated as approved from this table alone.
+
+No Runtime, migration, tests, provider calls, or production changes were made in this source-audit update.
