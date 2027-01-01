@@ -1103,3 +1103,14 @@ Required proof: PostgreSQL integration test with two independent sessions and ba
 - Resume A; capture backend PIDs, `pg_blocking_pids()`, `pg_locks`, SQLSTATE and third-session final state.
 - Repeat using `cleanup_unfinalized_upload()` path, and verify transaction rollback/compensation behavior if deadlock victim selection differs.
 Provider call must be mocked; no real object-store operation. Do not fix only one route: establish a single global lock order for all compensation and account deletion paths before changing code.
+
+
+#### Existing test coverage boundary for the reachable inversion
+
+Existing PostgreSQL coverage provides reusable patterns but does not close this finding:
+- `test_account_delete_holds_user_lock_until_audit_commit_on_postgres` proves account deletion retains the User lock through its transaction.
+- `test_account_delete_waits_for_inflight_reader_lease_acquisition_on_postgres` proves Reader Lease acquisition serializes against account deletion.
+- `test_successful_upload_compensation_outbox_releases_lease_and_intent` seeds a user-detached UploadLease + pending intent + outbox row and verifies successful worker finalization, but it is not a two-session lock-order test.
+- `test_upload_lock_failure_attempts_cleanup_without_masking_original_error` mocks the User-lock failure/compensation path and does not observe PostgreSQL lock waits.
+
+Therefore the UploadLease → User / User → UploadLease inversion is not a duplicate of these tests. The required regression must use two independent PostgreSQL sessions and the real route/helper path, with deterministic barriers and a third-session final-state check. No existing test was modified or rerun in this documentation-only continuation.
