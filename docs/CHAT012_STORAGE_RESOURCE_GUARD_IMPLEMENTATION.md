@@ -966,3 +966,38 @@ Particularly important overlapping child sets:
 Required matrix: concurrent User deletion vs assistant/file/project/workspace cascades; Assistant deletion vs FileAttachment deletion where both target AssistantFileLink; Workspace deletion vs project deletion/share/unshare; Project deletion vs preview artifact registration/expiry; bulk retention DELETE/UPDATE vs FK cascades; StorageProfile delete vs attachment/preview references. Observe PostgreSQL locks/wait chains and SQLSTATE 40P01 without assuming which transaction is selected as victim. Verify all-or-nothing final state from a third independent session.
 
 No test was added or run. No migration or runtime changes were made.
+
+
+### Cleanup finalization lock edges and workspace membership bulk DML — 2027-01-01
+
+#### Storage cleanup worker finalization
+
+The current-main storage cleanup batch success transaction performs the following operations after provider I/O:
+
+1. SELECT FOR UPDATE the StorageCleanupOutbox row, conditional on status='running' and the exact lease token.
+2. Load and ORM-delete FileAttachment when file_attachment_id is present (including its FK cascades).
+3. Read pending UploadCleanupIntent rows matching object key and storage profile (the SELECT itself is not FOR UPDATE).
+4. Bulk UPDATE the linked UploadLease rows to cleaned.
+5. ORM-update each UploadCleanupIntent to completed.
+6. Update the outbox row to completed and commit.
+
+Observed transaction-held order therefore includes StorageCleanupOutbox → FileAttachment/cascade children → UploadLease → UploadCleanupIntent on the matching delete-file path.
+
+The immediate compensation success path in files.py instead calls record_upload_cleanup_attempt() (conditional UPDATE of UploadCleanupIntent) and then mark_upload_lease_cleaned() (conditional UPDATE of UploadLease), giving UploadCleanupIntent → UploadLease. This is a reverse pair of source-level row-lock edges if both paths can act concurrently on the same intent/lease generation. The outbox worker's intent discovery is not locking, so it may observe a committed pending version while another transaction holds an uncommitted intent update, then wait on the Lease while the first transaction waits on the Lease/Intent in reverse order. Whether the two paths can reach the same object/intent concurrently under valid lifecycle transitions is not established; the immediate-success path does not itself enqueue an outbox row, while failed immediate deletion does enqueue one. Do not claim a reproduced deadlock or assume this overlap is reachable.
+
+**Classification:** Extended existing UploadLease/UploadCleanupIntent lock-graph Test Gap; candidate reverse lock edge identified, no SQLSTATE 40P01 reproduced.
+
+Required disposable-PostgreSQL proof:
+- Build a valid state with one UploadLease, one pending UploadCleanupIntent referencing its exact generation, and a matching delete_file outbox row only if a valid application path can create that combination.
+- Session A: hold the UploadCleanupIntent conditional UPDATE from record_upload_cleanup_attempt(succeeded=True) before mark_upload_lease_cleaned().
+- Session B: perform worker success finalization: lock outbox row, read pending intent, update lease, then flush intent completion.
+- Use barriers, not sleeps; capture backend PIDs, pg_blocking_pids(), pg_locks, SQLSTATE 40P01 and final intent/lease/outbox state from a third session.
+- First establish whether the matching rows and both operations can coexist through real application state transitions. If they cannot, record the non-reachability proof and keep the graph edge annotated as mutually exclusive.
+- Repeat with account deletion's FK SET NULL on UploadLease and UploadCleanupIntent; include actual self-service/admin route transactions.
+- Provider I/O must be absent or mocked.
+
+#### Workspace member removal bulk DML
+
+remove_workspace_member() acquires Workspace FOR UPDATE, revalidates the manager and membership, then _revoke_workspace_project_memberships() bulk-deletes matching ProjectMember rows before deleting WorkspaceMember. ProjectMember has CASCADE FKs to both WorkspaceProject and User. Project deletion takes Workspace before deleting Project, and account deletion takes User before Workspace inventory/retention and then deletes User. These bulk/FK paths add Workspace → ProjectMember and parent-delete → ProjectMember edges to the graph. No reverse cycle is established from this source sequence alone. Add the following PostgreSQL interleavings to the FK/bulk-DML matrix: workspace member removal vs project deletion; workspace member removal vs account deletion; project deletion vs account deletion, with exact child-row final state and lock-wait capture.
+
+No runtime or migration changes, PostgreSQL tests, provider calls, or production operations were made.
