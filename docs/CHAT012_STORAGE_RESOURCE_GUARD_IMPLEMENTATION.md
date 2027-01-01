@@ -1060,3 +1060,25 @@ The contents include internal storage backend identity/paths, cleanup object key
 **Classification:** Extended the New migration/RLS coverage finding from one table to four tables. No duplicate finding; no confirmed data exposure.
 
 Required remediation remains additive and default-deny: enable RLS on all four tables, do not add Data API policies without a separate authorization design, and verify grants/roles plus `pg_class.relrowsecurity` on a disposable database. The Stage workflow's all-public-table RLS assertion should be retained after its expected-head drift is fixed.
+
+
+### Account/project/workspace deletion route lock-order continuation — 2027-01-01
+
+Inspected the actual current-main delete routes and retention helpers, not just ORM metadata:
+
+- Self-service `DELETE /users/me` and administrative `DELETE /admin/users/{user_id}` both acquire the target `User FOR UPDATE`, then call `privatize_account_workspace_attachments()`. That helper inventories owned workspaces/projects, locks all discovered Workspace rows in ascending ID order, then discovers matching FileAttachments and enters `_privatize_attachment_ids()`.
+- `_privatize_attachment_ids()` discovers candidate Assistant/AssistantVersion references, locks Assistant rows in ascending ID order, re-scans snapshots after Assistant locks, locks matching AssistantVersion rows in ascending ID order, then bulk-deletes matching AssistantFileLink rows and bulk-updates FileAttachment scope columns. The effective intended application order is therefore User → Workspace(s) → Assistant(s) → AssistantVersion(s) → AssistantFileLink bulk DML → FileAttachment bulk DML, followed by the account-delete FK/cascade actions at flush/commit.
+- Project deletion acquires Workspace FOR UPDATE and revalidates membership; locks matching ProjectPreviewArtifact rows; enqueues preview cleanup in the same transaction; performs Conversation.project_id bulk UPDATE; calls project attachment privatization (re-acquiring the same Workspace row in the same transaction); then deletes WorkspaceProject, invoking configured FK cascades/SET NULL actions.
+- Workspace member removal acquires Workspace FOR UPDATE, revalidates manager/target membership, then bulk-deletes ProjectMember grants before deleting WorkspaceMember. ProjectMember has CASCADE FKs to WorkspaceProject and User. This confirms the previously recorded Workspace → ProjectMember edge; no reverse cycle was established from these route sequences.
+- Project file and project memory deletion routes were also inspected; they delete their own rows after project authorization but do not acquire explicit Workspace row locks in the delete handlers. Their exact FK/cascade interactions remain part of the broader project-delete/bulk-DML PostgreSQL matrix, not a separate defect on source inspection alone.
+
+**Classification:** Extended existing FK/cascade/bulk-DML and Workspace ProjectMember Test Gap records. This is route-level ordering evidence, not a new deadlock finding. No SQLSTATE 40P01 or inconsistent final state was reproduced.
+
+Required independent-session tests remain:
+1. account deletion (self-service and admin) vs upload finalization/cleanup and vs project deletion in a workspace the target owns or has a project in;
+2. project deletion vs project-member removal and preview artifact registration/expiry;
+3. workspace member removal vs account deletion and project deletion;
+4. account deletion vs AssistantFileLink attach/detach and AssistantVersion restore/snapshot writers;
+5. capture backend PIDs, `pg_blocking_pids()`, `pg_locks`, wait graph, SQLSTATE and third-session final state.
+
+The route-level source review does not close CHAT-012 Global Lock Proof. No code, migration, runtime, database, provider, or production change was made.
