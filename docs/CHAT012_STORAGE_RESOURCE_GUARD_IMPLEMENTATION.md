@@ -1038,3 +1038,25 @@ The current `.github/workflows/stage-db-migrations.yml` runs `python -m alembic 
 Required validation/fix: derive expected Alembic head(s) from the checked-out migration graph rather than pinning an ancestor revision; verify the database's `alembic_version` against those heads after upgrade; run the workflow only against an explicitly disposable/authorized Stage database. Add a regression test for head drift and the all-public-table RLS assertion.
 
 No migration, runtime, workflow, production, or database changes were made. No PostgreSQL concurrency tests were added or run. These adjacent findings do not change CHAT-012's Global Lock Proof Pending status.
+
+
+#### RLS inventory expansion after reviewing the complete post-0081 migration sequence
+
+A broader inventory of post-baseline table-creation migrations shows the source-level RLS gap is not limited to `storage_cleanup_outbox`:
+
+| Migration | Table created | RLS in creation migration | Later enablement found |
+|---|---|---|---|
+| `0083_upload_leases` | `upload_leases` | Enabled | Not needed |
+| `0084_upload_cleanup_intents` | `upload_cleanup_intents` | Enabled | Not needed |
+| `0085_storage_cleanup_outbox` | `storage_cleanup_outbox` | Not enabled | None found |
+| `0087_storage_profiles` | `storage_profiles` | Not enabled | None found |
+| `0089_file_attachment_read_leases` | `file_attachment_read_leases` | Not enabled | None found |
+| `0093_reader_lease_fencing` | `file_read_lease_fence_counters` | Not enabled | None found |
+
+The `0081_harden_all_public_tables` list predates these later tables. The later migrations that create upload leases/intents explicitly preserve the default-deny RLS posture, while the outbox, storage-profile registry, durable reader-lease table and fence-counter table do not. The migration/model source therefore supports one broader **RLS coverage gap** across these four internal tables, not four separate findings. No later RLS enablement was found in source search.
+
+The contents include internal storage backend identity/paths, cleanup object keys/fallback paths, user/file identifiers, reader lifecycle metadata and fencing generations. These are operationally sensitive. However, no role grants, Supabase Data API exposure configuration, or deployed catalog state were inspected; actual unauthorized read/write access is **not established**.
+
+**Classification:** Extended the New migration/RLS coverage finding from one table to four tables. No duplicate finding; no confirmed data exposure.
+
+Required remediation remains additive and default-deny: enable RLS on all four tables, do not add Data API policies without a separate authorization design, and verify grants/roles plus `pg_class.relrowsecurity` on a disposable database. The Stage workflow's all-public-table RLS assertion should be retained after its expected-head drift is fixed.
