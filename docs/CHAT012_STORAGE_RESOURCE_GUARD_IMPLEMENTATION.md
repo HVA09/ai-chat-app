@@ -1082,3 +1082,24 @@ Required independent-session tests remain:
 5. capture backend PIDs, `pg_blocking_pids()`, `pg_locks`, wait graph, SQLSTATE and third-session final state.
 
 The route-level source review does not close CHAT-012 Global Lock Proof. No code, migration, runtime, database, provider, or production change was made.
+
+
+#### Upload compensation → account deletion inversion: reachable application path traced
+
+A further trace through the actual direct-ingress upload route strengthens the previously recorded source-level inversion:
+
+1. Upload admission calls `lock_user_for_update(User)`, creates the UploadLease, then commits/releases the connection before provider I/O.
+2. If provider `put_file` fails, the route calls `mark_upload_lease_cleanup_pending()` first. That conditional UPDATE takes the UploadLease row lock.
+3. In the same transaction, it then calls `enqueue_upload_cleanup_intent()`, which executes `SELECT User.id ... FOR UPDATE` before checking FileAttachment and locking/creating the UploadCleanupIntent.
+4. In parallel, self-service/admin account deletion locks the same User row first. Its final User delete invokes the actual `upload_leases.user_id ON DELETE SET NULL` referential action, which must update the UploadLease row.
+
+This establishes a reachable source-level cycle for the same account and lease: compensation can hold UploadLease and wait for User, while account deletion holds User and reaches the FK update that waits for UploadLease. The same order appears in `cleanup_unfinalized_upload()` after its explicit `db.rollback()`. This is materially stronger than a hypothetical edge pair: both sides are reachable through real route paths after the admission transaction has committed.
+
+**Classification:** Extended the existing New source-level lock-order inversion finding with concrete route reachability. Still **not a reproduced database deadlock**; no SQLSTATE `40P01` has been observed.
+
+Required proof: PostgreSQL integration test with two independent sessions and barriers:
+- Session A executes the real failure-compensation transition through UploadLease cleanup-pending and pauses before `enqueue_upload_cleanup_intent` locks User.
+- Session B executes the real self-service or admin account-delete route, acquires User, and proceeds to User deletion/FK SET NULL.
+- Resume A; capture backend PIDs, `pg_blocking_pids()`, `pg_locks`, SQLSTATE and third-session final state.
+- Repeat using `cleanup_unfinalized_upload()` path, and verify transaction rollback/compensation behavior if deadlock victim selection differs.
+Provider call must be mocked; no real object-store operation. Do not fix only one route: establish a single global lock order for all compensation and account deletion paths before changing code.
